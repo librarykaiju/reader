@@ -126,7 +126,8 @@
 //   DELETE /api/marks/:id
 //   GET    /api/export             -> {"books": [...each book with highlights or bookmarks, with its entry (the Library
 //                                  entry id: an audiobook paired with an ebook gives the ebook's), highlights, marks
-//                                  and chapters]}: what "Export notes" makes its Markdown from; takes NOTES_TOKEN (read-only) as well as READER_TOKEN
+//                                  and chapters, record {blurb, pages, appeal, catalog} and tag names]}: what "Export notes" makes
+//                                  its Markdown from; takes NOTES_TOKEN (read-only) as well as READER_TOKEN; ?all=1: every book
 //   GET    /api/people             -> {"people": [...each with signed_in, invite_expires_at, last_seen_at, downloads,
 //                                  requested_at, request_note and request_email (a library card request not yet answered)]}
 //   POST   /api/people             {name} -> {"person", "code"}: a new family member and their invite code
@@ -265,7 +266,7 @@ export default {
 				return await catalogFeed(env);
 			}
 			// wr1t3r's Worker pulls highlights and bookmarks with its own read-only token.
-			if (url.pathname === "/api/export" && request.method === "GET" && (await tokenIs(request, env.NOTES_TOKEN))) return await exportNotes(env);
+			if (url.pathname === "/api/export" && request.method === "GET" && (await tokenIs(request, env.NOTES_TOKEN))) return await exportNotes(env, url.searchParams.has("all"));
 			const who = await signedIn(request, env);
 			if (!who) return json({ error: "Unauthorized" }, 401);
 			// The role check: a family sign-in reaches the family routes and nothing else.
@@ -415,7 +416,7 @@ async function api(request, env, url) {
 		if (m === "GET") return listMarks(env, toId(marks[1]));
 		if (m === "POST") return addMark(request, env, toId(marks[1]));
 	}
-	if (p === "/api/export" && m === "GET") return exportNotes(env);
+	if (p === "/api/export" && m === "GET") return exportNotes(env, url.searchParams.has("all"));
 	if ((id = matchId(p, "/api/marks/"))) {
 		if (m === "PATCH") return updateMark(request, env, id);
 		if (m === "DELETE") return deleteMark(env, id);
@@ -3355,19 +3356,29 @@ async function deleteMark(env, id) {
 // pairs them: an audiobook joined to an ebook of the same title (before any
 // subtitle) and author is in the ebook's. It's the id in an exported file's
 // reader: link, so wr1t3r's pull and the zip name a book the same way.
-async function exportNotes(env) {
-	const [books, hls, marks, all] = await env.DB.batch([
-		env.DB.prepare(`SELECT ${BOOK_COLUMNS}, abs_media FROM books WHERE id IN (SELECT book_id FROM highlights UNION SELECT book_id FROM audio_marks)`),
+//
+// Each book also carries its record (record: {blurb, pages, appeal, catalog},
+// as the Record page has them) and its tags, so wr1t3r can fill in a book
+// log's summary, appeal terms and genres. all (?all=1): every book, not only
+// the ones with notes, for wr1t3r's Fill book details from Reader.
+async function exportNotes(env, all = false) {
+	const tags = "(SELECT json_group_array(n.name) FROM book_tag_links l JOIN book_tags n ON n.id = l.tag_id WHERE l.book_id = books.id) AS tag_names";
+	const which = all ? "" : " WHERE id IN (SELECT book_id FROM highlights UNION SELECT book_id FROM audio_marks)";
+	const [books, hls, marks, every] = await env.DB.batch([
+		env.DB.prepare(`SELECT ${BOOK_COLUMNS}, abs_media, blurb, appeal, catalog, record_from, ${tags} FROM books${which}`),
 		env.DB.prepare(`SELECT ${HIGHLIGHT_COLUMNS} FROM highlights ORDER BY book_id, start_pos, id`),
 		env.DB.prepare(`SELECT ${MARK_COLUMNS} FROM audio_marks ORDER BY book_id, t, id`),
 		env.DB.prepare(`SELECT id, title, author, ${BOOK_TYPE} AS type FROM books ORDER BY id`),
 	]);
-	const entryOf = libraryEntries(all.results);
+	const entryOf = libraryEntries(every.results);
 	const byId = new Map();
-	for (const { abs_media, ...b } of books.results) {
-		let chapters = [];
+	for (const { abs_media, blurb, appeal, catalog, record_from, tag_names, ...b } of books.results) {
+		let chapters = [], tagList = [];
 		try { chapters = (JSON.parse(abs_media || "null")?.chapters || []).map((c) => ({ start: c.start, title: c.title || "" })); } catch {}
-		byId.set(b.id, { ...b, entry: entryOf.get(b.id) ?? b.id, chapters, highlights: [], marks: [] });
+		try { tagList = (JSON.parse(tag_names || "[]") || []).filter(Boolean); } catch {}
+		const r = recordJSON({ blurb, appeal, catalog, record_from, pages: b.pages });
+		const record = { blurb: r.blurb, pages: r.pages, appeal: r.appeal, catalog: r.catalog };
+		byId.set(b.id, { ...b, entry: entryOf.get(b.id) ?? b.id, chapters, record, tags: tagList, highlights: [], marks: [] });
 	}
 	for (const x of hls.results) byId.get(x.book_id)?.highlights.push(x);
 	for (const x of marks.results) byId.get(x.book_id)?.marks.push(x);
@@ -3393,7 +3404,7 @@ async function exportAcross(request, env, from) {
 	}
 	let res;
 	if (request.method !== "GET") res = json({ error: "Only GET" }, 405);
-	else if ((await tokenIs(request, env.NOTES_TOKEN)) || (await isOwner(request, env))) res = await exportNotes(env);
+	else if ((await tokenIs(request, env.NOTES_TOKEN)) || (await isOwner(request, env))) res = await exportNotes(env, new URL(request.url).searchParams.has("all"));
 	else res = json({ error: "Unauthorized" }, 401);
 	for (const [k, v] of Object.entries(cors)) res.headers.set(k, v);
 	return res;
