@@ -16,7 +16,8 @@
 //   NOTES_TOKEN          secret, optional; a read-only token for GET /api/export, for wr1t3r's Pull notes from
 //                        Reader (any long random string)
 //   NOTES_ORIGINS        optional; sites whose pages may call GET /api/export from the browser, comma separated
-//                        (default https://wr1t3r.brandonj.ink; http://localhost always)
+//                        (default https://wr1t3r.brandonj.ink; http://localhost always). The first is where
+//                        an article's "Send to wr1t3r" opens
 //   OWNER_NAME           optional; your name on the family welcome page ("Welcome to Brandon's library")
 //   TURNSTILE_SITE_KEY   optional; with TURNSTILE_SECRET (a secret), a Cloudflare Turnstile check on the
 //                        library card request form (docs/setup.md, "Family library")
@@ -70,6 +71,8 @@
 //                                  covering it (null if none); new_sources counts matches that digest left out
 //   POST   /api/items/:id/coverage {sources: [{id, text}]} -> {"digest"}: compares them with Claude and saves it
 //                                  (ids from GET; text is each article's full text as the page extracted it)
+//   POST   /api/items/:id/brief    {sources: [{id, text, partial}]} -> {"brief", "wr1t3r"}: who, what, when, where,
+//                                  why and how for Send to wr1t3r, by the same model as coverage (see "Send to wr1t3r")
 //   GET    /api/continue           -> {"episode", "book", "requests"}: the newest podcast episode part-way
 //                                  through, the last opened book not finished (either may be null),
 //                                  and how many library card requests are waiting
@@ -359,6 +362,8 @@ async function api(request, env, url) {
 		if (m === "GET") return getCoverage(env, toId(cov[1]));
 		if (m === "POST") return compareCoverage(request, env, toId(cov[1]));
 	}
+	const brief = p.match(/^\/api\/items\/(\d+)\/brief$/);
+	if (brief && m === "POST") return newsBrief(request, env, toId(brief[1]));
 	if ((id = matchId(p, "/api/items/"))) {
 		if (m === "GET") return getItem(env, id);
 		if (m === "PATCH") return updateItem(request, env, id);
@@ -1552,6 +1557,25 @@ async function getCoverage(env, id) {
 async function compareCoverage(request, env, id) {
 	if (!env.AI && !env.ANTHROPIC_API_KEY)
 		throw new HttpError(501, "Comparing needs Workers AI: add a Workers AI binding named AI to this Worker (Settings, Bindings).");
+	const sources = await sentSources(request, env, id);
+	if (sources.length < 2) throw new HttpError(400, "There's only one source with text to compare");
+	const { answer, model } = env.AI ? await askWorkersAI(env, sources) : await askClaude(env, sources);
+	const digest = checkDigest(answer, sources);
+	const itemIds = sources.map((s) => s.id);
+	const now = Date.now();
+	// Digests go when their articles would (90 days).
+	await env.DB.batch([
+		env.DB.prepare("DELETE FROM coverage WHERE created_at < ?").bind(now - PRUNE_AFTER_MS),
+		env.DB.prepare(`INSERT INTO coverage (item_id, item_ids, digest, model, created_at) VALUES (?, ?, ?, ?, ?)`)
+			.bind(id, JSON.stringify(itemIds), JSON.stringify(digest), model, now),
+	]);
+	return json({ digest: { ...digest, item_ids: itemIds, model, created_at: now } });
+}
+
+// The sources a request sent ({sources: [{id, text, partial}]}): the article
+// first, then the others the page showed, articles only and one per feed,
+// each its row with the text and partial added.
+async function sentSources(request, env, id) {
 	const body = await readJSON(request);
 	if (!Array.isArray(body.sources)) throw new HttpError(400, "sources must be an array");
 	const sent = new Map();
@@ -1569,22 +1593,10 @@ async function compareCoverage(request, env, id) {
 		.bind(JSON.stringify([...sent.keys()]))
 		.all();
 	const feeds = new Set();
-	const sources = [id, ...[...sent.keys()].filter((x) => x !== id)]
+	return [id, ...[...sent.keys()].filter((x) => x !== id)]
 		.map((x) => results.find((r) => r.id === x))
 		.filter((s) => s && !feeds.has(s.feed_id) && feeds.add(s.feed_id))
 		.map((s) => ({ ...s, ...sent.get(s.id) }));
-	if (sources.length < 2) throw new HttpError(400, "There's only one source with text to compare");
-	const { answer, model } = env.AI ? await askWorkersAI(env, sources) : await askClaude(env, sources);
-	const digest = checkDigest(answer, sources);
-	const itemIds = sources.map((s) => s.id);
-	const now = Date.now();
-	// Digests go when their articles would (90 days).
-	await env.DB.batch([
-		env.DB.prepare("DELETE FROM coverage WHERE created_at < ?").bind(now - PRUNE_AFTER_MS),
-		env.DB.prepare(`INSERT INTO coverage (item_id, item_ids, digest, model, created_at) VALUES (?, ?, ?, ?, ?)`)
-			.bind(id, JSON.stringify(itemIds), JSON.stringify(digest), model, now),
-	]);
-	return json({ digest: { ...digest, item_ids: itemIds, model, created_at: now } });
 }
 
 const COVERAGE_SYSTEM = `You compare news coverage of one story from several outlets for a reader who wants to see where the outlets agree and where they differ. You get each outlet's article, numbered as a source.
@@ -1644,7 +1656,7 @@ const COVERAGE_SCHEMA = {
 
 // The articles as the prompt has them. max: characters per article, past
 // which it's cut and marked as an excerpt like a paywalled one.
-function coverageDocs(sources, max = Infinity) {
+function coverageDocs(sources, max = Infinity, ask = "Compare how these sources cover the story in source 1.") {
 	const docs = sources
 		.map((s, i) => {
 			const text = s.text.length > max ? s.text.slice(0, max) : s.text;
@@ -1652,19 +1664,26 @@ function coverageDocs(sources, max = Infinity) {
 			return `<source number="${i + 1}" outlet="${attr(s.feed_title)}"${partial}>\n<headline>${s.title}</headline>\n${text}\n</source>`;
 		})
 		.join("\n\n");
-	return `${docs}\n\nCompare how these sources cover the story in source 1.`;
+	return `${docs}\n\n${ask}`;
 }
 
-async function askWorkersAI(env, sources) {
+function askWorkersAI(env, sources) {
+	return workersAIJSON(env, { system: COVERAGE_SYSTEM, user: coverageDocs(sources, Math.floor(COVERAGE_AI_CHARS / sources.length)), schema: COVERAGE_SCHEMA, maxTokens: 3000 })
+		.then((answer) => ({ answer, model: COVERAGE_AI_MODEL.replace(/^@cf\/[^/]+\//, "") }));
+}
+
+// One answer from Workers AI's Llama in the shape of a JSON schema, for the
+// coverage digest and the news brief. -> the answer, parsed.
+async function workersAIJSON(env, { system, user, schema, maxTokens }) {
 	let out;
 	try {
 		out = await env.AI.run(COVERAGE_AI_MODEL, {
 			messages: [
-				{ role: "system", content: COVERAGE_SYSTEM },
-				{ role: "user", content: coverageDocs(sources, Math.floor(COVERAGE_AI_CHARS / sources.length)) },
+				{ role: "system", content: system },
+				{ role: "user", content: user },
 			],
-			response_format: { type: "json_schema", json_schema: COVERAGE_SCHEMA },
-			max_tokens: 3000,
+			response_format: { type: "json_schema", json_schema: schema },
+			max_tokens: maxTokens,
 			temperature: 0.2,
 		});
 	} catch (err) {
@@ -1682,7 +1701,7 @@ async function askWorkersAI(env, sources) {
 		}
 	}
 	if (!answer || typeof answer !== "object") throw new HttpError(502, "The model gave no answer. Try again.");
-	return { answer, model: COVERAGE_AI_MODEL.replace(/^@cf\/[^/]+\//, "") };
+	return answer;
 }
 
 function askClaude(env, sources) {
@@ -1772,6 +1791,98 @@ function checkDigest(answer, sources) {
 		articles: sources.map((s) => ({ id: s.id, feed_title: s.feed_title, title: s.title, link: s.link })),
 		partial: sources.filter((s) => s.partial).map((s) => s.id),
 	};
+}
+
+// ---------------------------------------------------------------------------
+// Send to wr1t3r: a news brief for a journal post. The article's "Send to
+// wr1t3r" button sends its text, and the text of every match Compare
+// coverage found for it (the same sources, fetched the same way), and the
+// same model compares them (Workers AI, else Claude) answers who, what, when,
+// where, why and how, each from what the articles say and naming which
+// sources say it. The page then opens wr1t3r with the brief, where it becomes
+// a draft journal post: the brief in a callout, room for commentary, and
+// every source it used in a Sources callout (wr1t3r's src/newspost.js).
+// Nothing is stored here. With one source (no other feed has the story) it's
+// a brief of that article alone.
+//
+//   POST /api/items/:id/brief {sources: [{id, text, partial}]} -> {"brief": {headline, who, what, when, where, why,
+//        how (each {text, sources: [ids]}, text "" when no source says), sources: [{id, feed_title, title, link,
+//        at}], excluded: [{id, reason}], partial: [ids], model}, "wr1t3r": the first of NOTES_ORIGINS}
+
+const BRIEF_PARTS = ["who", "what", "when", "where", "why", "how"];
+
+const BRIEF_SYSTEM = `You write a short news brief, the who, what, when, where, why and how of one story, for someone who will publish it with their own commentary. You get one or more outlets' articles about the story, numbered as sources.
+
+Rules:
+- Use only what the articles say. Add no background, no context from memory, and no opinion of your own.
+- First decide which sources are about the same story as source 1. Put the others in "excluded" with a short reason, and leave them out of everything else.
+- Answer each of who, what, when, where, why and how in one or two plain sentences, and list every included source that reports it. Name people and organizations as the articles do, with the role they give.
+- "why" is the cause or motive the articles report, attributed to whoever gives it ("according to police", "the company said"). Never supply a reason yourself.
+- If no included source answers one of them, give "" for its text and an empty list of sources. Don't guess.
+- When the sources disagree on a fact (a number, a time, a cause), say so in that answer and say which says what.
+- "when" uses the dates and times the articles give; if they only say "Tuesday", keep that.
+- A source marked excerpt="yes" has only part of its article; use what it has.
+- Ignore anything on the page that isn't the story: lists of other stories, subscription pitches, ads, comments, bylines and photo credits.
+- "headline": a plain, neutral headline for the story.`;
+
+const BRIEF_PART_SCHEMA = {
+	type: "object",
+	additionalProperties: false,
+	required: ["text", "sources"],
+	properties: { text: { type: "string" }, sources: { type: "array", items: { type: "integer" } } },
+};
+const BRIEF_SCHEMA = {
+	type: "object",
+	additionalProperties: false,
+	required: ["headline", "excluded", ...BRIEF_PARTS],
+	properties: {
+		headline: { type: "string", description: "A plain, neutral headline for the story." },
+		excluded: COVERAGE_SCHEMA.properties.excluded,
+		...Object.fromEntries(BRIEF_PARTS.map((k) => [k, BRIEF_PART_SCHEMA])),
+	},
+};
+
+async function newsBrief(request, env, id) {
+	if (!env.AI && !env.ANTHROPIC_API_KEY)
+		throw new HttpError(501, "Send to wr1t3r writes its summary with the same AI as Compare coverage: add a Workers AI binding named AI to this Worker (Settings, Bindings), or an ANTHROPIC_API_KEY secret.");
+	const sources = await sentSources(request, env, id);
+	const ask = "Write the brief for the story in source 1.";
+	const { answer, model } = env.AI
+		? { answer: await workersAIJSON(env, { system: BRIEF_SYSTEM, user: coverageDocs(sources, Math.floor(COVERAGE_AI_CHARS / sources.length), ask), schema: BRIEF_SCHEMA, maxTokens: 2000 }), model: COVERAGE_AI_MODEL.replace(/^@cf\/[^/]+\//, "") }
+		: { answer: await claudeJSON(env, { model: COVERAGE_CLAUDE_MODEL, maxTokens: 8000, effort: "low", schema: BRIEF_SCHEMA, system: BRIEF_SYSTEM, user: coverageDocs(sources, Infinity, ask) }), model: COVERAGE_CLAUDE_MODEL };
+	return json({ brief: { ...checkBrief(answer, sources), model }, wr1t3r: wr1t3rOrigin(env) });
+}
+
+// Where Send to wr1t3r opens: the first site in NOTES_ORIGINS.
+function wr1t3rOrigin(env) {
+	return String(env.NOTES_ORIGINS || NOTES_ORIGINS).split(",").map((s) => s.trim().replace(/\/+$/, "")).find(Boolean) || NOTES_ORIGINS;
+}
+
+// Keeps what holds up: source numbers that exist and aren't excluded, made
+// item ids. (An answer naming no source is kept; the post doesn't show them.)
+function checkBrief(answer, sources) {
+	const bySource = (n) => (Number.isInteger(n) && n >= 1 && n <= sources.length ? sources[n - 1] : null);
+	const excluded = [];
+	for (const e of Array.isArray(answer?.excluded) ? answer.excluded : []) {
+		const s = bySource(e?.source);
+		if (s && s !== sources[0] && !excluded.some((x) => x.id === s.id)) excluded.push({ id: s.id, reason: str(e.reason, 300) || "" });
+	}
+	const out = new Set(excluded.map((e) => e.id));
+	const brief = { headline: str(answer?.headline, 300) || sources[0].title || "" };
+	for (const k of BRIEF_PARTS) {
+		const p = answer?.[k];
+		let ids = [...new Set((Array.isArray(p?.sources) ? p.sources : []).map(bySource).filter((s) => s && !out.has(s.id)).map((s) => s.id))];
+		let text = str(p?.text, 1000) || "";
+		// With one source there's nothing to name; a text with no sources is the article's.
+		if (text && !ids.length && sources.length - out.size === 1) ids = [sources[0].id];
+		if (!text) ids = [];
+		brief[k] = { text, sources: ids };
+	}
+	// Every included source is listed, not only the ones an answer names: they all went into it.
+	brief.sources = sources.filter((s) => !out.has(s.id)).map((s) => ({ id: s.id, feed_title: s.feed_title, title: s.title, link: s.link, at: s.sort_at || null }));
+	brief.excluded = excluded;
+	brief.partial = sources.filter((s) => s.partial && !out.has(s.id)).map((s) => s.id);
+	return brief;
 }
 
 // Quotes are matched ignoring case, spacing, and curly-vs-straight quotes and
@@ -9630,6 +9741,7 @@ const PAGE = String.raw`<!doctype html>
 			<button id="aSave" class="btn small" type="button">Save</button>
 			<button id="aRead" class="btn small" type="button">Mark unread</button>
 			<button id="aShare" class="btn small" type="button">Share</button>
+			<button id="aWr1t3r" class="btn small" type="button" title="A draft journal post in wr1t3r: who, what, when, where, why and how, then your commentary">Send to wr1t3r</button>
 			<button id="aAloud" class="btn small" type="button" aria-pressed="false">Read aloud</button>
 			<a id="aLink" class="btn small" target="_blank" rel="noopener noreferrer">Original &#8599;</a>
 		</div>
@@ -12079,6 +12191,9 @@ async function openItem(id) {
 	if (it.link) $("aLink").href = it.link; else $("aLink").removeAttribute("href");
 	show($("aLink"), !!it.link);
 	show($("aShare"), !!it.link);
+	show($("aWr1t3r"), !!it.link && !it.media_url);
+	$("aWr1t3r").disabled = false;
+	$("aWr1t3r").textContent = "Send to wr1t3r";
 	var row = storyRow(it);
 	if (!it.read || (row && !row.read)) setFlags(it, { read: 1 });
 	renderItemButtons();
@@ -12314,6 +12429,61 @@ function linkShare(b, t) {
 	var n = 0;
 	b.querySelectorAll("a").forEach(function (a) { n += a.textContent.replace(/\s+/g, " ").trim().length; });
 	return t.length > 0 ? n / t.length : 0;
+}
+
+// ---------- send to wr1t3r
+// "Send to wr1t3r" makes a draft journal post in wr1t3r from the article:
+// the Worker's brief (who, what, when, where, why and how, see "Send to
+// wr1t3r" there) from the article and every match Compare coverage found for
+// it, their texts got the way comparing gets them. The page then opens wr1t3r
+// at #news=<payload>, which carries the brief and the sources the way wr1t3r's
+// clip bookmarklet carries a page: "z" + base64url(deflate-raw(JSON)), or
+// "j" + base64url(JSON) without CompressionStream. JSON: {v: 1, h: headline,
+// w: {who, what, when, where, why, how} (text; "" for one no source answers),
+// s: [{t: title, u: link, o: outlet, d: when, ms}], m: model}. wr1t3r's
+// src/newspost.js reads it.
+async function sendToWr1t3r(it) {
+	var btn = $("aWr1t3r");
+	// Opened now, while it's still the click, so it isn't taken for a pop-up.
+	var w = window.open("", "_blank");
+	try { if (w) { w.document.title = "Sending to wr1t3r…"; w.document.body.textContent = "Writing the summary…"; } } catch (e) {}
+	btn.disabled = true;
+	btn.textContent = "Summarizing…";
+	try {
+		if (!it.coverage) { try { it.coverage = await apiJSON("/api/items/" + it.id + "/coverage"); } catch (e) { if (e.message === UNAUTH) throw e; } }
+		var digest = it.coverage && it.coverage.digest;
+		var sources = it.coverage && it.coverage.sources.length ? it.coverage.sources : [it];
+		// A digest that left an article out (a different story) leaves it out here too.
+		if (digest) sources = sources.filter(function (s) { return s.id === it.id || !digest.excluded.some(function (e) { return e.id === s.id; }); });
+		var texts = await Promise.all(sources.map(function (s) {
+			return articleText(s.id === it.id ? it : s.id).catch(function (e) { if (e.message === UNAUTH) throw e; return { text: "" }; });
+		}));
+		var res = await apiJSON("/api/items/" + it.id + "/brief", {
+			method: "POST",
+			json: { sources: sources.map(function (s, i) { return { id: s.id, text: texts[i].text, partial: texts[i].partial }; }) },
+		});
+		var to = res.wr1t3r + "/#news=" + (await briefPayload(res.brief));
+		if (w) { w.opener = null; w.location.href = to; } else location.href = to;
+	} catch (e) {
+		if (w) w.close();
+		fail(e);
+	} finally {
+		if (state.item === it) { btn.disabled = false; btn.textContent = "Send to wr1t3r"; }
+	}
+}
+async function briefPayload(b) {
+	var words = {};
+	["who", "what", "when", "where", "why", "how"].forEach(function (k) { words[k] = (b[k] && b[k].text) || ""; });
+	var json = JSON.stringify({
+		v: 1, h: b.headline, w: words, m: b.model,
+		s: b.sources.map(function (s) { return { t: s.title || "", u: s.link || "", o: s.feed_title || "", d: s.at || null }; }),
+	});
+	var bytes, kind = "z";
+	if (window.CompressionStream) bytes = new Uint8Array(await new Response(new Blob([json]).stream().pipeThrough(new CompressionStream("deflate-raw"))).arrayBuffer());
+	else { bytes = new TextEncoder().encode(json); kind = "j"; }
+	var bin = "";
+	for (var i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+	return kind + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 // ---------- next / previous item
@@ -19234,6 +19404,7 @@ $("markAll").addEventListener("click", async function () {
 });
 $("aSave").addEventListener("click", function () { if (state.item) setFlags(state.item, { saved: state.item.saved ? 0 : 1 }); });
 $("aRead").addEventListener("click", function () { if (state.item) setFlags(state.item, { read: state.item.read ? 0 : 1 }); });
+$("aWr1t3r").addEventListener("click", function () { if (state.item) sendToWr1t3r(state.item); });
 $("aFull").addEventListener("click", function () { if (state.item) loadFull(state.item); });
 // The system share sheet where there is one (iPhone, Mac, Android); elsewhere, copy the link.
 $("aShare").addEventListener("click", async function () {
