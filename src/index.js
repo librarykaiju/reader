@@ -4639,8 +4639,9 @@ async function previewPart(env, id, url) {
 // has nothing on gets no terms rather than guessed ones.
 //
 // A record is filled the first time anyone opens it and kept (record_at);
-// one that got no appeal terms is tried again after a day, or at once by
-// Look up records, and record_from.appeal_error says why it got none.
+// one that got no appeal terms or no jacket copy is tried again after a day,
+// or at once by Look up records, and record_from.appeal_error says why it got
+// no terms.
 // Anything typed in Edit details is marked "edited" and never replaced.
 
 const APPEAL = {
@@ -4760,8 +4761,10 @@ async function fileRecord(env, book) {
 
 // Open Library, then Google Books: {blurb, pages, catalog, from: {blurb,
 // pages, catalog: {field: source}}}, each only from a match with the same
-// title and author. need: the catalog fields still wanted.
-async function onlineRecord(title, author, need = CATALOG_FIELDS) {
+// title and author. need: the catalog fields still wanted. Google Books
+// without a key shares one daily quota with everyone else calling it keyless,
+// and it's often spent (429), so GOOGLE_BOOKS_KEY, when set, goes with it.
+async function onlineRecord(env, title, author, need = CATALOG_FIELDS) {
 	const want = looseTitle(title), out = { blurb: null, pages: null, catalog: {}, from: { catalog: {} } };
 	const take = (found, source) => {
 		for (const [k, v] of Object.entries(cleanCatalog(found))) {
@@ -4786,14 +4789,19 @@ async function onlineRecord(title, author, need = CATALOG_FIELDS) {
 			year: hit.first_publish_year, publisher: (hit.publisher || [])[0], language: (hit.language || []).includes("eng") ? "eng" : (hit.language || [])[0],
 			isbn: (hit.isbn || []).find((i) => i.length === 13) || (hit.isbn || [])[0], classification: (hit.ddc || [])[0] || (hit.lcc || [])[0],
 		}, "openlibrary");
+		const descOf = (x) => blurbText(typeof x?.description === "string" ? x.description : x?.description?.value);
 		const work = await lookupJSON(`https://openlibrary.org${hit.key}.json`);
-		const desc = blurbText(typeof work.description === "string" ? work.description : work.description?.value);
+		// Many works have no description of their own while one of their editions does.
+		let desc = descOf(work);
+		if (!desc) desc = ((await lookupJSON(`https://openlibrary.org${hit.key}/editions.json?limit=20`)).entries || []).map(descOf).find(Boolean) || null;
 		if (desc) { out.blurb = desc; out.from.blurb = "openlibrary"; }
-	}, null, 8000);
+	}, null, 10000);
 	if (done()) return out;
 	await within(async () => {
 		const q = [`intitle:${title}`].concat(author ? [`inauthor:${String(author).split(",")[0]}`] : []).join(" ");
-		const data = await lookupJSON("https://www.googleapis.com/books/v1/volumes?" + new URLSearchParams({ q, maxResults: "5", printType: "books" }));
+		const params = { q, maxResults: "5", printType: "books" };
+		if (env.GOOGLE_BOOKS_KEY) params.key = env.GOOGLE_BOOKS_KEY;
+		const data = await lookupJSON("https://www.googleapis.com/books/v1/volumes?" + new URLSearchParams(params));
 		for (const it of data.items || []) {
 			const v = it.volumeInfo || {};
 			if (!same(v.title || "") || !byAuthor(v.authors)) continue;
@@ -4905,6 +4913,9 @@ function recordDue(book, soon) {
 	const r = recordJSON(book);
 	// Records looked up before catalog details existed get them once.
 	if (!r.from.catalog) return true;
+	// No jacket copy (the sources were down, or out of quota) is tried again, as appeal terms are.
+	const stale = soon || Date.now() - book.record_at > RECORD_RETRY_MS;
+	if (!r.blurb && r.from.blurb !== "edited" && stale) return true;
 	return !r.appeal && r.from.appeal !== "edited" && (soon || Date.now() - book.record_at > RECORD_RETRY_MS);
 }
 
@@ -4932,7 +4943,7 @@ async function fillRecord(env, book, refresh) {
 	for (const [k, v] of Object.entries(file.catalog || {})) if (!catalog[k]) { catalog[k] = v; catFrom[k] = "file"; }
 	const need = CATALOG_FIELDS.filter((k) => !catalog[k]);
 	if (!blurb || (!pages && !audio) || need.length) {
-		const online = await onlineRecord(book.title, book.author || "", need);
+		const online = await onlineRecord(env, book.title, book.author || "", need);
 		if (!blurb && online.blurb) { blurb = online.blurb; from.blurb = online.from.blurb; }
 		if (!pages && !audio && online.pages) { pages = online.pages; from.pages = online.from.pages; }
 		for (const [k, v] of Object.entries(online.catalog)) { catalog[k] = v; catFrom[k] = online.from.catalog[k]; }
