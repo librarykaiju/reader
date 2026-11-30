@@ -29,6 +29,9 @@ OWNER_NAME = "Brandon"
 #   npx wrangler secret put TURNSTILE_SECRET
 # Leave it out and the form works without the check.
 TURNSTILE_SITE_KEY = "0x4AAAAAAFrq7rE_nOxB_Qvu"
+# Saved articles in wr1t3r (docs/setup.md): the vault folder they go in, the
+# same as wr1t3r's ARTICLES_FOLDER.
+ARTICLES_FOLDER = "content/docs/articles"
 
 # Audiobooks from Audiobookshelf (docs/setup.md, "Audiobooks"): new and
 # changed ones every 30 minutes. Does nothing until ABS_URL and ABS_TOKEN are set.
