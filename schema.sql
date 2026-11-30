@@ -68,6 +68,9 @@ CREATE TABLE IF NOT EXISTS items (
 	media_len REAL,
 	-- Items on the same story (one feed) share the first one's id; NULL = on its own.
 	story_id INTEGER,
+	-- A saved article's note in wr1t3r (migration 0026), e.g. "docs/articles/2026-11-30 Title.md";
+	-- its content is NULL then (see "Saved articles in wr1t3r" in src/index.js).
+	article_path TEXT,
 	UNIQUE (feed_id, guid)
 );
 
