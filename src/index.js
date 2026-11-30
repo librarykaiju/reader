@@ -18,6 +18,12 @@
 //   NOTES_ORIGINS        optional; sites whose pages may call GET /api/export from the browser, comma separated
 //                        (default https://wr1t3r.brandonj.ink; http://localhost always). The first is where
 //                        an article's "Send to wr1t3r" opens
+//   WR1T3R_ARTICLES_TOKEN  secret, optional; the same string as wr1t3r's ARTICLES_TOKEN. With it, Save writes
+//                        the article to wr1t3r as a Markdown note (see "Saved articles in wr1t3r"); without it,
+//                        Save keeps the article here, as before
+//   WR1T3R_URL           optional; wr1t3r's address for that (default: the first of NOTES_ORIGINS)
+//   ARTICLES_FOLDER      optional; the folder in wr1t3r they go in (default docs/articles; must match wr1t3r's)
+//   TIMEZONE             optional; the day a saved article is dated by in wr1t3r (default America/Chicago)
 //   OWNER_NAME           optional; your name on the family welcome page ("Welcome to Brandon's library")
 //   TURNSTILE_SITE_KEY   optional; with TURNSTILE_SECRET (a secret), a Cloudflare Turnstile check on the
 //                        library card request form (docs/setup.md, "Family library")
@@ -62,7 +68,9 @@
 //                                  in related, plus parsed, how many articles it looked at; see "Top stories")
 //   POST   /api/items              {feed_id, items: [...], image?} -- one feed's refresh (image: its artwork)
 //                                  (podcasts/videos: each with notes, a short plain-text preview of its show notes)
-//   GET    /api/items/:id          one item, with its content
+//   GET    /api/items/:id          one item, with its content (article_path: its note in wr1t3r, once saved there)
+//   POST   /api/items/:id/article  {markdown} -> {"path", "open", "existed"}: saves the article as a note in wr1t3r
+//                                  and keeps only its row here (see "Saved articles in wr1t3r"); 501 when not set up
 //   PATCH  /api/items/:id          {read?, saved?, content?, media_pos?, media_len?} (read covers its whole story)
 //   POST   /api/items/mark-read    {feed?, tag?} or {ids: [...]} (ids: those items and their stories,
 //                                  as the list marks rows read on scroll)
@@ -364,6 +372,8 @@ async function api(request, env, url) {
 	}
 	const brief = p.match(/^\/api\/items\/(\d+)\/brief$/);
 	if (brief && m === "POST") return newsBrief(request, env, toId(brief[1]));
+	const art = p.match(/^\/api\/items\/(\d+)\/article$/);
+	if (art && m === "POST") return saveArticle(request, env, toId(art[1]));
 	if ((id = matchId(p, "/api/items/"))) {
 		if (m === "GET") return getItem(env, id);
 		if (m === "PATCH") return updateItem(request, env, id);
@@ -846,7 +856,7 @@ async function deleteFeed(env, id) {
 // Items
 
 const ITEM_LIST_COLUMNS = `i.id, i.feed_id, f.title AS feed_title, i.title, i.link, i.author,
-	i.published_at, i.created_at, i.read, i.saved, i.content IS NOT NULL AS has_content,
+	i.published_at, i.created_at, i.read, i.saved, i.content IS NOT NULL AS has_content, i.article_path,
 	i.media_url, i.media_type, i.media_pos, i.media_len, f.image_url AS feed_image,
 	COALESCE(i.published_at, i.created_at) AS sort_at`;
 
@@ -991,6 +1001,9 @@ async function getItem(env, id) {
 		.bind(id)
 		.first();
 	if (!item) throw new HttpError(404, "No such item");
+	if (item.article_path) {
+		try { item.article_open = wr1t3rBase(env) + "/#" + encodeURIComponent(item.article_path); } catch { /* no link, then */ }
+	}
 	return json({ item });
 }
 
@@ -1237,7 +1250,8 @@ async function updateItem(request, env, id) {
 	if (body.content !== undefined) {
 		if (body.content !== null && typeof body.content !== "string") throw new HttpError(400, "content must be a string");
 		if (body.content && body.content.length > MAX_CONTENT_CHARS) throw new HttpError(413, "content is too long");
-		sets.push("content = ?");
+		// An article saved to wr1t3r keeps no copy here.
+		sets.push("content = CASE WHEN article_path IS NULL THEN ? END");
 		params.push(body.content || null);
 	}
 	if (!sets.length && body.read === undefined) throw new HttpError(400, "Nothing to change");
@@ -1856,6 +1870,123 @@ async function newsBrief(request, env, id) {
 // Where Send to wr1t3r opens: the first site in NOTES_ORIGINS.
 function wr1t3rOrigin(env) {
 	return String(env.NOTES_ORIGINS || NOTES_ORIGINS).split(",").map((s) => s.trim().replace(/\/+$/, "")).find(Boolean) || NOTES_ORIGINS;
+}
+
+// ---------------------------------------------------------------------------
+// Saved articles in wr1t3r
+//
+// With WR1T3R_ARTICLES_TOKEN set, saving an article (not a podcast episode or
+// a video) writes it to wr1t3r as a plain Markdown note in ARTICLES_FOLDER
+// (docs/articles), and this database keeps only its row: title, link, feed,
+// read and saved, and article_path, where the note is. Its stored copy
+// (content) is dropped once the note is written, and isn't cached again, so
+// opening it here fetches the page afresh; the note is the kept copy.
+//
+// The page turns the article into Markdown (it has the DOM) and sends the
+// body; the properties up top are written here, from the row: title, url,
+// author, site (the feed), published, saved (today, in TIMEZONE), tags (the
+// feed's tag names) and reader (a link back). The note is named
+// "<saved date> <title>.md"; a name already taken gets " 2", " 3"... Notes
+// are only ever added: wr1t3r's ARTICLES_TOKEN can't replace or delete one,
+// so un-saving here leaves the note in wr1t3r, and saving again doesn't make
+// a second one.
+//
+// Notes and highlights aren't kept for articles, and neither is how far you
+// got: the note is the article as it was saved.
+
+const ARTICLES_FOLDER = "docs/articles";
+const ARTICLE_MAX_CHARS = 1_000_000;
+const ARTICLE_TIMEOUT_MS = 20000;
+
+function articlesFolder(env) {
+	const f = String(env.ARTICLES_FOLDER || ARTICLES_FOLDER).trim().replace(/^\/+|\/+$/g, "");
+	return f.split("/").every((seg) => seg && seg !== ".." && !seg.startsWith(".")) ? f : ARTICLES_FOLDER;
+}
+
+function wr1t3rBase(env) {
+	const raw = String(env.WR1T3R_URL || wr1t3rOrigin(env)).trim().replace(/\/+$/, "");
+	let u;
+	try { u = new URL(raw); } catch { throw new HttpError(500, "WR1T3R_URL isn't an address"); }
+	if (u.protocol !== "https:" && !(u.protocol === "http:" && /^(localhost|127\.0\.0\.1)$/.test(u.hostname))) throw new HttpError(500, "WR1T3R_URL must start with https://");
+	return u.origin + u.pathname.replace(/\/+$/, "");
+}
+
+// A file name wr1t3r (and Obsidian, and Windows) takes: no slashes, colons,
+// wildcards, link characters or leading dots.
+function noteName(title) {
+	return String(title || "Untitled").replace(/[\\/:*?"<>|#^\[\]\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim().replace(/^\.+/, "").slice(0, 100).trim() || "Untitled";
+}
+
+// The day in TIMEZONE (default America/Chicago, as wr1t3r's), as YYYY-MM-DD.
+function localDay(env, at) {
+	try { return new Intl.DateTimeFormat("en-CA", { timeZone: env.TIMEZONE || "America/Chicago", year: "numeric", month: "2-digit", day: "2-digit" }).format(at); }
+	catch { return new Date(at).toISOString().slice(0, 10); }
+}
+
+// The note: YAML properties, the title, then the body the page made.
+function articleNote(row, tags, body, day, readerUrl) {
+	const q = (v) => JSON.stringify(String(v));
+	const out = ["---", "title: " + q(row.title || "Untitled")];
+	if (row.link) out.push("url: " + q(row.link));
+	if (row.author) out.push("author: " + q(row.author));
+	if (row.feed_title) out.push("site: " + q(row.feed_title));
+	if (row.published_at) out.push("published: " + new Date(row.published_at).toISOString().slice(0, 10));
+	out.push("saved: " + day);
+	out.push("tags: [" + tags.map((t) => q(String(t).trim().replace(/\s+/g, "-"))).join(", ") + "]");
+	out.push("reader: " + q(readerUrl));
+	out.push("---", "", "# " + String(row.title || "Untitled").replace(/\s+/g, " ").trim(), "", String(body).trim(), "");
+	return out.join("\n");
+}
+
+async function saveArticle(request, env, id) {
+	const token = String(env.WR1T3R_ARTICLES_TOKEN || "").trim();
+	if (!token) throw new HttpError(501, "Saving to wr1t3r isn't set up: add a WR1T3R_ARTICLES_TOKEN secret, the same string as wr1t3r's ARTICLES_TOKEN.");
+	const body = await readJSON(request);
+	const row = await env.DB.prepare(
+		`SELECT i.id, i.title, i.link, i.author, i.published_at, i.media_url, i.article_path, i.feed_id, f.title AS feed_title
+		FROM items i JOIN feeds f ON f.id = i.feed_id WHERE i.id = ?`,
+	).bind(id).first();
+	if (!row) throw new HttpError(404, "No such item");
+	if (row.media_url) throw new HttpError(400, "Episodes and videos are saved here, not in wr1t3r");
+	const base = wr1t3rBase(env);
+	const open = (path) => base + "/#" + encodeURIComponent(path);
+	// Saved before: the note is still there, so it's saved again without a second one.
+	if (row.article_path) {
+		await env.DB.prepare("UPDATE items SET saved = 1, content = NULL WHERE id = ?").bind(id).run();
+		return json({ path: row.article_path, open: open(row.article_path), existed: true });
+	}
+	const markdown = typeof body.markdown === "string" ? body.markdown : "";
+	if (!markdown.trim()) throw new HttpError(400, "markdown: the article's text");
+	if (markdown.length > ARTICLE_MAX_CHARS) throw new HttpError(413, "The article is too long");
+	const { results: tagRows } = await env.DB.prepare(
+		"SELECT t.name FROM feed_tags ft JOIN tags t ON t.id = ft.tag_id WHERE ft.feed_id = ? ORDER BY t.name COLLATE NOCASE",
+	).bind(row.feed_id).all();
+	const day = localDay(env, Date.now());
+	const text = articleNote(row, tagRows.map((t) => t.name), markdown, day, new URL(request.url).origin + "/#/item/" + id);
+	const stem = articlesFolder(env) + "/" + day + " " + noteName(row.title);
+	let path = null;
+	for (let n = 1; n <= 20 && !path; n++) {
+		const tryPath = stem + (n > 1 ? " " + n : "") + ".md";
+		let res;
+		try {
+			res = await fetch(base + "/api/file?path=" + encodeURIComponent(tryPath), {
+				method: "PUT",
+				body: text,
+				headers: { Authorization: "Bearer " + token, "If-None-Match": "*", "Content-Type": "text/markdown; charset=utf-8" },
+				signal: AbortSignal.timeout(ARTICLE_TIMEOUT_MS),
+			});
+		} catch (e) {
+			throw new HttpError(502, `Couldn't reach wr1t3r at ${base} (${e?.name === "TimeoutError" ? "it took too long" : e?.message || e}).`);
+		}
+		await res.body?.cancel();
+		if (res.ok) path = tryPath;
+		else if (res.status === 412) continue; // the name is taken
+		else if (res.status === 401) throw new HttpError(502, "wr1t3r turned the token down. Its ARTICLES_TOKEN and this Worker's WR1T3R_ARTICLES_TOKEN must be the same string (and wr1t3r needs the version that takes it).");
+		else throw new HttpError(502, `wr1t3r answered ${res.status}.`);
+	}
+	if (!path) throw new HttpError(409, "wr1t3r already has 20 notes by that name");
+	await env.DB.prepare("UPDATE items SET saved = 1, article_path = ?, content = NULL WHERE id = ?").bind(path, id).run();
+	return json({ path, open: open(path), existed: false });
 }
 
 // Keeps what holds up: source numbers that exist and aren't excluded, made
@@ -9670,6 +9801,9 @@ const PAGE = String.raw`<!doctype html>
 	<h2>Notes</h2>
 	<button id="exportNotes" class="btn small" type="button">Export notes</button>
 	<p class="hint">Every book's highlights and audiobook bookmarks, one Markdown file per book, in a zip for an Obsidian vault.</p>
+	<h2>Saved articles</h2>
+	<button id="moveSaved" class="btn small" type="button">Move saved articles to wr1t3r</button>
+	<p class="hint">Save writes an article to wr1t3r as a Markdown note in docs/articles, and Reader keeps only its place in Saved. This moves the ones saved before, the same way. Each one's copy here is dropped once its note is in wr1t3r.</p>
 	<h2>Offline</h2>
 	<a href="#/downloads" id="downloadsLink" class="btn small">Downloads</a>
 	<p class="hint">What's on this device, the space it takes, and auto-download.</p>
@@ -9750,6 +9884,7 @@ const PAGE = String.raw`<!doctype html>
 		<div id="aMeta" class="meta"></div>
 		<div class="actions">
 			<button id="aSave" class="btn small" type="button">Save</button>
+			<a id="aNote" class="btn small" target="_blank" rel="noopener" title="This article's note in wr1t3r" hidden>In wr1t3r &#8599;</a>
 			<button id="aRead" class="btn small" type="button">Mark unread</button>
 			<button id="aShare" class="btn small" type="button">Share</button>
 			<button id="aWr1t3r" class="btn small" type="button" title="A draft journal post in wr1t3r: who, what, when, where, why and how, then your commentary">Send to wr1t3r</button>
@@ -11637,7 +11772,7 @@ function renderItems() {
 		dot.setAttribute("aria-label", it.read ? "" : "Unread");
 		a.append(dot, h("span", "t", it.title || "Untitled"));
 		var meta = [it.feed_title, it.sources ? it.sources + " feeds" : "", ago(it.published_at || it.created_at)].filter(Boolean).join(" · ");
-		a.append(h("span", "m", meta + (it.saved ? " · ★ Saved" : "")));
+		a.append(h("span", "m", meta + (it.saved ? (it.article_path ? " · ★ In wr1t3r" : " · ★ Saved") : "")));
 		li.append(a, markButton(it, li));
 		// The rest of the story, under its newest item: one entry, one count.
 		if (it.related && it.related.length) {
@@ -12240,8 +12375,9 @@ async function loadFull(it) {
 		body.textContent = "";
 		while (holder.firstChild) body.appendChild(holder.firstChild);
 		enhanceEmbeds(body);
-		// Keep it, so the next open is instant (it's re-sanitized every time).
-		if (html.length < 400000) {
+		// Keep it, so the next open is instant (it's re-sanitized every time);
+		// not for an article saved to wr1t3r, whose note is the kept copy.
+		if (html.length < 400000 && !it.article_path) {
 			it.content = html;
 			api("/api/items/" + it.id, { method: "PATCH", json: { content: html } }).catch(function () {});
 		}
@@ -12567,6 +12703,8 @@ function renderItemButtons() {
 	if (!it) return;
 	$("aSave").textContent = it.saved ? "★ Saved" : "Save";
 	$("aSave").setAttribute("aria-pressed", String(!!it.saved));
+	if (it.article_open) $("aNote").href = it.article_open; else $("aNote").removeAttribute("href");
+	show($("aNote"), !!(it.saved && it.article_open));
 	$("aRead").textContent = it.read ? "Mark unread" : "Mark read";
 }
 async function setFlags(it, patch) {
@@ -12606,6 +12744,204 @@ function applyFlags(it, patch) {
 		});
 	}
 	renderItemButtons();
+}
+
+// ---------- saved articles in wr1t3r
+// With the Worker's WR1T3R_ARTICLES_TOKEN set, saving an article writes it to
+// wr1t3r as a plain Markdown note (in docs/articles) and Reader keeps only
+// its row; see "Saved articles in wr1t3r" in the Worker, which writes the
+// properties up top. The page makes the body: the article as reading it
+// shows it (its stored copy, or for a teaser the page fetched and
+// extracted), turned into Markdown here. Without the token the Worker says
+// 501, and Save keeps the article here, as before. Episodes and videos are
+// always saved here. Un-saving leaves the note in wr1t3r.
+var articlesOff = false;
+
+// The article's sanitized HTML, in a detached div.
+async function articleRoot(it) {
+	var base = it.link || it.site_url || location.href, holder = h("div");
+	if (it.content) holder.append(sanitize(it.content, base));
+	if (it.link && holder.textContent.trim().length < 600) {
+		try {
+			var page = await proxyGet(it.link), ex = extract(page.text, page.url), full = h("div");
+			full.append(sanitize(ex.html, ex.base));
+			if (full.textContent.trim().length > holder.textContent.trim().length) holder = full;
+		} catch (e) { if (e.message === UNAUTH || !holder.textContent.trim()) throw e; }
+	}
+	return holder;
+}
+
+// Markdown from sanitized article HTML: headings (an article's own h1 is a
+// ## under the note's title), paragraphs, links, bold, italics, code, lists,
+// quotes, pictures, tables and a link for a video or audio player.
+var MD_TICK = "\x60";
+function toMarkdown(root) {
+	var SKIP = /^(SCRIPT|STYLE|NOSCRIPT|BUTTON|FORM|INPUT|SELECT|TEXTAREA|SVG|SOURCE|TEMPLATE|TRACK)$/;
+	var BLOCK = /^(P|DIV|SECTION|ARTICLE|HEADER|FOOTER|MAIN|ASIDE|NAV|H[1-6]|UL|OL|LI|BLOCKQUOTE|PRE|HR|FIGURE|FIGCAPTION|TABLE|DL|DT|DD|DETAILS|SUMMARY|IFRAME|VIDEO|AUDIO|ADDRESS)$/;
+	var each = function (list, fn) { return Array.prototype.map.call(list, fn); };
+	function esc(t) { return t.replace(/[\\\x60*_\[\]<]/g, "\\$&"); }
+	function link(u) { return /^(https?:|mailto:)/i.test(u || "") ? String(u).replace(/[ ()<>]/g, function (c) { return "%" + c.charCodeAt(0).toString(16).toUpperCase(); }) : ""; }
+	function wrap(s, m) { return s.match(/^\s*/)[0] + m + s.trim() + m + s.match(/\s*$/)[0]; }
+	function inline(n) {
+		if (n.nodeType === 3) return esc(n.nodeValue.replace(/\s+/g, " "));
+		if (n.nodeType !== 1 || SKIP.test(n.tagName)) return "";
+		var t = n.tagName;
+		if (t === "BR") return "\n";
+		if (t === "IMG") {
+			var src = link(n.getAttribute("src"));
+			return src ? "![" + esc((n.getAttribute("alt") || "").replace(/\s+/g, " ").trim()) + "](" + src + ")" : "";
+		}
+		if (t === "CODE" || t === "KBD" || t === "SAMP") {
+			var c = n.textContent.replace(/\s+/g, " ");
+			if (!c.trim()) return c;
+			var f = c.indexOf(MD_TICK) >= 0 ? MD_TICK + MD_TICK : MD_TICK;
+			return f + (f.length > 1 ? " " + c + " " : c) + f;
+		}
+		var inner = each(n.childNodes, inline).join("");
+		if (!inner.trim()) return inner;
+		if (t === "STRONG" || t === "B") return wrap(inner, "**");
+		if (t === "EM" || t === "I" || t === "CITE") return wrap(inner, "*");
+		if (t === "DEL" || t === "S" || t === "STRIKE") return wrap(inner, "~~");
+		if (t === "A") { var href = link(n.getAttribute("href")); return href ? "[" + inner.trim() + "](" + href + ")" : inner; }
+		if (BLOCK.test(t)) return " " + inner + " ";
+		return inner;
+	}
+	function oneLine(n) { return each(n.childNodes, inline).join("").replace(/\s+/g, " ").trim(); }
+	// Words at the start of a line that Markdown would take for a heading, quote or list.
+	function plain(s) { return s.replace(/^([#>+-])(\s)/gm, "\\$1$2").replace(/^(\d+)([.)])(\s)/gm, "$1\\$2$3"); }
+	function blocks(n) {
+		var out = [], buf = "";
+		function flush() {
+			var s = buf.replace(/[ \t]*\n[ \t]*/g, "\n").replace(/ {2,}/g, " ").trim();
+			if (s) out.push(plain(s));
+			buf = "";
+		}
+		each(n.childNodes, function (c) {
+			if (c.nodeType === 1 && BLOCK.test(c.tagName)) { flush(); out.push.apply(out, block(c)); }
+			else buf += inline(c);
+		});
+		flush();
+		return out;
+	}
+	function quote(s) { return s ? [s.split("\n").map(function (l) { return l ? "> " + l : ">"; }).join("\n")] : []; }
+	function list(n) {
+		var ordered = n.tagName === "OL", k = Number(n.getAttribute("start")) || 1, lines = [];
+		each(n.children, function (li) {
+			if (li.tagName !== "LI") return;
+			var mark = ordered ? (k++) + ". " : "- ", pad = " ".repeat(mark.length);
+			var body = blocks(li).join("\n");
+			lines.push(mark + body.split("\n").map(function (l, i) { return i && l ? pad + l : l; }).join("\n"));
+		});
+		return lines.length ? [lines.join("\n")] : [];
+	}
+	function table(n) {
+		var rows = Array.prototype.filter.call(n.querySelectorAll("tr"), function (r) { return r.closest("table") === n; }).map(function (r) {
+			return Array.prototype.filter.call(r.children, function (x) { return /^T[DH]$/.test(x.tagName); })
+				.map(function (x) { return oneLine(x).replace(/\|/g, "\\|"); });
+		}).filter(function (r) { return r.some(Boolean); });
+		if (!rows.length) return [];
+		var w = Math.max.apply(null, rows.map(function (r) { return r.length; }));
+		if (w === 1) return rows.map(function (r) { return plain(r[0]); });
+		var line = function (r) { while (r.length < w) r.push(""); return "| " + r.join(" | ") + " |"; };
+		return [[line(rows[0]), "|" + " --- |".repeat(w)].concat(rows.slice(1).map(line)).join("\n")];
+	}
+	function block(n) {
+		var t = n.tagName, s;
+		if (SKIP.test(t)) return [];
+		if (/^H[1-6]$/.test(t)) return (s = oneLine(n)) ? ["#".repeat(Math.max(2, Number(t[1]))) + " " + s] : [];
+		if (t === "HR") return ["---"];
+		if (t === "PRE") {
+			var code = n.textContent.replace(/^\n+|\s+$/g, ""), fence = MD_TICK + MD_TICK + MD_TICK;
+			while (code.indexOf(fence) >= 0) fence += MD_TICK;
+			var lang = ((n.querySelector("code") || n).className.match(/language-([\w+-]+)/) || [])[1] || "";
+			return code ? [fence + lang + "\n" + code + "\n" + fence] : [];
+		}
+		if (t === "BLOCKQUOTE") return quote(blocks(n).join("\n\n"));
+		if (t === "UL" || t === "OL") return list(n);
+		if (t === "TABLE") return table(n);
+		if (t === "FIGCAPTION") return (s = oneLine(n)) ? ["*" + s + "*"] : [];
+		if (t === "DT") return (s = oneLine(n)) ? ["**" + s + "**"] : [];
+		if (t === "IFRAME" || t === "VIDEO" || t === "AUDIO") {
+			var srcEl = n.getAttribute("src") ? n : n.querySelector("source[src]");
+			var u = srcEl ? link(srcEl.getAttribute("src")) : "";
+			return u ? ["[" + (t === "AUDIO" ? "Audio" : t === "VIDEO" ? "Video" : (n.getAttribute("title") || "Embedded").replace(/[\[\]]/g, "")) + "](" + u + ")"] : [];
+		}
+		return blocks(n);
+	}
+	return blocks(root).join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+// Writes it to wr1t3r -> {path, open}, or null when that isn't set up.
+async function saveToWr1t3r(it) {
+	var send = {};
+	if (!it.article_path) {
+		send.markdown = toMarkdown(await articleRoot(it));
+		if (!send.markdown) throw new Error("Couldn't find the article's text to save.");
+	}
+	var res = await api("/api/items/" + it.id + "/article", { method: "POST", json: send });
+	var data = await res.json().catch(function () { return {}; });
+	if (res.status === 501) { articlesOff = true; return null; }
+	if (!res.ok) throw new Error(data.error || "HTTP " + res.status);
+	state.items.concat([it]).forEach(function (x) {
+		if (x.id !== it.id) return;
+		x.article_path = data.path;
+		x.article_open = data.open;
+		x.content = null;
+	});
+	return data;
+}
+
+async function toggleSave(it) {
+	if (it.saved || it.media_url || articlesOff) return setFlags(it, { saved: it.saved ? 0 : 1 });
+	var btn = $("aSave");
+	btn.disabled = true;
+	btn.textContent = "Saving to wr1t3r…";
+	try {
+		var res = await saveToWr1t3r(it);
+		if (!res) return await setFlags(it, { saved: 1 });
+		applyFlags(it, { saved: 1 });
+		toast("Saved to wr1t3r: " + res.path.split("/").pop(), { label: "Open", fn: function () { window.open(res.open, "_blank", "noopener"); } });
+	} catch (e) {
+		fail(e);
+	} finally {
+		btn.disabled = false;
+		renderItemButtons();
+	}
+}
+
+// Settings → Move saved articles to wr1t3r: articles saved before this (or
+// before the token was set), each written to wr1t3r the way Save does it.
+// Its stored copy here is dropped only once its note is written; one that
+// fails stays as it was, and pressing it again tries those again.
+async function moveSavedArticles() {
+	var btn = $("moveSaved"), todo = [], next = null, moved = 0, failed = [];
+	btn.disabled = true;
+	btn.textContent = "Finding saved articles…";
+	try {
+		do {
+			var page = await apiJSON("/api/items?view=saved&limit=200" + (next ? "&before=" + encodeURIComponent(next) : ""));
+			page.items.forEach(function (x) { if (!x.media_url && !x.article_path) todo.push(x); });
+			next = page.next;
+		} while (next);
+		if (!todo.length) { toast("Every saved article is in wr1t3r already."); return; }
+		for (var i = 0; i < todo.length; i++) {
+			btn.textContent = "Moving " + (i + 1) + " of " + todo.length + "…";
+			try {
+				var it = (await apiJSON("/api/items/" + todo[i].id)).item;
+				if (!(await saveToWr1t3r(it))) { toast("Saving to wr1t3r isn't set up: Reader needs a WR1T3R_ARTICLES_TOKEN secret, the same string as wr1t3r's ARTICLES_TOKEN."); return; }
+				moved++;
+			} catch (e) {
+				if (e.message === UNAUTH) throw e;
+				failed.push((todo[i].title || "Untitled") + ": " + e.message);
+			}
+		}
+		toast("Moved " + moved + " of " + todo.length + " to wr1t3r." + (failed.length ? " Not moved: " + failed.slice(0, 3).join("; ") + (failed.length > 3 ? " and " + (failed.length - 3) + " more" : "") + ". Press it again to retry those." : ""));
+	} catch (e) {
+		fail(e);
+	} finally {
+		btn.disabled = false;
+		btn.textContent = "Move saved articles to wr1t3r";
+	}
 }
 
 // ---------- podcasts
@@ -19413,7 +19749,8 @@ $("markAll").addEventListener("click", async function () {
 		await loadItems(false);
 	} catch (e) { fail(e); }
 });
-$("aSave").addEventListener("click", function () { if (state.item) setFlags(state.item, { saved: state.item.saved ? 0 : 1 }); });
+$("aSave").addEventListener("click", function () { if (state.item) toggleSave(state.item); });
+$("moveSaved").addEventListener("click", function () { moveSavedArticles(); });
 $("aRead").addEventListener("click", function () { if (state.item) setFlags(state.item, { read: state.item.read ? 0 : 1 }); });
 $("aWr1t3r").addEventListener("click", function () { if (state.item) sendToWr1t3r(state.item); });
 $("aFull").addEventListener("click", function () { if (state.item) loadFull(state.item); });
