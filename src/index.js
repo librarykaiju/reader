@@ -1947,7 +1947,7 @@ async function saveArticle(request, env, id) {
 		FROM items i JOIN feeds f ON f.id = i.feed_id WHERE i.id = ?`,
 	).bind(id).first();
 	if (!row) throw new HttpError(404, "No such item");
-	if (row.media_url) throw new HttpError(400, "Episodes and videos are saved here, not in wr1t3r");
+	if (row.media_url) throw new HttpError(400, "Only articles are saved to wr1t3r");
 	const base = wr1t3rBase(env);
 	const open = (path) => base + "/#" + encodeURIComponent(path);
 	// Saved before: the note is still there, so it's saved again without a second one.
@@ -9725,7 +9725,6 @@ const PAGE = String.raw`<!doctype html>
 	</div>
 	<nav id="tabs" class="tabs" aria-label="Views">
 		<a href="#/unread" data-view="news" class="icon" aria-label="Feeds" title="Feeds"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/></svg></a>
-		<a href="#/saved" data-view="saved" class="icon" aria-label="Saved" title="Saved"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg></a>
 		<a href="#/podcasts" data-view="podcasts" class="icon" aria-label="Podcasts" title="Podcasts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg></a>
 		<a href="#/videos" data-view="videos" class="icon" aria-label="Videos" title="Videos"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M10 9.5v5l4.5-2.5z"/></svg></a>
 		<a href="#/library" data-view="library" class="icon" aria-label="Library" title="Library"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 4h6a4 4 0 0 1 4 4v13a3 3 0 0 0-3-3H2z"/><path d="M22 4h-6a4 4 0 0 0-4 4v13a3 3 0 0 1 3-3h7z"/></svg></a>
@@ -9801,9 +9800,6 @@ const PAGE = String.raw`<!doctype html>
 	<h2>Notes</h2>
 	<button id="exportNotes" class="btn small" type="button">Export notes</button>
 	<p class="hint">Every book's highlights and audiobook bookmarks, one Markdown file per book, in a zip for an Obsidian vault.</p>
-	<h2>Saved articles</h2>
-	<button id="moveSaved" class="btn small" type="button">Move saved articles to wr1t3r</button>
-	<p class="hint">Save writes an article to wr1t3r as a Markdown note in docs/articles, and Reader keeps only its place in Saved. This moves the ones saved before, the same way. Each one's copy here is dropped once its note is in wr1t3r.</p>
 	<h2>Offline</h2>
 	<a href="#/downloads" id="downloadsLink" class="btn small">Downloads</a>
 	<p class="hint">What's on this device, the space it takes, and auto-download.</p>
@@ -10301,7 +10297,8 @@ var PDFJS = "__PDFJS__";
 // For HLS (.m3u8) video where the browser can't play it itself (everything but Safari).
 var HLSJS = { src: "https://cdn.jsdelivr.net/npm/hls.js@1.7.3/dist/hls.min.js", integrity: "sha384-cciJ0zi8d1uMKC2zJd7jvPY4HQt7W4ByUI/FlMkltvBi31aW61rcpVBhpmW8/NwX" };
 var PDFJS_DATA = "__PDFJS_DATA__";
-var LIST_VIEWS = { unread: "Unread", saved: "Saved", all: "All", top: "Top stories" };
+// No Saved list: saved articles live in wr1t3r ("saved articles in wr1t3r"); an old #/saved goes to Unread.
+var LIST_VIEWS = { unread: "Unread", all: "All", top: "Top stories" };
 // Both share the Podcasts section: same gallery, list, downloads and player.
 var MEDIA_TABS = { podcasts: "Podcasts", videos: "Videos" };
 var STALE_MS = 5 * 60 * 1000; // auto-refresh skips feeds fetched this recently
@@ -11797,10 +11794,10 @@ function renderItems() {
 	var top = state.view === "top";
 	$("empty").textContent = !state.feeds.length ? "Add a website or feed to get started."
 		: top ? "No story is in more than one feed from the last day yet."
-		: state.view === "saved" ? "Nothing saved yet." : state.view === "unread" ? "All caught up." : "No items yet.";
+		: state.view === "unread" ? "All caught up." : "No items yet.";
 	show($("empty"), empty);
 	show($("more"), !!state.next);
-	show($("markAll"), state.view !== "saved" && !top && !empty);
+	show($("markAll"), !top && !empty);
 	$("topNote").textContent = top && state.parsed ? "The stories the most feeds covered, from " + state.parsed + " article" + (state.parsed === 1 ? "" : "s") + " in the last day." : "";
 	show($("topNote"), top && !!state.parsed);
 	renderListTitle();
@@ -12701,10 +12698,12 @@ $("aNext").addEventListener("click", function () { stepItem(1).catch(fail); });
 function renderItemButtons() {
 	var it = state.item;
 	if (!it) return;
-	$("aSave").textContent = it.saved ? "★ Saved" : "Save";
-	$("aSave").setAttribute("aria-pressed", String(!!it.saved));
+	// Save writes the article to wr1t3r; once it's there, the button gives way to the note's link.
+	var inWr1t3r = !!(it.saved && it.article_path);
+	$("aSave").textContent = "Save to wr1t3r";
+	show($("aSave"), !it.media_url && !inWr1t3r);
 	if (it.article_open) $("aNote").href = it.article_open; else $("aNote").removeAttribute("href");
-	show($("aNote"), !!(it.saved && it.article_open));
+	show($("aNote"), inWr1t3r && !!it.article_open);
 	$("aRead").textContent = it.read ? "Mark unread" : "Mark read";
 }
 async function setFlags(it, patch) {
@@ -12752,9 +12751,9 @@ function applyFlags(it, patch) {
 // its row; see "Saved articles in wr1t3r" in the Worker, which writes the
 // properties up top. The page makes the body: the article as reading it
 // shows it (its stored copy, or for a teaser the page fetched and
-// extracted), turned into Markdown here. Without the token the Worker says
-// 501, and Save keeps the article here, as before. Episodes and videos are
-// always saved here. Un-saving leaves the note in wr1t3r.
+// extracted), turned into Markdown here. There's no Saved list here any
+// more: wr1t3r is where saved articles are. Without the token the Worker says
+// 501 and nothing is saved. Episodes and videos have no Save button.
 var articlesOff = false;
 
 // The article's sanitized HTML, in a detached div.
@@ -12892,13 +12891,14 @@ async function saveToWr1t3r(it) {
 }
 
 async function toggleSave(it) {
-	if (it.saved || it.media_url || articlesOff) return setFlags(it, { saved: it.saved ? 0 : 1 });
+	if (it.media_url || (it.saved && it.article_path)) return;
+	if (articlesOff) return toast("Saving to wr1t3r isn't set up: Reader needs a WR1T3R_ARTICLES_TOKEN secret, the same string as wr1t3r's ARTICLES_TOKEN.");
 	var btn = $("aSave");
 	btn.disabled = true;
 	btn.textContent = "Saving to wr1t3r…";
 	try {
 		var res = await saveToWr1t3r(it);
-		if (!res) return await setFlags(it, { saved: 1 });
+		if (!res) return toast("Saving to wr1t3r isn't set up: Reader needs a WR1T3R_ARTICLES_TOKEN secret, the same string as wr1t3r's ARTICLES_TOKEN.");
 		applyFlags(it, { saved: 1 });
 		toast("Saved to wr1t3r: " + res.path.split("/").pop(), { label: "Open", fn: function () { window.open(res.open, "_blank", "noopener"); } });
 	} catch (e) {
@@ -12906,41 +12906,6 @@ async function toggleSave(it) {
 	} finally {
 		btn.disabled = false;
 		renderItemButtons();
-	}
-}
-
-// Settings → Move saved articles to wr1t3r: articles saved before this (or
-// before the token was set), each written to wr1t3r the way Save does it.
-// Its stored copy here is dropped only once its note is written; one that
-// fails stays as it was, and pressing it again tries those again.
-async function moveSavedArticles() {
-	var btn = $("moveSaved"), todo = [], next = null, moved = 0, failed = [];
-	btn.disabled = true;
-	btn.textContent = "Finding saved articles…";
-	try {
-		do {
-			var page = await apiJSON("/api/items?view=saved&limit=200" + (next ? "&before=" + encodeURIComponent(next) : ""));
-			page.items.forEach(function (x) { if (!x.media_url && !x.article_path) todo.push(x); });
-			next = page.next;
-		} while (next);
-		if (!todo.length) { toast("Every saved article is in wr1t3r already."); return; }
-		for (var i = 0; i < todo.length; i++) {
-			btn.textContent = "Moving " + (i + 1) + " of " + todo.length + "…";
-			try {
-				var it = (await apiJSON("/api/items/" + todo[i].id)).item;
-				if (!(await saveToWr1t3r(it))) { toast("Saving to wr1t3r isn't set up: Reader needs a WR1T3R_ARTICLES_TOKEN secret, the same string as wr1t3r's ARTICLES_TOKEN."); return; }
-				moved++;
-			} catch (e) {
-				if (e.message === UNAUTH) throw e;
-				failed.push((todo[i].title || "Untitled") + ": " + e.message);
-			}
-		}
-		toast("Moved " + moved + " of " + todo.length + " to wr1t3r." + (failed.length ? " Not moved: " + failed.slice(0, 3).join("; ") + (failed.length > 3 ? " and " + (failed.length - 3) + " more" : "") + ". Press it again to retry those." : ""));
-	} catch (e) {
-		fail(e);
-	} finally {
-		btn.disabled = false;
-		btn.textContent = "Move saved articles to wr1t3r";
 	}
 }
 
@@ -19750,7 +19715,6 @@ $("markAll").addEventListener("click", async function () {
 	} catch (e) { fail(e); }
 });
 $("aSave").addEventListener("click", function () { if (state.item) toggleSave(state.item); });
-$("moveSaved").addEventListener("click", function () { moveSavedArticles(); });
 $("aRead").addEventListener("click", function () { if (state.item) setFlags(state.item, { read: state.item.read ? 0 : 1 }); });
 $("aWr1t3r").addEventListener("click", function () { if (state.item) sendToWr1t3r(state.item); });
 $("aFull").addEventListener("click", function () { if (state.item) loadFull(state.item); });
