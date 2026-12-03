@@ -890,21 +890,46 @@ async function listItems(env, url) {
 		params.push(Number(m[1]), Number(m[1]), Number(m[2]));
 	}
 	const limit = clampInt(sp.get("limit"), 1, 200, 50);
+	// Search (?q=): every word has to be in the title, the author, the feed's
+	// name or the text (an episode's show notes), in any case. A scan of the
+	// items (about 5,000 rows), which is cheap enough for a search typed now
+	// and then; it doesn't run on ordinary list loads.
+	const words = searchWords(sp.get("q"));
+	for (const w of words) {
+		where.push("(i.title LIKE ? ESCAPE '\\' OR i.author LIKE ? ESCAPE '\\' OR f.title LIKE ? ESCAPE '\\' OR i.content LIKE ? ESCAPE '\\')");
+		const like = "%" + w.replace(/[\\%_]/g, "\\$&") + "%";
+		params.push(like, like, like, like);
+	}
 	// Unread and All show each story once: its newest item that fits the
-	// view, with the story's other items under it (related).
-	const grouped = view === "unread" || view === "all";
+	// view, with the story's other items under it (related). Search results
+	// are each item on its own, since a story's other items may not match.
+	const grouped = (view === "unread" || view === "all") && !words.length;
 	if (!grouped) {
-		// Episodes carry the start of their show notes, for the list.
+		// Episodes carry the start of their show notes, for the list; search
+		// results, the stretch of text around the first word found.
 		const media = view === "podcasts" || view === "videos";
 		const { results } = await env.DB.prepare(
-			`SELECT ${ITEM_LIST_COLUMNS}${media ? ", substr(i.content, 1, 6000) AS notes" : ""} FROM items i JOIN feeds f ON f.id = i.feed_id
+			`SELECT ${ITEM_LIST_COLUMNS}${media ? ", substr(i.content, 1, 6000) AS notes" : ""}${words.length ? ", i.content AS body" : ""}
+			FROM items i JOIN feeds f ON f.id = i.feed_id
 			WHERE ${where.join(" AND ")}
 			ORDER BY COALESCE(i.published_at, i.created_at) DESC, i.id DESC LIMIT ?`,
 		)
 			.bind(...params, limit + 1)
 			.all();
 		if (media) for (const it of results) it.notes = notesPreview(it.notes);
-		return itemPage(results, limit);
+		if (!words.length) return itemPage(results, limit);
+		// LIKE also finds a word in the HTML's tags ("class", "width"): an item
+		// is kept only if every word is in what a person reads. The page's next
+		// cursor is still from all it read, so Load more carries on after it.
+		const page = itemPage(results, limit, (it) => {
+			const text = notesPreview(it.body, Infinity) || "";
+			const hay = [it.title, it.author, it.feed_title, text].join("\n").toLowerCase();
+			delete it.body;
+			if (!words.every((w) => hay.includes(w.toLowerCase()))) return false;
+			it.snip = searchSnippet(text, words);
+			return true;
+		});
+		return page;
 	}
 	// A story's newest item that fits the view is the one listed: an item is
 	// left out when a newer one on its story fits too. Walking the date index
@@ -969,6 +994,42 @@ function notesPreview(html, max = 600) {
 	return (space > max * 0.7 ? cut.slice(0, space) : cut) + "…";
 }
 
+// A search's words: "quoted phrases" stay whole; at most 8, so a pasted
+// paragraph can't make a query with hundreds of LIKEs.
+function searchWords(q) {
+	q = (q || "").slice(0, 200);
+	const words = [];
+	for (const m of q.matchAll(/"([^"]+)"|(\S+)/g)) {
+		const w = (m[1] || m[2]).replace(/\s+/g, " ").trim();
+		if (w && !words.some((x) => x.toLowerCase() === w.toLowerCase())) words.push(w);
+	}
+	return words.slice(0, 8);
+}
+
+// A line of an item's plain text around the first search word found in it,
+// for the results list; null when none of the words is in it (a title match).
+function searchSnippet(text, words, max = 220) {
+	if (!text) return null;
+	const low = text.toLowerCase();
+	let at = -1;
+	for (const w of words) {
+		const i = low.indexOf(w.toLowerCase());
+		if (i >= 0 && (at < 0 || i < at)) at = i;
+	}
+	if (at < 0) return null;
+	let start = Math.max(0, at - Math.floor(max / 3));
+	if (start > 0) {
+		const space = text.indexOf(" ", start);
+		start = space >= 0 && space < at ? space + 1 : start;
+	}
+	let out = text.slice(start, start + max);
+	if (start + max < text.length) {
+		const space = out.lastIndexOf(" ");
+		out = (space > max * 0.7 ? out.slice(0, space) : out) + "…";
+	}
+	return (start > 0 ? "…" : "") + out;
+}
+
 // The cards atop Unread and All. Nothing records when an episode was last
 // played, so it's the newest one part-way through (the page prefers the one
 // last played on this device).
@@ -988,10 +1049,11 @@ async function continueCards(env) {
 	return json({ episode: episode || null, book: book || null, requests: requests || 0 });
 }
 
-function itemPage(results, limit) {
+// keep, if given, drops items from the page after the cursor is worked out.
+function itemPage(results, limit, keep) {
 	const items = results.slice(0, limit);
 	const last = items[items.length - 1];
-	return json({ items, next: results.length > limit ? `${last.sort_at}_${last.id}` : null });
+	return json({ items: keep ? items.filter(keep) : items, next: results.length > limit ? `${last.sort_at}_${last.id}` : null });
 }
 
 async function getItem(env, id) {
@@ -9224,6 +9286,12 @@ const PAGE = String.raw`<!doctype html>
 	.items .t { font-weight: 600; font-size: 17px; line-height: 1.3; overflow-wrap: anywhere; }
 	.items .read .t { font-weight: 400; color: var(--muted); }
 	.items .m { grid-column: 2; font-size: 13px; color: var(--muted); margin-top: 3px; overflow-wrap: anywhere; }
+	/* Search: the box atop the lists, and each result's line of text. */
+	.search { margin: 12px 0 0; }
+	#podcastsView .search { margin: 4px 0 10px; }
+	.items .s { grid-column: 2; font-size: 14px; line-height: 1.4; color: var(--muted); margin-top: 4px; overflow-wrap: anywhere;
+		display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
+	.items .s mark { background: var(--hl); color: var(--fg); border-radius: 2px; }
 	.items .story > a { border-bottom: 0; padding-bottom: 8px; }
 	.items .rel { list-style: none; margin: 0; padding: 0 0 12px 22px; border-bottom: 1px solid var(--line); }
 	.items .rel a { display: block; padding: 5px 0 5px 10px; border: 0; border-left: 2px solid var(--line); font-size: 15px; line-height: 1.3; overflow-wrap: anywhere; }
@@ -9862,6 +9930,10 @@ const PAGE = String.raw`<!doctype html>
 			<a href="#/all" data-view="all">All</a>
 			<a href="#/top" data-view="top">Top</a>
 		</nav>
+		<form id="itemSearchForm" class="search" role="search">
+			<label class="vh" for="itemSearch">Search articles</label>
+			<input id="itemSearch" type="search" placeholder="Search articles" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
+		</form>
 		<div id="cont" class="cont" hidden></div>
 		<div class="listhead">
 			<h2 id="listTitle">Unread</h2>
@@ -9908,6 +9980,10 @@ const PAGE = String.raw`<!doctype html>
 			<button id="epFilter" class="btn ghost small" type="button" aria-pressed="false">Downloaded</button>
 		</div>
 	</div>
+	<form id="epSearchForm" class="search" role="search">
+		<label class="vh" for="epSearch">Search episodes</label>
+		<input id="epSearch" type="search" placeholder="Search episodes" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
+	</form>
 	<div id="epAddBox" class="epadd" hidden>
 		<form id="epAddForm" class="epaddrow">
 			<label class="vh" for="epAddUrl">Search, or paste a link</label>
@@ -11701,6 +11777,7 @@ async function loadItems(append, keepScroll) {
 	var q = "view=" + (LIST_VIEWS[state.view] ? state.view : "unread") + "&limit=50";
 	if (state.feed != null && state.view !== "top") q += "&feed=" + state.feed;
 	else if (state.tag != null) q += "&tag=" + state.tag;
+	if (state.q) q += "&q=" + encodeURIComponent(state.q);
 	if (append && state.next) q += "&before=" + encodeURIComponent(state.next);
 	var y = window.scrollY;
 	if (!append && !state.items.length) { $("empty").textContent = "Loading…"; show($("empty"), true); }
@@ -11748,9 +11825,9 @@ function untouched() {
 		})();
 	});
 }
-function listKeyNow() { return state.view + "|" + state.feed + "|" + state.tag; }
+function listKeyNow() { return state.view + "|" + state.feed + "|" + state.tag + "|" + (state.q || ""); }
 function renderListTitle() {
-	var t = LIST_VIEWS[state.view] || "Unread", sub = "";
+	var t = state.q ? "“" + state.q + "”" : LIST_VIEWS[state.view] || "Unread", sub = "";
 	if (state.feed != null) {
 		var f = state.feeds.filter(function (x) { return x.id === state.feed; })[0];
 		sub = f ? f.title : "";
@@ -11770,6 +11847,7 @@ function renderItems() {
 		a.append(dot, h("span", "t", it.title || "Untitled"));
 		var meta = [it.feed_title, it.sources ? it.sources + " feeds" : "", ago(it.published_at || it.created_at)].filter(Boolean).join(" · ");
 		a.append(h("span", "m", meta + (it.saved ? (it.article_path ? " · ★ In wr1t3r" : " · ★ Saved") : "")));
+		if (it.snip) a.append(snipLine(it.snip, state.q));
 		li.append(a, markButton(it, li));
 		// The rest of the story, under its newest item: one entry, one count.
 		if (it.related && it.related.length) {
@@ -11793,15 +11871,56 @@ function renderItems() {
 	var empty = !state.items.length;
 	var top = state.view === "top";
 	$("empty").textContent = !state.feeds.length ? "Add a website or feed to get started."
+		: state.q ? "Nothing " + (state.view === "unread" ? "unread " : "") + "matches “" + state.q + "”" + (state.view === "unread" ? ". All may have it." : ".")
 		: top ? "No story is in more than one feed from the last day yet."
 		: state.view === "unread" ? "All caught up." : "No items yet.";
 	show($("empty"), empty);
 	show($("more"), !!state.next);
-	show($("markAll"), !top && !empty);
+	show($("markAll"), !top && !empty && !state.q);
 	$("topNote").textContent = top && state.parsed ? "The stories the most feeds covered, from " + state.parsed + " article" + (state.parsed === 1 ? "" : "s") + " in the last day." : "";
 	show($("topNote"), top && !!state.parsed);
 	renderListTitle();
 }
+// ---------- search
+// The box atop the feeds' list and atop Podcasts and Videos searches what's
+// already here (titles, authors, feed names and text), not the web. The words
+// go in the address (?q=), so Back from an article comes back to the results.
+// The words of a search, as the Worker splits them: "quoted phrases" whole.
+function searchTerms(q) {
+	var out = [];
+	String(q || "").replace(/"([^"]+)"|(\S+)/g, function (m, a, b) {
+		var w = (a || b).replace(/\s+/g, " ").trim();
+		if (w && out.indexOf(w.toLowerCase()) < 0) out.push(w.toLowerCase());
+		return m;
+	});
+	return out.slice(0, 8);
+}
+function addQ(hash, q) { return q ? hash + (hash.indexOf("?") < 0 ? "?" : "&") + "q=" + encodeURIComponent(q) : hash; }
+// A result's line of text, with the words found marked.
+function snipLine(text, q) {
+	var s = h("span", "s"), words = searchTerms(q);
+	if (!words.length) { s.textContent = text; return s; }
+	var re = new RegExp("(" + words.map(function (w) { return w.replace(/[.*+?^$\x7b}()|[\]\\]/g, "\\$&"); }).join("|") + ")", "gi");
+	text.split(re).forEach(function (part, i) { s.append(i % 2 ? h("mark", null, part) : part); });
+	return s;
+}
+// Typing searches after a pause; Enter (or Search on a phone's keyboard) at
+// once. The first search is a new history entry, so Back clears it; changing
+// the words after that replaces it.
+function wireSearch(input, target) {
+	var timer = 0;
+	var go = function () {
+		clearTimeout(timer);
+		var q = input.value.trim(), dest = target(q);
+		if (dest === location.hash) return;
+		if (q && parseHash().q) location.replace(dest);
+		else location.hash = dest;
+	};
+	input.addEventListener("input", function () { clearTimeout(timer); timer = setTimeout(go, 450); });
+	input.form.addEventListener("submit", function (e) { e.preventDefault(); go(); input.blur(); });
+}
+function paintSearch(input, q) { if (document.activeElement !== input) input.value = q || ""; }
+
 // The checkmark beside each item: read or unread without opening it (a
 // story's other items go with it, as when it's opened). The list stays put.
 var CHECK_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.8 2.8L16 9.8"/></svg>';
@@ -11839,7 +11958,8 @@ function applyScrollRead(on) {
 }
 function watchRows() {
 	if (rowIO) { rowIO.disconnect(); rowIO = null; }
-	if (!scrollRead || state.view !== "unread" || !window.IntersectionObserver) return;
+	// Not search results: scrolling past one isn't reading it.
+	if (!scrollRead || state.view !== "unread" || state.q || !window.IntersectionObserver) return;
 	rowsAt = Date.now();
 	rowIO = new IntersectionObserver(rowsMoved, { rootMargin: -Math.round(headerBottom()) + "px 0px 0px 0px" });
 	$("items").querySelectorAll(":scope > li").forEach(function (li, i) { li.dataset.i = i; rowIO.observe(li); });
@@ -11916,7 +12036,8 @@ function renderTabs(name) {
 	show($("newsTabs"), !!NEWS_VIEWS[name]);
 	document.querySelectorAll("#newsTabs a").forEach(function (a) {
 		var v = a.dataset.view;
-		a.href = newsHref(v);
+		// Unread and All keep a search going; Top isn't searched.
+		a.href = v === "top" || !LIST_VIEWS[name] ? newsHref(v) : addQ(newsHref(v), state.q);
 		if (v === name) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
 	});
 }
@@ -11931,6 +12052,8 @@ function parseHash() {
 	return {
 		name: parts[0] || "unread", id: num(parts[1]),
 		feed: num(params.get("feed")), tag: num(params.get("tag")), series: params.get("series"),
+		// A search of the feeds' items, or of the episodes or videos.
+		q: (params.get("q") || "").trim() || null,
 		// The Library takes several: ?tag=3,7 is books with both.
 		tags: (params.get("tag") || "").split(",").map(num).filter(function (x) { return x != null; })
 	};
@@ -11985,10 +12108,14 @@ async function route() {
 	} catch (e) { fail(e); }
 }
 async function showList(r, prev) {
+	// Top stories aren't searched: a search from there is of All.
+	if (r.q && r.name === "top") return location.replace(addQ(listHash("all", null, r.tag), r.q));
 	state.lastList = location.hash || "#/unread";
 	state.view = r.name;
 	state.feed = r.name === "top" ? null : r.feed;
 	state.tag = r.tag;
+	state.q = r.q;
+	paintSearch($("itemSearch"), state.q);
 	showView("list");
 	renderTabs(r.name);
 	renderFeeds();
@@ -12012,7 +12139,7 @@ async function showList(r, prev) {
 // fetched here if the Library hasn't been opened yet; it shows atop the
 // Library too.
 var contData = null;
-function contShown() { return (state.view === "unread" || state.view === "all") && state.feed == null && state.tag == null; }
+function contShown() { return (state.view === "unread" || state.view === "all") && state.feed == null && state.tag == null && !state.q; }
 async function loadContinue() {
 	renderContinue();
 	if (!contShown()) return;
@@ -12925,6 +13052,7 @@ var EP_CACHE = "reader-episodes-v1";
 var downloads = readJSON("readerDownloads") || {};
 var positions = readJSON("readerPositions") || {};
 var dlProgress = {};
+var epSnips = {};
 
 function epKey(id) { return location.origin + "/episode/" + id; }
 function isAudio(ep) { return !/^video\//.test(ep.media_type || ""); }
@@ -12961,14 +13089,17 @@ function epStatus(ep) {
 // artwork (a drawn tile where one has none yet), each with its unread
 // episodes in the corner; a show opens its own episodes
 // (#/podcasts?feed=<id>). What's downloaded stays one newest-first list.
-function galleryOn() { return state.epFeed == null && !state.epDownloadedOnly; }
+function galleryOn() { return state.epFeed == null && !state.epDownloadedOnly && !state.epQ; }
 async function showPodcasts(r) {
 	var back = state.prev && state.prev.name === "item";
-	var changed = !sameId(state.epFeed, r.feed) || state.epKind !== r.name;
+	var changed = !sameId(state.epFeed, r.feed) || state.epKind !== r.name || (state.epQ || null) !== r.q;
 	if (changed) state.episodes = [];
 	if (state.epKind !== r.name) { openEpAdd(false); $("epFound").textContent = ""; epAddStatus(""); $("epAddUrl").value = ""; }
 	state.epKind = r.name;
 	state.epFeed = r.feed;
+	state.epQ = r.q;
+	$("epSearch").placeholder = r.name === "videos" ? "Search videos" : "Search episodes";
+	paintSearch($("epSearch"), r.q);
 	showView("podcasts");
 	renderTabs(r.name);
 	renderEpHead();
@@ -12989,12 +13120,13 @@ function showStats(f) {
 }
 function renderEpHead() {
 	var f = epShow(), name = f ? f.title : MEDIA_TABS[state.epKind];
-	$("epHead").textContent = name;
+	$("epHead").textContent = state.epQ ? "“" + state.epQ + "”" + (f ? " · " + f.title : "") : name;
 	document.title = name + " — Reader";
 	var up = $("epUp");
-	up.textContent = "‹ " + MEDIA_TABS[state.epKind];
-	up.href = "#/" + state.epKind;
-	show(up, state.epFeed != null);
+	// Searching inside a show goes up to the show; otherwise, to the gallery.
+	up.textContent = "‹ " + (f && state.epQ ? f.title : MEDIA_TABS[state.epKind]);
+	up.href = "#/" + state.epKind + (f && state.epQ ? "?feed=" + f.id : "");
+	show(up, state.epFeed != null || !!state.epQ);
 	show($("epAllRead"), !!f && showStats(f).unread > 0);
 	show($("epAdd"), galleryOn());
 	if (!galleryOn()) openEpAdd(false);
@@ -13172,8 +13304,12 @@ async function loadEpisodes(append) {
 	if (!append && !state.episodes.length) { $("epEmpty").textContent = "Loading…"; show($("epEmpty"), true); show($("shows"), false); }
 	try {
 		var data = await apiJSON("/api/items?view=" + state.epKind + "&limit=50" + (state.epFeed != null ? "&feed=" + state.epFeed : "") +
+			(state.epQ ? "&q=" + encodeURIComponent(state.epQ) : "") +
 			(append && state.epNext ? "&before=" + encodeURIComponent(state.epNext) : ""));
-		state.episodes = (append ? state.episodes : []).concat(data.items.map(epFields));
+		// A search result's line of text rides along beside the episode (not in
+		// epFields, which is also what a download keeps).
+		if (!append) epSnips = {};
+		state.episodes = (append ? state.episodes : []).concat(data.items.map(function (it) { var ep = epFields(it); if (it.snip) epSnips[ep.id] = it.snip; return ep; }));
 		state.epNext = data.next;
 		state.epOffline = false;
 	} catch (e) {
@@ -13189,6 +13325,9 @@ function downloadedList() {
 	return Object.keys(downloads).map(function (id) { return downloads[id]; })
 		.filter(function (ep) {
 			if (!inTab(ep)) return false;
+			// A search, on what's on the device: the titles and show notes.
+			var hay = (ep.title + " " + ep.feed_title + " " + (ep.notes || "")).toLowerCase();
+			if (!searchTerms(state.epQ).every(function (w) { return hay.indexOf(w) >= 0; })) return false;
 			return state.epFeed == null || ep.feed_id === state.epFeed;
 		})
 		.sort(function (a, b) { return (b.published_at || b.created_at || 0) - (a.published_at || a.created_at || 0); });
@@ -13208,17 +13347,19 @@ function renderEpisodes() {
 		var dot = h("span", "dot");
 		a.append(dot, h("span", "t", ep.title));
 		a.append(h("span", "m", epMeta(ep)));
+		if (state.epQ && epSnips[ep.id]) a.append(snipLine(epSnips[ep.id], state.epQ));
 		var btns = h("div", "ep-btns");
 		btns.append(playButton(ep, true));
 		if (!isHosted(ep)) btns.append(downloadButton(ep, true));
 		btns.append(playedButton(ep));
 		li.append(a, btns);
-		if (ep.notes) li.append(notesButton(ep.notes));
+		if (ep.notes && !(state.epQ && epSnips[ep.id])) li.append(notesButton(ep.notes));
 		ul.append(li);
 	});
 	show($("shows"), false);
 	show(ul, true);
-	$("epEmpty").textContent = state.epDownloadedOnly ? "Nothing downloaded on this device."
+	$("epEmpty").textContent = state.epQ && !state.epOffline ? "Nothing " + (state.epDownloadedOnly ? "downloaded " : "") + "matches “" + state.epQ + "”."
+		: state.epDownloadedOnly ? "Nothing downloaded on this device."
 		: state.epOffline ? "You're offline, and nothing is downloaded on this device."
 		: state.epFeed != null ? "No episodes from this show yet."
 		: state.epKind === "videos" ? "No videos yet. Add a YouTube channel, or another video feed, to get started."
@@ -19706,6 +19847,13 @@ $("feedsBox").addEventListener("toggle", function () {
 	if (!matchMedia("(min-width: 900px)").matches) store("readerFeedsOpen", this.open ? "1" : null);
 });
 $("more").addEventListener("click", function () { loadItems(true).catch(fail); });
+// A search from Unread starts in All, where everything is; Unread above the
+// results narrows it again.
+wireSearch($("itemSearch"), function (q) {
+	var v = state.view === "top" || (q && !state.q) ? "all" : state.view;
+	return addQ(listHash(v, v === "top" ? null : state.feed, state.tag), q);
+});
+wireSearch($("epSearch"), function (q) { return addQ("#/" + state.epKind + (state.epFeed != null ? "?feed=" + state.epFeed : ""), q); });
 $("markAll").addEventListener("click", async function () {
 	var body = state.feed != null ? { feed: state.feed } : state.tag != null ? { tag: state.tag } : {};
 	try {
