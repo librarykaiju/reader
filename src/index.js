@@ -13223,7 +13223,26 @@ async function epAddSubmit(e) {
 		if (err.message !== UNAUTH) epAddStatus("Couldn't search: " + err.message, true);
 	} finally { $("epAddGo").disabled = false; }
 }
+// Asked from the browser first: Apple's search answers any site (CORS), and
+// this way it counts against this device's address. Through the Worker it
+// comes from Cloudflare's shared addresses, which Apple often turns away
+// with 429 (too many requests from everyone else's Workers too). The Worker
+// is the fallback, for a browser that can't reach it.
 async function itunes(path) {
+	var busy = false;
+	try {
+		var res = await fetch(ITUNES + path, { headers: { Accept: "application/json" } });
+		if (res.ok) return (await res.json()).results || [];
+		busy = res.status === 429;
+	} catch (e) { /* not reachable from here: the Worker asks instead */ }
+	try {
+		return await itunesViaWorker(path);
+	} catch (e) {
+		if (busy || /\b429\b/.test(e.message)) throw new Error("Apple's podcast search is turning requests away right now (429). Try again in a few minutes, or paste the show's feed link or Apple Podcasts link.");
+		throw e;
+	}
+}
+async function itunesViaWorker(path) {
 	var r = await proxyGet(ITUNES + path);
 	return JSON.parse(r.text).results || [];
 }
