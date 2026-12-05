@@ -32,6 +32,9 @@ TURNSTILE_SITE_KEY = "0x4AAAAAAFrq7rE_nOxB_Qvu"
 # Saved articles in wr1t3r (docs/setup.md): the vault folder they go in, the
 # same as wr1t3r's ARTICLES_FOLDER.
 ARTICLES_FOLDER = "content/docs/articles"
+# Reader's own address, so a new-episode notification (NTFY_TOPIC, a secret;
+# docs/setup.md, "New-episode notifications") opens the show when tapped.
+APP_URL = "https://reader.brandonj.ink"
 
 # Audiobooks from Audiobookshelf (docs/setup.md, "Audiobooks"): new and
 # changed ones every 30 minutes. Does nothing until ABS_URL and ABS_TOKEN are set.
