@@ -104,6 +104,7 @@
 //                                  and how many library card requests are waiting
 //   GET    /api/media?url=         a podcast episode's file, streamed through for
 //                                  downloading (podcast hosts rarely allow CORS)
+//   GET    /api/media/settle?url=  -> {"url"}: where the episode's address lands, followed once (for ad-stitching hosts)
 //   GET    /api/media/listen?url=  -> {"url", "expires"}: a signed /media address for the episode, good for LISTEN_HOURS
 //   GET    /media?u=&e=&s=         the episode streamed through with ranged reads, for the player bar with
 //                                  voice boost on (Web Audio only hears files from this site)
@@ -365,6 +366,7 @@ async function api(request, env, url) {
 
 	if (p === "/api/fetch" && m === "GET") return proxyFetch(url.searchParams.get("url"), env);
 	if (p === "/api/media" && m === "GET") return proxyMedia(url.searchParams.get("url"), env);
+	if (p === "/api/media/settle" && m === "GET") return json({ url: await mediaSettle(url.searchParams.get("url") || "", env) });
 	if (p === "/api/media/listen" && m === "GET") return mediaListen(env, url.searchParams.get("url"));
 
 	for (const [path, t] of [["/api/tags", TAGS.feeds], ["/api/booktags", TAGS.books]]) {
@@ -14765,7 +14767,42 @@ async function episodeSrc(ep, bar) {
 		try { return await voiceMedia(ep.media_url); } catch (e) {}
 	}
 	// An https page can't play from http (the browser would upgrade it anyway).
-	return ep.media_url.replace(/^http:/, "https:");
+	return (await settledUrl(ep.media_url)).replace(/^http:/, "https:");
+}
+// Where the episode's address lands, asked of Reader once and kept for 6
+// hours. Hosts that stitch ads in (Spreaker through Podtrac) send each
+// request to a new copy with its own length, chosen by who asks: Safari asks
+// for the first piece and iOS's media player for the rest, so the pieces
+// came from different files and the episode got a length of a second. The
+// copy it lands on is fixed. If that copy won't play, the player goes back
+// to the episode's own address (settledFailed).
+var settled = {}, settledSwitched = false;
+async function settledUrl(raw) {
+	var c = settled[raw];
+	if (c && Date.now() - c.at < 6 * 3600 * 1000) return c.url;
+	try {
+		var d = await apiJSON("/api/media/settle?url=" + encodeURIComponent(raw));
+		if (d && typeof d.url === "string" && /^https?:/.test(d.url)) { settled[raw] = { url: d.url, at: Date.now() }; return d.url; }
+	} catch (e) {}
+	return raw;
+}
+function settledFailed(audio) {
+	var ep = player.ep;
+	if (!ep || ep.book || !audio.error) return false;
+	var c = settled[ep.media_url];
+	if (!c || c.url === ep.media_url || audio.src !== c.url.replace(/^http:/, "https:")) return false;
+	plog("the settled address failed (" + audio.error.code + "); the episode's own address instead");
+	settled[ep.media_url] = { url: ep.media_url, at: Date.now() };
+	var at = audio.currentTime || epPos(ep), playing = !audio.paused || player.startWanted;
+	settledSwitched = true;
+	audio.src = player.url = ep.media_url.replace(/^http:/, "https:");
+	audio.addEventListener("loadedmetadata", function once() {
+		audio.removeEventListener("loadedmetadata", once);
+		if (at > 0 && at < audio.duration - 1) audio.currentTime = at;
+	});
+	audio.load();
+	if (playing) audio.play().catch(playFailed);
+	return true;
 }
 async function downloadEpisode(ep, auto) {
 	if (!window.caches || !window.ReadableStream) return auto ? null : toast("This browser can't keep downloads.");
@@ -15093,8 +15130,10 @@ async function playEpisode(ep, start, at) {
 		audio.removeEventListener("loadedmetadata", once);
 		if (at > 0 && at < audio.duration - 1) audio.currentTime = at;
 	});
+	player.startWanted = !!start;
 	audio.load();
-	if (start) await audio.play().catch(playFailed);
+	if (start) await audio.play().catch(function (e) { if (!settledSwitched) playFailed(e); });
+	settledSwitched = false;
 	setSession(ep);
 	renderPlayer();
 	repaintEpisode(ep.id);
@@ -15375,6 +15414,7 @@ function smartRewind() {
 		if (ab && ab.pending != null) { if (ab.pending > 0) audio.currentTime = ab.pending; ab.pending = null; }
 	});
 	audio.addEventListener("error", function () {
+		if (settledFailed(audio)) return;
 		var ab = player.ab;
 		if (!ab || !audio.error) return;
 		// A streamed file failing: the copy on this device, if there is one.
@@ -15390,6 +15430,7 @@ function smartRewind() {
 		saveEpisodePos(true); keepPause();
 	});
 	audio.addEventListener("play", function () { if (!soft) appPausedAt = 0; });
+	audio.addEventListener("playing", function () { player.startWanted = false; });
 	audio.addEventListener("play", smartRewind);
 	audio.addEventListener("ended", function () {
 		if (soft) return softEnd(false);
