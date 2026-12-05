@@ -34,7 +34,9 @@ CREATE TABLE IF NOT EXISTS feeds (
 	created_at INTEGER NOT NULL,
 	last_fetched_at INTEGER,
 	email TEXT,
-	image_url TEXT
+	image_url TEXT,
+	-- 1 = the homelab's ad finder looks at this show's new episodes (migration 0028).
+	skip_ads INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS feeds_email ON feeds (email) WHERE email IS NOT NULL;
@@ -76,6 +78,14 @@ CREATE TABLE IF NOT EXISTS items (
 	chapters_url TEXT,
 	transcript_url TEXT,
 	transcript_type TEXT,
+	-- Ad skipping (migration 0028): ad_state NULL, 'wait', 'work', 'done', 'fail' or
+	-- 'gone'; ad_copy is the R2 key of the copy that was checked (and plays);
+	-- ad_breaks is JSON [[start, end], ...] in seconds in that copy.
+	ad_state TEXT,
+	ad_at INTEGER,
+	ad_copy TEXT,
+	ad_breaks TEXT,
+	ad_note TEXT,
 	UNIQUE (feed_id, guid)
 );
 
@@ -87,6 +97,7 @@ CREATE INDEX IF NOT EXISTS items_story ON items (story_id) WHERE story_id IS NOT
 CREATE INDEX IF NOT EXISTS items_unread ON items (COALESCE(published_at, created_at) DESC, id DESC) WHERE read = 0;
 CREATE INDEX IF NOT EXISTS items_articles ON items (feed_id) WHERE media_url IS NULL;
 CREATE INDEX IF NOT EXISTS items_feed_created ON items (feed_id, created_at);
+CREATE INDEX IF NOT EXISTS items_ad_state ON items (ad_state) WHERE ad_state IS NOT NULL;
 
 -- position is JSON text: {"f": 0.42} for .txt (fraction of the text),
 -- {"page": 12, "pf": 0.3, "pages": 80, "f": 0.14} for .pdf; NULL = the start.

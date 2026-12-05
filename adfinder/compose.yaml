@@ -1,0 +1,19 @@
+# Reader's ad finder on Archive (docs/setup.md, "Ad skipping"). Build context:
+# the folder holding this file, Dockerfile and adfinder.py.
+services:
+  adfinder:
+    build: .
+    container_name: adfinder
+    restart: unless-stopped
+    environment:
+      READER_URL: https://reader.brandonj.ink
+      ADS_TOKEN: ${ADS_TOKEN}
+      OLLAMA_URL: http://192.168.1.144:11434
+      OLLAMA_MODEL: qwen3:8b
+      WHISPER_MODEL: base.en
+      WHISPER_THREADS: "3"
+    volumes:
+      - /mnt/user/appdata/adfinder/models:/models
+    # Whisper on 3 of the i7-8700's cores, so Plex and the rest keep theirs.
+    cpus: 3
+    mem_limit: 1536m

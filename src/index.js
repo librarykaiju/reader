@@ -61,7 +61,7 @@
 //                                  a show's unread episodes are unread_episodes, its newest one's date latest_episode;
 //                                  a video channel's, unread_videos and latest_video)
 //   POST   /api/feeds              {url, feed_url, mode, title, site_url, tags?}
-//   PATCH  /api/feeds/:id          {title?, feed_url?, mode?, site_url?, tags?}
+//   PATCH  /api/feeds/:id          {title?, feed_url?, mode?, site_url?, tags?, skip_ads?}
 //                                  (tags: the feed's whole set of tag ids)
 //   DELETE /api/feeds/:id          also deletes its items
 //   GET    /api/items?view=unread|saved|all|podcasts|videos&feed=&tag=&before=&limit=
@@ -82,6 +82,14 @@
 //   PATCH/DELETE /api/itemmarks/:id {note?, t?, end_t?}
 //   GET    /api/queue              -> {"ids", "at", "items"}: Up next, the podcast queue, with its episodes
 //   PUT    /api/queue              {ids, at} (at: when it changed; an older change than the one kept is ignored)
+//   POST   /api/items/:id/ads      asks the ad finder to look at this episode -> {"ad_state"} (see "Ad skipping")
+//   GET    /api/items/:id/adcopy   the copy the ad finder checked (what plays), for downloading
+//   GET    /api/items/:id/adcopy/listen -> {"url", "expires"}: a signed /adcopy address for the player
+//   GET    /api/items/:id/adtranscript  the transcript made from that copy (WebVTT)
+//   GET    /adcopy/:id?e=&s=       that copy, with ranged reads, for the player
+//   POST   /api/ads/next           (ADS_TOKEN, the ad finder) -> {"episode"} claimed for it, or 204 when there's none
+//   PUT    /api/ads/:id/copy       (ADS_TOKEN) the copy it made (audio/mpeg, up to 95 MB)
+//   POST   /api/ads/:id            (ADS_TOKEN) {breaks: [[start, end], ...], transcript?, note?} or {error}
 //   POST   /api/items/mark-read    {feed?, tag?} or {ids: [...]} (ids: those items and their stories,
 //                                  as the list marks rows read on scroll)
 //   GET    /api/items/:id/coverage -> {"sources", "digest", "new_sources", "enabled"}: the article and its best
@@ -276,6 +284,8 @@ export default {
 		const listen = url.pathname.match(/^\/listen\/(\d+)\/(\d+|file)$/);
 		if (listen && request.method === "GET") return listenFile(request, env, url, Number(listen[1]), listen[2]).catch(errorJSON);
 		if (url.pathname === "/media" && request.method === "GET") return mediaFile(request, env, url).catch(errorJSON);
+		const adcopy = url.pathname.match(/^\/adcopy\/(\d+)$/);
+		if (adcopy && request.method === "GET") return adCopyFile(request, env, url, Number(adcopy[1])).catch(errorJSON);
 		if (!url.pathname.startsWith("/api/")) return json({ error: "Not found" }, 404);
 
 		try {
@@ -285,6 +295,11 @@ export default {
 			if (url.pathname === "/api/catalog" && request.method === "GET") {
 				if (!(await tokenIs(request, env.CATALOG_TOKEN)) && !(await isOwner(request, env))) return json({ error: "Unauthorized" }, 401);
 				return await catalogFeed(env);
+			}
+			// The homelab's ad finder, with its own token that opens only /api/ads/.
+			if (url.pathname.startsWith("/api/ads/")) {
+				if (!(await tokenIs(request, env.ADS_TOKEN))) return json({ error: "Unauthorized" }, 401);
+				return await adsApi(request, env, url);
 			}
 			// wr1t3r's Worker pulls highlights and bookmarks with its own read-only token.
 			if (url.pathname === "/api/export" && request.method === "GET" && (await tokenIs(request, env.NOTES_TOKEN))) return await exportNotes(env, url.searchParams.has("all"));
@@ -314,6 +329,7 @@ export default {
 	async scheduled(event, env, ctx) {
 		if (absOn(env)) ctx.waitUntil(absCron(env).catch((err) => console.warn("audiobooks", err)));
 		if ((env.NTFY_TOPIC || "").trim()) ctx.waitUntil(episodeAlerts(env).catch((err) => console.warn("episode alerts", err)));
+		ctx.waitUntil(adsCleanup(env).catch((err) => console.warn("ad copies", err)));
 	},
 };
 
@@ -395,6 +411,11 @@ async function api(request, env, url) {
 		if (m === "PATCH") return updateItemMark(request, env, id);
 		if (m === "DELETE") return deleteItemMark(env, id);
 	}
+	const ads = p.match(/^\/api\/items\/(\d+)\/(ads|adcopy|adcopy\/listen|adtranscript)$/);
+	if (ads && ads[2] === "ads" && m === "POST") return askForAds(env, toId(ads[1]));
+	if (ads && ads[2] === "adcopy" && m === "GET") return adCopyServe(request, env, toId(ads[1]));
+	if (ads && ads[2] === "adcopy/listen" && m === "GET") return adCopyListen(env, toId(ads[1]));
+	if (ads && ads[2] === "adtranscript" && m === "GET") return adTranscript(env, toId(ads[1]));
 	if (p === "/api/queue") {
 		if (m === "GET") return getQueue(env);
 		if (m === "PUT") return putQueue(request, env);
@@ -849,6 +870,10 @@ async function updateFeed(request, env, id) {
 		sets.push("site_url = ?");
 		params.push(siteUrl);
 	}
+	if (body.skip_ads !== undefined) {
+		sets.push("skip_ads = ?");
+		params.push(body.skip_ads ? 1 : 0);
+	}
 	const tagIds = body.tags === undefined ? null : await tagRefs(env, body.tags);
 	if (!sets.length && !tagIds) throw new HttpError(400, "Nothing to change");
 	const feed = sets.length
@@ -884,6 +909,7 @@ const ITEM_LIST_COLUMNS = `i.id, i.feed_id, f.title AS feed_title, i.title, i.li
 	i.published_at, i.created_at, i.read, i.saved, i.content IS NOT NULL AS has_content, i.article_path,
 	i.media_url, i.media_type, i.media_pos, i.media_len, f.image_url AS feed_image,
 	i.chapters_url, i.transcript_url, i.transcript_type,
+	i.ad_state, i.ad_breaks, i.ad_copy IS NOT NULL AS ad_copy, f.skip_ads,
 	COALESCE(i.published_at, i.created_at) AS sort_at`;
 
 async function listItems(env, url) {
@@ -3899,6 +3925,187 @@ async function putQueue(request, env) {
 		.bind(JSON.stringify({ ids, at }))
 		.run();
 	return json({ ok: true, at });
+}
+
+// ---------------------------------------------------------------------------
+// Ad skipping
+//
+// The homelab's ad finder (adfinder/ in this repo, a container on Archive)
+// asks for an episode, downloads it once, makes the copy that will play (a
+// mono MP3 small enough to send here), transcribes that copy with Whisper,
+// asks the model on Cerebro which parts are ads, and sends back the copy, the
+// ad breaks and the transcript. The player then plays that copy, so the ads
+// are where they were found (a podcast's host can put different ads in each
+// download), and jumps over each break.
+//
+// Which episodes: new ones (the last ADS_RECENT_DAYS, not played) from shows
+// with skip_ads on, and any the owner asks for by hand ('wait'), those first.
+// The finder signs in with ADS_TOKEN, which opens /api/ads/ and nothing else.
+// A copy is cleared away ADS_KEEP_DAYS after it was made, or a few days
+// after the episode's been played.
+const ADS_RECENT_DAYS = 14, ADS_STALE_MS = 3 * 3600 * 1000, ADS_KEEP_DAYS = 45, ADS_PLAYED_DAYS = 3;
+// A Worker takes a request body up to 100 MB; the finder sizes the copy under this.
+const ADS_MAX_BYTES = 95 * 1024 * 1024;
+const PLAYED_SQL = "(i.media_len > 0 AND i.media_pos IS NOT NULL AND i.media_pos >= i.media_len - 30)";
+function adKeys(id) { return { copy: `adcopy/${id}.mp3`, vtt: `adcopy/${id}.vtt` }; }
+
+async function adsApi(request, env, url) {
+	const p = url.pathname, m = request.method;
+	if (p === "/api/ads/next" && m === "POST") return adsNext(env);
+	const one = p.match(/^\/api\/ads\/(\d+)(\/copy)?$/);
+	if (one && one[2] && m === "PUT") return adsCopy(request, env, toId(one[1]));
+	if (one && !one[2] && m === "POST") return adsDone(request, env, toId(one[1]));
+	return json({ error: "Not found" }, 404);
+}
+// The next episode to look at, claimed ('work') so it's handed out once. One
+// the finder took and never finished (it stopped, or the PC went to sleep)
+// goes back in line after ADS_STALE_MS.
+async function adsNext(env) {
+	const now = Date.now();
+	await env.DB.prepare("UPDATE items SET ad_state = 'wait', ad_at = ? WHERE ad_state = 'work' AND ad_at < ?").bind(now, now - ADS_STALE_MS).run();
+	const it = await env.DB.prepare(
+		`SELECT i.id, i.title, i.media_url, i.media_type, i.media_len, f.title AS feed_title FROM items i JOIN feeds f ON f.id = i.feed_id
+		WHERE i.media_url IS NOT NULL AND i.media_type LIKE 'audio/%'
+			AND (i.ad_state = 'wait' OR (i.ad_state IS NULL AND f.skip_ads = 1 AND COALESCE(i.published_at, i.created_at) > ? AND NOT ${PLAYED_SQL}))
+		ORDER BY i.ad_state = 'wait' DESC, COALESCE(i.published_at, i.created_at) DESC LIMIT 1`,
+	)
+		.bind(now - ADS_RECENT_DAYS * 86400 * 1000)
+		.first();
+	if (!it) return new Response(null, { status: 204 });
+	const got = await env.DB.prepare("UPDATE items SET ad_state = 'work', ad_at = ?, ad_note = NULL WHERE id = ? AND (ad_state IS NULL OR ad_state = 'wait') RETURNING id")
+		.bind(now, it.id)
+		.first();
+	if (!got) return new Response(null, { status: 204 });
+	return json({ episode: it });
+}
+async function adsWorking(env, id) {
+	const it = await env.DB.prepare("SELECT id, ad_state, ad_copy FROM items WHERE id = ?").bind(id).first();
+	if (!it) throw new HttpError(404, "No such episode");
+	if (it.ad_state !== "work") throw new HttpError(409, "That episode isn't being looked at now");
+	return it;
+}
+// The copy that will play, as the finder made it.
+async function adsCopy(request, env, id) {
+	await adsWorking(env, id);
+	const type = (request.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+	if (type !== "audio/mpeg") throw new HttpError(415, "The copy must be an MP3 (audio/mpeg)");
+	const length = Number(request.headers.get("Content-Length"));
+	if (!(length > 0)) throw new HttpError(411, "Content-Length is needed");
+	if (length > ADS_MAX_BYTES) throw new HttpError(413, "The copy is over 95 MB");
+	const key = adKeys(id).copy;
+	await env.BOOKS.put(key, request.body, { httpMetadata: { contentType: "audio/mpeg" } });
+	await env.DB.prepare("UPDATE items SET ad_copy = ? WHERE id = ?").bind(key, id).run();
+	return json({ ok: true });
+}
+// What it found: {breaks: [[start, end], ...], transcript?: WebVTT text,
+// note?}, or {error} when it couldn't (the copy, if sent, is dropped).
+async function adsDone(request, env, id) {
+	const it = await adsWorking(env, id);
+	const body = await readJSON(request);
+	const keys = adKeys(id), now = Date.now();
+	if (body.error) {
+		await env.BOOKS.delete([keys.copy, keys.vtt]);
+		await env.DB.prepare("UPDATE items SET ad_state = 'fail', ad_at = ?, ad_copy = NULL, ad_breaks = NULL, ad_note = ? WHERE id = ?")
+			.bind(now, str(body.error, 500), id)
+			.run();
+		return json({ ok: true });
+	}
+	if (!it.ad_copy) throw new HttpError(409, "Send the copy first (PUT /api/ads/" + id + "/copy)");
+	if (!Array.isArray(body.breaks) || body.breaks.length > 200) throw new HttpError(400, "breaks must be a list of [start, end]");
+	const breaks = body.breaks
+		.map((b) => (Array.isArray(b) ? [Number(b[0]), Number(b[1])] : []))
+		.filter((b) => b.length === 2 && Number.isFinite(b[0]) && Number.isFinite(b[1]) && b[0] >= 0 && b[1] > b[0] && b[1] - b[0] < 3600)
+		.sort((x, y) => x[0] - y[0])
+		.reduce((out, b) => {
+			const last = out[out.length - 1];
+			if (last && b[0] <= last[1] + 1) last[1] = Math.max(last[1], b[1]);
+			else out.push([Math.round(b[0] * 10) / 10, Math.round(b[1] * 10) / 10]);
+			return out;
+		}, []);
+	if (typeof body.transcript === "string" && body.transcript.length && body.transcript.length < 4 * 1024 * 1024) {
+		await env.BOOKS.put(keys.vtt, body.transcript, { httpMetadata: { contentType: "text/vtt; charset=utf-8" } });
+	}
+	await env.DB.prepare("UPDATE items SET ad_state = 'done', ad_at = ?, ad_breaks = ?, ad_note = ? WHERE id = ?")
+		.bind(now, JSON.stringify(breaks), body.note == null ? null : str(String(body.note), 500), id)
+		.run();
+	return json({ ok: true, breaks });
+}
+// The owner asking for one by hand: Find ads (again).
+async function askForAds(env, id) {
+	const it = await env.DB.prepare("SELECT id, media_url, media_type, ad_state FROM items WHERE id = ?").bind(id).first();
+	if (!it || !it.media_url) throw new HttpError(404, "No such episode");
+	if (!/^audio\//.test(it.media_type || "")) throw new HttpError(400, "Only audio episodes can have their ads found");
+	if (it.ad_state === "work" || it.ad_state === "done") return json({ ad_state: it.ad_state });
+	await env.DB.prepare("UPDATE items SET ad_state = 'wait', ad_at = ?, ad_note = NULL WHERE id = ?").bind(Date.now(), id).run();
+	return json({ ad_state: "wait" });
+}
+// The copy for the player: a signed address, as /media's are (an <audio>
+// can't send the token), and the file itself, a piece at a time.
+async function adCopyListen(env, id) {
+	const it = await env.DB.prepare("SELECT ad_copy FROM items WHERE id = ?").bind(id).first();
+	if (!it?.ad_copy) throw new HttpError(404, "This episode has no checked copy");
+	const exp = Date.now() + LISTEN_HOURS * 3600 * 1000, s = await sign(env, `adcopy:${id}:${exp}`);
+	return json({ url: `/adcopy/${id}?e=${exp}&s=${s}`, expires: exp });
+}
+async function adCopyFile(request, env, url, id) {
+	if (!(await signedOk(env, url, (exp) => `adcopy:${id}:${exp}`))) throw new HttpError(403, "This address has run out");
+	return adCopyServe(request, env, id);
+}
+async function adCopyServe(request, env, id) {
+	const it = await env.DB.prepare("SELECT ad_copy FROM items WHERE id = ?").bind(id).first();
+	if (!it?.ad_copy) throw new HttpError(404, "This episode has no checked copy");
+	return r2Ranged(env, it.ad_copy, request.headers.get("Range"), "audio/mpeg");
+}
+// An R2 object with Range (players ask for pieces, and Safari won't play
+// without it): 206 with the piece, or 200 with all of it.
+async function r2Ranged(env, key, range, type) {
+	const m = /^bytes=(\d*)-(\d*)$/.exec(range || "");
+	let r = null;
+	if (m && m[1] !== "") r = { offset: Number(m[1]), ...(m[2] !== "" ? { length: Number(m[2]) - Number(m[1]) + 1 } : {}) };
+	else if (m && m[2] !== "") r = { suffix: Number(m[2]) };
+	const obj = await env.BOOKS.get(key, r ? { range: r } : undefined);
+	if (!obj) throw new HttpError(404, "The file is missing from storage");
+	const headers = new Headers({ "Content-Type": type, "Accept-Ranges": "bytes", "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" });
+	if (!r) {
+		headers.set("Content-Length", String(obj.size));
+		return new Response(obj.body, { headers });
+	}
+	const off = obj.range?.offset ?? (r.suffix != null ? Math.max(0, obj.size - r.suffix) : r.offset);
+	const len = obj.range?.length ?? (r.length != null ? Math.min(r.length, obj.size - off) : obj.size - off);
+	if (off >= obj.size) {
+		await obj.body?.cancel?.();
+		return new Response(null, { status: 416, headers: { "Content-Range": `bytes */${obj.size}` } });
+	}
+	headers.set("Content-Range", `bytes ${off}-${off + len - 1}/${obj.size}`);
+	headers.set("Content-Length", String(len));
+	return new Response(obj.body, { status: 206, headers });
+}
+async function adTranscript(env, id) {
+	const obj = await env.BOOKS.get(adKeys(id).vtt);
+	if (!obj) throw new HttpError(404, "No transcript");
+	return new Response(obj.body, { headers: { "Content-Type": "text/vtt; charset=utf-8", "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" } });
+}
+// On the cron: copies past their time cleared away, and any left by an
+// episode that's been pruned since.
+async function adsCleanup(env) {
+	const now = Date.now();
+	const { results } = await env.DB.prepare(
+		`SELECT i.id FROM items i WHERE i.ad_copy IS NOT NULL AND (i.ad_at < ? OR (${PLAYED_SQL} AND i.ad_at < ?)) LIMIT 100`,
+	)
+		.bind(now - ADS_KEEP_DAYS * 86400 * 1000, now - ADS_PLAYED_DAYS * 86400 * 1000)
+		.all();
+	for (const { id } of results) {
+		const k = adKeys(id);
+		await env.BOOKS.delete([k.copy, k.vtt]);
+		await env.DB.prepare("UPDATE items SET ad_state = 'gone', ad_at = ?, ad_copy = NULL WHERE id = ?").bind(now, id).run();
+	}
+	const list = await env.BOOKS.list({ prefix: "adcopy/", limit: 500 });
+	const ids = [...new Set(list.objects.map((o) => Number(o.key.slice(7).split(".")[0])).filter((n) => n > 0))];
+	if (!ids.length) return;
+	const { results: kept } = await env.DB.prepare("SELECT id FROM items WHERE ad_copy IS NOT NULL AND id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(ids)).all();
+	const keep = new Set(kept.map((r) => r.id));
+	const drop = list.objects.filter((o) => !keep.has(Number(o.key.slice(7).split(".")[0])) && now - o.uploaded.getTime() > 86400 * 1000).map((o) => o.key);
+	if (drop.length) await env.BOOKS.delete(drop);
 }
 
 // Every book with highlights or audiobook bookmarks, for "Export notes"
@@ -10372,6 +10579,7 @@ const PAGE = String.raw`<!doctype html>
 		<div class="ephead-btns">
 			<button id="epAdd" class="btn ghost small" type="button" aria-expanded="false" aria-controls="epAddBox" hidden>+ Add</button>
 			<button id="epAllRead" class="btn ghost small" type="button" hidden>Mark all read</button>
+			<button id="epSkipAds" class="btn ghost small" type="button" aria-pressed="false" hidden>Skip ads</button>
 			<button id="epOrder" class="btn ghost small" type="button" aria-pressed="false" hidden>Oldest first</button>
 			<button id="epHidePlayed" class="btn ghost small" type="button" aria-pressed="false" hidden>Hide played</button>
 		</div>
@@ -10517,6 +10725,7 @@ const PAGE = String.raw`<!doctype html>
 				<button id="lpSilence" class="btn small" type="button" aria-pressed="false" hidden>Skip silence</button>
 				<button id="lpCar" class="btn small" type="button" aria-haspopup="dialog">Car mode</button>
 				<button id="lpQueueAdd" class="btn small" type="button" hidden>+ Up next</button>
+				<button id="lpAds" class="btn small" type="button" hidden>Find ads</button>
 				<a id="lpRecord" class="btn small" href="#/library">Record</a>
 				<a id="lpNotes" class="btn small" href="#/podcasts" hidden>Show notes page</a>
 				<button id="lpLogBtn" class="btn small" type="button">Player log</button>
@@ -13521,7 +13730,12 @@ function epFields(it) {
 	return { id: it.id, feed_id: it.feed_id, feed_title: it.feed_title || "", title: it.title || "Untitled", media_url: it.media_url,
 		media_type: it.media_type || "audio/mpeg", media_pos: it.media_pos, media_len: it.media_len, published_at: it.published_at, created_at: it.created_at,
 		notes: it.notes || null, feed_image: it.feed_image || null,
-		chapters_url: it.chapters_url || null, transcript_url: it.transcript_url || null, transcript_type: it.transcript_type || null };
+		chapters_url: it.chapters_url || null, transcript_url: it.transcript_url || null, transcript_type: it.transcript_type || null,
+		ad_state: it.ad_state || null, ad_breaks: adBreaks(it.ad_breaks), ad_copy: !!it.ad_copy, skip_ads: !!it.skip_ads };
+}
+function adBreaks(v) {
+	if (Array.isArray(v)) return v;
+	try { var a = JSON.parse(v || "null"); return Array.isArray(a) ? a : null; } catch (e) { return null; }
 }
 function saveDownloads() { store("readerDownloads", JSON.stringify(downloads)); }
 // The furthest point reached on this device or saved on the item.
@@ -13620,6 +13834,12 @@ function renderEpHead() {
 	up.href = f && state.epQ ? epHash(null, f.id) : epHash(state.epTab === "downloaded" ? "downloaded" : null);
 	show(up, state.epFeed != null || !!state.epQ);
 	show($("epAllRead"), !!f && showStats(f).unread > 0);
+	// Skip ads, for a show (podcasts only): the homelab's ad finder looks at its new episodes.
+	show($("epSkipAds"), !!f && state.epKind === "podcasts" && !state.epQ);
+	if (f) {
+		$("epSkipAds").setAttribute("aria-pressed", String(!!f.skip_ads));
+		$("epSkipAds").textContent = f.skip_ads ? "✓ Skipping ads" : "Skip ads";
+	}
 	// Videos keep + Add (a channel's link); Podcasts find shows under Browse.
 	show($("epAdd"), galleryOn() && state.epKind === "videos");
 	if (!state.epBrowse && !(galleryOn() && state.epKind === "videos" && !$("epAddBox").hidden)) openEpAdd(false);
@@ -14437,13 +14657,73 @@ function hostedSrc(ep, at) {
 }
 
 // Downloads
+// Ad skipping: an episode the homelab's ad finder has checked plays from the
+// copy it checked (kept in R2), so the ad breaks it found are where it found
+// them; a download made from that copy counts too. epSrcCopy says whether
+// the last episodeSrc was that copy.
+var epSrcCopy = false, adCopyUrls = {};
+// Skipping them: playing the checked copy, a break is jumped over, with Undo
+// to hear it. Skipping back into a break from after it goes as far back
+// before it instead (as if the break weren't there), so back 15 still works.
+// Skip ads in ⋯ turns it off and on (on this device).
+var adJumping = false, adLastT = 0, adSeekFrom = null;
+function adSkipOn() { return read("readerSkipAds") !== "0"; }
+function adBreakAt(t) {
+	var ep = player.ep, list = ep && ep.ad_breaks;
+	if (!list || !player.adCopy || ep.book || !adSkipOn()) return -1;
+	for (var i = 0; i < list.length; i++) if (t >= list[i][0] && t < list[i][1] - 0.5) return i;
+	return -1;
+}
+function adSkip(audio) {
+	// A seek under way is adSeeked's to judge, once it lands.
+	if (soft || audio.paused || adJumping || adSeekFrom != null) return;
+	var t = audio.currentTime, i = adBreakAt(t);
+	adLastT = t;
+	if (i < 0 || player.adOk[i]) return;
+	var b = player.ep.ad_breaks[i];
+	adJumping = true;
+	audio.currentTime = b[1];
+	plog("skipped an ad break " + clock(b[0]) + " to " + clock(b[1]));
+	toast("Skipped an ad break (" + clock(b[1] - b[0]) + ").", { label: "Undo", fn: function () {
+		player.adOk[i] = true;
+		adJumping = true;
+		audio.currentTime = b[0];
+	} });
+}
+function adSeeking() { if (!adJumping && adSeekFrom == null) adSeekFrom = adLastT; }
+function adSeeked(audio) {
+	var from = adSeekFrom;
+	adSeekFrom = null;
+	if (adJumping) { adJumping = false; adLastT = audio.currentTime; return; }
+	var t = audio.currentTime, i = adBreakAt(t);
+	if (i >= 0 && !player.adOk[i] && from != null && from >= player.ep.ad_breaks[i][1] - 0.5) {
+		var b = player.ep.ad_breaks[i];
+		adJumping = true;
+		audio.currentTime = Math.max(0, b[0] - (b[1] - t));
+	}
+	adLastT = audio.currentTime;
+}
+function adReady(ep) { return !!ep && !ep.book && !!ep.ad_copy && ep.ad_state === "done"; }
+async function adCopyUrl(id) {
+	var c = adCopyUrls[id];
+	if (c && c.expires - Date.now() > 10 * 60 * 1000) return c.url;
+	c = adCopyUrls[id] = await apiJSON("/api/items/" + id + "/adcopy/listen");
+	return c.url;
+}
 async function episodeSrc(ep, bar) {
+	epSrcCopy = false;
+	var dl = downloads[ep.id];
+	// A download from the feed's own file, once a checked copy exists: the
+	// copy streams instead (its ads are the ones found), unless offline.
+	if (dl && !dl.copy && adReady(ep) && !isNetDown()) {
+		try { var cu = await adCopyUrl(ep.id); epSrcCopy = true; return cu; } catch (e) {}
+	}
 	if (downloads[ep.id] && window.caches) {
 		var res, missing = false;
 		try {
 			res = await (await caches.open(EP_CACHE)).match(epKey(ep.id));
 			missing = !res;
-			if (res) return URL.createObjectURL(await res.blob());
+			if (res) { epSrcCopy = !!dl.copy; return URL.createObjectURL(await res.blob()); }
 		} catch (e) {}
 		// The browser cleared it (low on space, or unused for a while). Only
 		// then: a read that failed this once doesn't throw the download away.
@@ -14452,6 +14732,9 @@ async function episodeSrc(ep, bar) {
 			saveDownloads();
 			repaintEpisode(ep.id);
 		}
+	}
+	if (adReady(ep)) {
+		try { var u = await adCopyUrl(ep.id); epSrcCopy = true; return u; } catch (e) {}
 	}
 	// The player bar's through /media once it goes through Web Audio, or will (voice boost).
 	if (bar && (webAudioWanted() || voice.src)) {
@@ -14469,7 +14752,9 @@ async function downloadEpisode(ep, auto) {
 	dlChanged();
 	try {
 		await askToKeep();
-		var res = await api("/api/media?url=" + encodeURIComponent(ep.media_url));
+		// The checked copy when there is one, so the ads skipped are the ones in it.
+		var fromCopy = adReady(ep);
+		var res = await api(fromCopy ? "/api/items/" + ep.id + "/adcopy" : "/api/media?url=" + encodeURIComponent(ep.media_url));
 		if (!res.ok) {
 			var d = await res.json().catch(function () { return {}; });
 			throw new Error(d.error || "HTTP " + res.status);
@@ -14483,6 +14768,7 @@ async function downloadEpisode(ep, auto) {
 		keep.size = p.got;
 		keep.saved_at = Date.now();
 		keep.auto = auto ? 1 : 0;
+		if (fromCopy) keep.copy = 1;
 		downloads[ep.id] = keep;
 		saveDownloads();
 	} catch (e) {
@@ -14737,7 +15023,7 @@ function paintVoice() {
 })();
 
 // The player bar
-var player = { ep: null, url: null, savedAt: 0, rate: Number(read("readerRate")) || 1 };
+var player = { ep: null, url: null, savedAt: 0, rate: Number(read("readerRate")) || 1, adCopy: false, adOk: {} };
 // Speed per show: an episode plays at its show's speed, kept on this device
 // from the last time it was changed while one of that show's episodes
 // played; a show never set, and audiobooks, at the speed set last for an
@@ -14770,6 +15056,9 @@ async function playEpisode(ep, start, at) {
 	store("readerNowPlaying", JSON.stringify(ep));
 	var src = await episodeSrc(ep, true);
 	if (player.ep !== ep) return;
+	player.adCopy = epSrcCopy;
+	player.adOk = {};
+	adLastT = at || 0;
 	if (player.url && player.url.indexOf("blob:") === 0) URL.revokeObjectURL(player.url);
 	player.url = src;
 	if (at == null) at = epPlayed(ep) ? 0 : epPos(ep);
@@ -15069,7 +15358,9 @@ function smartRewind() {
 		playFailed();
 	});
 	audio.addEventListener("play", abWatch);
-	audio.addEventListener("timeupdate", function () { softKeepGoing(audio); renderPlayer(); saveEpisodePos(false); });
+	audio.addEventListener("timeupdate", function () { softKeepGoing(audio); adSkip(audio); renderPlayer(); saveEpisodePos(false); });
+	audio.addEventListener("seeking", adSeeking);
+	audio.addEventListener("seeked", function () { adSeeked(audio); });
 	audio.addEventListener("pause", function () {
 		if (!soft && !audio.ended && document.visibilityState === "visible") appPausedAt = Date.now();
 		saveEpisodePos(true); keepPause();
@@ -15193,6 +15484,17 @@ function smartRewind() {
 	$("epGenre").addEventListener("change", function () { epBrowse(this.value).catch(fail); });
 	$("epAddUrl").addEventListener("input", paintEpAddGo);
 	// Clears a show's unread count; the episodes stay unplayed.
+	$("epSkipAds").addEventListener("click", async function () {
+		var f = epShow();
+		if (!f) return;
+		var on = !f.skip_ads;
+		try {
+			await apiJSON("/api/feeds/" + f.id, { method: "PATCH", json: { skip_ads: on } });
+			f.skip_ads = on ? 1 : 0;
+			renderEpHead();
+			toast(on ? "New episodes of " + f.title + " will have their ads found. It takes a while after each one comes out." : "Ads won't be looked for in new episodes of " + f.title + ".");
+		} catch (e) { fail(e); }
+	});
 	$("epAllRead").addEventListener("click", async function () {
 		var f = epShow();
 		if (!f) return;
@@ -15942,6 +16244,38 @@ function listenIs(ep) {
 	var lp = state.listen;
 	return !!lp && (lp.au ? ep.book === lp.au.id : !ep.book && ep.id === lp.ep.id);
 }
+// Ads, in ⋯ on an episode's player page: Find ads (asks the homelab's ad
+// finder to look at this one), Finding ads… while it waits, and once found,
+// Skip ads on or off (on this device, for every episode).
+function paintAds(lp) {
+	var b = $("lpAds"), ep = lp && lp.ep;
+	if (!ep || !/^audio\//.test(ep.media_type || "")) return show(b, false);
+	var st = ep.ad_state, n = (ep.ad_breaks || []).length;
+	show(b, st !== "gone");
+	b.disabled = st === "wait" || st === "work";
+	b.setAttribute("aria-pressed", adReady(ep) ? String(adSkipOn()) : "false");
+	b.classList.toggle("on", adReady(ep) && adSkipOn());
+	b.textContent = adReady(ep) ? (adSkipOn() ? "Skipping ads" : "Skip ads: off") + (n ? " · " + n + (n === 1 ? " break" : " breaks") : " · none found")
+		: st === "wait" || st === "work" ? "Finding ads…" : st === "fail" ? "Find ads again" : "Find ads";
+}
+(function () {
+	$("lpAds").addEventListener("click", async function () {
+		var lp = state.listen, ep = lp && lp.ep;
+		if (!ep) return;
+		if (adReady(ep)) {
+			store("readerSkipAds", adSkipOn() ? "0" : "1");
+			paintAds(lp);
+			return toast(adSkipOn() ? "Ad breaks will be skipped." : "Ad breaks will play.");
+		}
+		try {
+			var d = await apiJSON("/api/items/" + ep.id + "/ads", { method: "POST" });
+			ep.ad_state = d.ad_state;
+			if (player.ep && player.ep.id === ep.id) player.ep.ad_state = d.ad_state;
+			paintAds(lp);
+			toast("Asked for. The ad finder at home picks it up within a few minutes, then takes a few more.");
+		} catch (e) { fail(e); }
+	});
+})();
 // ⋯ on the player page: Voice, Skip silence, Car mode, Up next, the Record or
 // the show notes page, and the player log, in a card that opens under the row.
 function lpMenuOpen(open) {
@@ -16022,6 +16356,7 @@ function listenMode(book) {
 	$("carNext").setAttribute("aria-label", $("lpNext").getAttribute("aria-label"));
 	show($("lpNotes"), !book);
 	show($("lpQueueAdd"), !book);
+	show($("lpAds"), false);
 	lpTab = "";
 	lpMenuOpen(false);
 	$("lpQueueSec").hidden = true;
@@ -16059,6 +16394,7 @@ async function showListenEp(id) {
 	$("lpBy").textContent = ep.feed_title || "";
 	$("lpNotes").href = "#/item/" + ep.id;
 	renderQueue();
+	paintAds(state.listen);
 	loadEpChapters(state.listen);
 	loadMarks(state.listen);
 	transReset(state.listen);
@@ -16388,7 +16724,7 @@ async function fetchText(u) {
 	return (await proxyGet(u)).text;
 }
 function transReset(lp) {
-	$("lpTransSec").hidden = !(lp && lp.ep && lp.ep.transcript_url);
+	$("lpTransSec").hidden = !(lp && lp.ep && (lp.ep.transcript_url || adReady(lp.ep)));
 	$("lpTrans").textContent = "";
 	if (lp) lp.trans = null;
 }
@@ -16431,16 +16767,23 @@ function parseTranscript(text, type) {
 	}
 	return { paras: text.split(/\n\s*\n/).map(function (x) { return x.replace(/\s+/g, " ").trim(); }).filter(Boolean) };
 }
+async function adTranscriptText(id) {
+	var res = await api("/api/items/" + id + "/adtranscript");
+	if (!res.ok) throw new Error(res.status === 404 ? "there isn't one" : "HTTP " + res.status);
+	return res.text();
+}
 async function loadTranscript(lp) {
 	var box = $("lpTrans");
 	box.textContent = "Loading the transcript…";
 	var text;
-	try { text = await fetchText(lp.ep.transcript_url); } catch (e) {
+	// The feed's own, or the one the ad finder made from the checked copy.
+	var own = !!lp.ep.transcript_url;
+	try { text = own ? await fetchText(lp.ep.transcript_url) : await adTranscriptText(lp.ep.id); } catch (e) {
 		if (state.listen === lp) box.textContent = "Couldn't load the transcript: " + e.message;
 		return;
 	}
 	if (state.listen !== lp) return;
-	var tr = parseTranscript(text, lp.ep.transcript_type);
+	var tr = parseTranscript(text, own ? lp.ep.transcript_type : "text/vtt");
 	box.textContent = "";
 	lp.trans = { cues: tr.cues || null, cur: -1, els: [], userAt: 0 };
 	if (tr.cues) {
@@ -21282,6 +21625,12 @@ function dlUsed() {
 	Object.keys(bookDownloads).forEach(function (id) { n += dlSize(bookDownloads[id]); });
 	return n;
 }
+// A new episode of a show with Skip ads on, its ads not found yet: auto
+// download waits for the checked copy (up to 12 hours, then takes the feed's).
+function adWaiting(ep) {
+	if (!ep.skip_ads || adReady(ep) || ep.ad_state === "fail" || ep.ad_state === "gone") return false;
+	return Date.now() - (ep.published_at || ep.created_at || 0) < 12 * 3600 * 1000;
+}
 // What auto-download wants here, most wanted first: [{key, kind, item, size}].
 async function autoWanted() {
 	var want = [], seen = {};
@@ -21309,6 +21658,7 @@ async function autoWanted() {
 		var data = await apiJSON("/api/items?view=podcasts&limit=50"), per = {};
 		data.items.map(epFields).forEach(function (ep) {
 			if (!isAudio(ep) || isHosted(ep) || epPlayed(ep)) return;
+			if (adWaiting(ep)) return;
 			per[ep.feed_id] = (per[ep.feed_id] || 0) + 1;
 			if (per[ep.feed_id] <= autoCfg.eps) add("ep", ep, epGuess(ep));
 		});
@@ -21345,6 +21695,9 @@ async function autoDownload() {
 		var resting = 0;
 		for (var i = 0; i < want.length; i++) {
 			var w = want[i];
+			// An auto download from the feed's file, now that the checked copy is
+			// ready: the copy replaces it (its ads are the ones that get skipped).
+			if (w.kind === "ep" && downloads[w.item.id] && downloads[w.item.id].auto && !downloads[w.item.id].copy && adReady(w.item) && playing !== w.key) await removeDownload(w.item.id, true);
 			if (w.kind === "ep" ? downloads[w.item.id] : bookDownloads[w.item.id]) { if (autoFails[w.key]) autoFailed(w.key, true); continue; }
 			if (autoResting(w)) { resting++; continue; }
 			if (used + w.size > cap || w.size > room) { skipped++; continue; }
