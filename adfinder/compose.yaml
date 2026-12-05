@@ -12,8 +12,19 @@ services:
       OLLAMA_MODEL: qwen3:8b
       WHISPER_MODEL: base.en
       WHISPER_THREADS: "3"
+      # Video transcripts for wr1t3r: what MeTube saves in its "transcripts"
+      # folder is transcribed into a note in wr1t3r, then deleted.
+      TRANSCRIPTS_DIR: /transcripts
+      WR1T3R_URL: https://wr1t3r.brandonj.ink
+      TRANSCRIPTS_TOKEN: ${TRANSCRIPTS_TOKEN}
+      TRANSCRIPTS_FOLDER: content/docs/transcripts
+      TRANSCRIPT_MODEL: small.en
+      TZ: America/Chicago
     volumes:
       - /mnt/user/appdata/adfinder/models:/models
+      # The same folder MeTube has as "Transcripts" (media-stack: add
+      # /mnt/user/data/transcripts-inbox:/downloads/Transcripts to metube's volumes).
+      - /mnt/user/data/transcripts-inbox:/transcripts
     # Whisper on 3 of the i7-8700's cores, so Plex and the rest keep theirs.
     cpus: 3
     mem_limit: 1536m

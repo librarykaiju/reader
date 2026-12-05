@@ -464,6 +464,18 @@ Settings (in `compose.yaml`): `WHISPER_MODEL` (`base.en` is quick and good enoug
 
 If an episode says **Find ads again**, the finder failed on it; `docker logs adfinder` says why (Reader keeps the reason in `items.ad_note`). If it skips something that wasn't an ad, **Undo** plays it, and **⋯ → Skipping ads** turns skipping off.
 
+### Video transcripts into wr1t3r
+
+The same container also turns videos you pick in MeTube into transcript notes in wr1t3r, under `content/docs/transcripts`. This part doesn't touch Reader and doesn't need Cerebro. Each note is named with the day and the video's title, has the title, link and channel at the top, and splits the transcript into paragraphs that each start with a time link back into the video. The finder deletes the video once the note is saved. One that fails goes to `failed/` in the folder, with a `.error.txt` beside it saying why.
+
+1. In wr1t3r, make its token and give it to wr1t3r's Worker: `openssl rand -hex 32`, then `npx wrangler secret put TRANSCRIPTS_TOKEN` in the wr1t3r repo. It can only create new notes in `content/docs/transcripts`.
+2. Put `TRANSCRIPTS_TOKEN=<the token>` in `/mnt/user/appdata/adfinder/.env` too.
+3. In the media stack, add a destination to MeTube's volumes: `- /mnt/user/data/transcripts-inbox:/downloads/Transcripts`, then **Compose Up** the media stack. `compose.yaml` here mounts the same host folder into the finder as `/transcripts`.
+4. **Compose Up** the adfinder stack again so it picks up the new settings and folder.
+5. In MeTube, add a video with the **Audio** format (smaller, and all Whisper needs) and the **Transcripts** folder. A couple of minutes after it finishes downloading, `docker logs adfinder` shows `video: <channel>: <title>`, then `saved to wr1t3r as ...`.
+
+MeTube doesn't put the video's address in the file name, so the finder looks it up by title and channel. To have it always exact, add `"writeinfojson": true` to MeTube's `YTDL_OPTIONS`; the finder reads the `.info.json` beside the file and deletes it with the video. Settings: `TRANSCRIPT_MODEL` (`small.en`; `medium.en` is better and slower) and `TRANSCRIPTS_FOLDER`.
+
 ## If something goes wrong
 
 | You see | Fix |
