@@ -62,6 +62,7 @@
 //   DELETE /api/feeds/:id          also deletes its items
 //   GET    /api/items?view=unread|saved|all|podcasts|videos&feed=&tag=&before=&limit=
 //                                  newest first -> {"items", "next"} (tag=0: untagged feeds);
+//                                  order=oldest (not Unread or All): oldest first, and the cursor goes in after=
 //                                  Unread and All list a story once, with its other items in related
 //                                  (view=top&tag=: the stories the most feeds covered in the last day, most first,
 //                                  each its lead article with sources (how many feeds) and the other feeds' articles
@@ -879,13 +880,19 @@ async function listItems(env, url) {
 		where.push("i.feed_id IN (SELECT feed_id FROM feed_tags WHERE tag_id = ?)");
 		params.push(toId(tag));
 	}
-	// Cursor is "<sort_at>_<id>" of the last item on the previous page.
-	const before = sp.get("before");
-	if (before) {
-		const m = before.match(/^(\d+)_(\d+)$/);
-		if (!m) throw new HttpError(400, "Bad before cursor");
+	// Oldest first (a show's episodes from the start): not Unread or All,
+	// whose stories are walked newest first.
+	const oldest = sp.get("order") === "oldest";
+	if (oldest && (view === "unread" || view === "all")) throw new HttpError(400, "order=oldest isn't for Unread or All");
+	// Cursor is "<sort_at>_<id>" of the last item on the previous page:
+	// before= newest first, after= oldest first.
+	const cursor = sp.get(oldest ? "after" : "before");
+	if (cursor) {
+		const m = cursor.match(/^(\d+)_(\d+)$/);
+		if (!m) throw new HttpError(400, "Bad " + (oldest ? "after" : "before") + " cursor");
+		const cmp = oldest ? ">" : "<";
 		where.push(
-			"(COALESCE(i.published_at, i.created_at) < ? OR (COALESCE(i.published_at, i.created_at) = ? AND i.id < ?))",
+			`(COALESCE(i.published_at, i.created_at) ${cmp} ? OR (COALESCE(i.published_at, i.created_at) = ? AND i.id ${cmp} ?))`,
 		);
 		params.push(Number(m[1]), Number(m[1]), Number(m[2]));
 	}
@@ -912,7 +919,7 @@ async function listItems(env, url) {
 			`SELECT ${ITEM_LIST_COLUMNS}${media ? ", substr(i.content, 1, 6000) AS notes" : ""}${words.length ? ", i.content AS body" : ""}
 			FROM items i JOIN feeds f ON f.id = i.feed_id
 			WHERE ${where.join(" AND ")}
-			ORDER BY COALESCE(i.published_at, i.created_at) DESC, i.id DESC LIMIT ?`,
+			ORDER BY COALESCE(i.published_at, i.created_at) ${oldest ? "ASC" : "DESC"}, i.id ${oldest ? "ASC" : "DESC"} LIMIT ?`,
 		)
 			.bind(...params, limit + 1)
 			.all();
@@ -9616,7 +9623,7 @@ const PAGE = String.raw`<!doctype html>
 	.shows .ct { font-weight: 600; font-size: 14px; line-height: 1.25; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 	.shows .ca { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 	@media (max-width: 520px) { .shows { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 12px; } }
-	.ephead-btns { display: flex; gap: 6px; flex: none; }
+	.ephead-btns { display: flex; flex-wrap: wrap; gap: 6px; flex: 0 1 auto; }
 	/* + Add on a gallery: search Apple's podcast directory, or paste a link. */
 	.epadd { margin: 10px 0 4px; }
 	.epaddrow { display: flex; gap: 8px; }
@@ -9664,6 +9671,14 @@ const PAGE = String.raw`<!doctype html>
 	.eps li > a { flex: 1; min-width: 0; border-bottom: 0; }
 	.eps .ep-btns { display: flex; gap: 6px; flex: none; }
 	.eps .ep-btns .btn { min-width: 44px; font-variant-numeric: tabular-nums; }
+	.eps .ep-btns .qbtn.on { color: var(--accent); }
+	/* Up next on the player page: each episode, with up, down and remove. */
+	.upnext li { display: flex; align-items: center; padding-right: 4px; }
+	.upnext li > button { width: auto; flex: none; min-width: 40px; min-height: 44px; padding: 8px 10px; justify-content: center; font-size: 17px; }
+	.upnext li > button:first-child { flex: 1; min-width: 0; display: block; padding: 9px 14px; font-size: 15px; }
+	.upnext li > button:disabled { opacity: .3; cursor: default; }
+	.upnext .qt { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.upnext .qm { display: block; font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.episode { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: -8px 0 22px; font-family: var(--sans); }
 	.episode video { width: 100%; max-height: 70vh; background: #000; border-radius: 6px; }
 	.episode .player { width: 100%; }
@@ -9980,6 +9995,8 @@ const PAGE = String.raw`<!doctype html>
 		<div class="ephead-btns">
 			<button id="epAdd" class="btn ghost small" type="button" aria-expanded="false" aria-controls="epAddBox" hidden>+ Add</button>
 			<button id="epAllRead" class="btn ghost small" type="button" hidden>Mark all read</button>
+			<button id="epOrder" class="btn ghost small" type="button" aria-pressed="false" hidden>Oldest first</button>
+			<button id="epQueueBtn" class="btn ghost small" type="button" aria-pressed="false">Up next</button>
 			<button id="epFilter" class="btn ghost small" type="button" aria-pressed="false">Downloaded</button>
 		</div>
 	</div>
@@ -10113,6 +10130,7 @@ const PAGE = String.raw`<!doctype html>
 				<span id="lpBook"></span>
 				<a id="lpRecord" class="btn small" href="#/library">Record</a>
 				<a id="lpNotes" class="btn small" href="#/podcasts" hidden>Show notes</a>
+				<button id="lpQueueAdd" class="btn small" type="button" hidden>+ Up next</button>
 			</div>
 			<div id="lpSleepOpts" class="lpsleep" role="group" aria-label="Sleep timer" hidden>
 				<button class="btn small" type="button" data-sleep="15">15 min</button>
@@ -10130,6 +10148,10 @@ const PAGE = String.raw`<!doctype html>
 		<button id="lpLogCopy" class="btn small" type="button">Copy</button>
 		<button id="lpLogClear" class="btn small ghost" type="button">Clear</button>
 	</details>
+	<section id="lpQueueSec" class="rsec" hidden>
+		<h3>Up next</h3>
+		<ol id="lpQueue" class="chapters upnext"></ol>
+	</section>
 	<section id="lpMarkSec" class="rsec" hidden>
 		<h3>Bookmarks</h3>
 		<ol id="lpMarks" class="chapters marks"></ol>
@@ -10391,7 +10413,7 @@ var UNAUTH = "Unauthorized";
 var state = {
 	route: null, prev: null, fromList: false, lastList: "#/unread",
 	view: "unread", feed: null, tag: null,
-	episodes: [], epNext: null, epOffline: false, epDownloadedOnly: false, epKind: "podcasts", epFeed: null, itemEp: null, fromPodcasts: false,
+	episodes: [], epNext: null, epOffline: false, epDownloadedOnly: false, epQueueOnly: false, epOldest: read("readerEpOrder") === "oldest", epKind: "podcasts", epFeed: null, itemEp: null, fromPodcasts: false,
 	feeds: [], tags: [], books: null, bookTags: readJSON("readerBookTags") || [], libTag: null, libTags: [], libSearch: "", libSort: read("readerBookSort") || "recent", libFormat: read("readerBookFormat") || "", libScroll: 0, record: null, libView: read("readerBookView") === "covers" ? "covers" : "list",
 	items: [], next: null, listKey: "", listScroll: 0, stale: true,
 	refreshing: false, errors: {}, editFeeds: false, editBooks: false, libSel: {}, item: null
@@ -13093,8 +13115,9 @@ function epStatus(ep) {
 // Podcasts and Videos: the shows (or channels), as a gallery of their
 // artwork (a drawn tile where one has none yet), each with its unread
 // episodes in the corner; a show opens its own episodes
-// (#/podcasts?feed=<id>). What's downloaded stays one newest-first list.
-function galleryOn() { return state.epFeed == null && !state.epDownloadedOnly && !state.epQ; }
+// (#/podcasts?feed=<id>). What's downloaded stays one list, newest first
+// unless Oldest first is on (it is for a show's list and a search too).
+function galleryOn() { return state.epFeed == null && !state.epDownloadedOnly && !state.epQueueOnly && !state.epQ; }
 async function showPodcasts(r) {
 	var back = state.prev && state.prev.name === "item";
 	var changed = !sameId(state.epFeed, r.feed) || state.epKind !== r.name || (state.epQ || null) !== r.q;
@@ -13125,7 +13148,7 @@ function showStats(f) {
 }
 function renderEpHead() {
 	var f = epShow(), name = f ? f.title : MEDIA_TABS[state.epKind];
-	$("epHead").textContent = state.epQ ? "“" + state.epQ + "”" + (f ? " · " + f.title : "") : name;
+	$("epHead").textContent = state.epQueueOnly && !state.epQ ? "Up next" : state.epQ ? "“" + state.epQ + "”" + (f ? " · " + f.title : "") : name;
 	document.title = name + " — Reader";
 	var up = $("epUp");
 	// Searching inside a show goes up to the show; otherwise, to the gallery.
@@ -13135,6 +13158,7 @@ function renderEpHead() {
 	show($("epAllRead"), !!f && showStats(f).unread > 0);
 	show($("epAdd"), galleryOn());
 	if (!galleryOn()) openEpAdd(false);
+	paintEpFilter();
 }
 // Shows the gallery from the feeds already here at once, then again with
 // fresh counts (an episode opened since is read now).
@@ -13324,12 +13348,14 @@ function showArt(box, f, videos) {
 	box.append(img);
 }
 async function loadEpisodes(append) {
+	if (state.epQueueOnly) { state.episodes = queueList(); state.epNext = null; state.epOffline = false; renderEpisodes(); return; }
 	if (state.epDownloadedOnly) { state.episodes = downloadedList(); state.epNext = null; state.epOffline = false; renderEpisodes(); return; }
 	if (!append && !state.episodes.length) { $("epEmpty").textContent = "Loading…"; show($("epEmpty"), true); show($("shows"), false); }
 	try {
 		var data = await apiJSON("/api/items?view=" + state.epKind + "&limit=50" + (state.epFeed != null ? "&feed=" + state.epFeed : "") +
 			(state.epQ ? "&q=" + encodeURIComponent(state.epQ) : "") +
-			(append && state.epNext ? "&before=" + encodeURIComponent(state.epNext) : ""));
+			(state.epOldest ? "&order=oldest" : "") +
+			(append && state.epNext ? (state.epOldest ? "&after=" : "&before=") + encodeURIComponent(state.epNext) : ""));
 		// A search result's line of text rides along beside the episode (not in
 		// epFields, which is also what a download keeps).
 		if (!append) epSnips = {};
@@ -13354,7 +13380,10 @@ function downloadedList() {
 			if (!searchTerms(state.epQ).every(function (w) { return hay.indexOf(w) >= 0; })) return false;
 			return state.epFeed == null || ep.feed_id === state.epFeed;
 		})
-		.sort(function (a, b) { return (b.published_at || b.created_at || 0) - (a.published_at || a.created_at || 0); });
+		.sort(function (a, b) {
+			var d = (b.published_at || b.created_at || 0) - (a.published_at || a.created_at || 0);
+			return state.epOldest ? -d : d;
+		});
 }
 // An episode's line under its title; inside a show, without the show's name.
 function epMeta(ep) {
@@ -13376,6 +13405,8 @@ function renderEpisodes() {
 		btns.append(playButton(ep, true));
 		if (!isHosted(ep)) btns.append(downloadButton(ep, true));
 		btns.append(playedButton(ep));
+		if (isAudio(ep)) btns.append(queueButton(ep));
+		if (state.epQueueOnly) btns.append(queueMoveButton(ep, -1), queueMoveButton(ep, 1));
 		li.append(a, btns);
 		if (ep.notes && !(state.epQ && epSnips[ep.id])) li.append(notesButton(ep.notes));
 		ul.append(li);
@@ -13383,6 +13414,7 @@ function renderEpisodes() {
 	show($("shows"), false);
 	show(ul, true);
 	$("epEmpty").textContent = state.epQ && !state.epOffline ? "Nothing " + (state.epDownloadedOnly ? "downloaded " : "") + "matches “" + state.epQ + "”."
+		: state.epQueueOnly ? "Nothing up next. Tap ＋ beside an episode to add it, and it plays after the one playing."
 		: state.epDownloadedOnly ? "Nothing downloaded on this device."
 		: state.epOffline ? "You're offline, and nothing is downloaded on this device."
 		: state.epFeed != null ? "No episodes from this show yet."
@@ -13395,8 +13427,15 @@ function renderEpisodes() {
 	paintEpFilter();
 }
 function paintEpFilter() {
-	$("epFilter").setAttribute("aria-pressed", String(!!state.epDownloadedOnly));
-	$("epFilter").classList.toggle("on", !!state.epDownloadedOnly);
+	[["epFilter", state.epDownloadedOnly], ["epQueueBtn", state.epQueueOnly], ["epOrder", state.epOldest]].forEach(function (x) {
+		$(x[0]).setAttribute("aria-pressed", String(!!x[1]));
+		$(x[0]).classList.toggle("on", !!x[1]);
+	});
+	$("epQueueBtn").textContent = "Up next" + (queue.length ? " (" + queue.length + ")" : "");
+	show($("epQueueBtn"), state.epKind === "podcasts");
+	// Oldest first is for a list of episodes (a show, a search, Downloaded),
+	// not the gallery or Up next, which is in the order you put it.
+	show($("epOrder"), !galleryOn() && !state.epQueueOnly);
 }
 // The start of the show notes under the title, two lines until tapped.
 function notesButton(text) {
@@ -13507,6 +13546,7 @@ function repaintEpisode(id) {
 	document.querySelectorAll("#episodes li[data-id='" + id + "']").forEach(function (li) { li.classList.toggle("read", epPlayed(ep)); li.classList.toggle("have", !!downloads[id]); });
 	paintDlRow("e" + id);
 	document.querySelectorAll("[data-played='" + id + "']").forEach(function (b) { paintPlayed(b, ep); });
+	document.querySelectorAll("[data-queue='" + id + "']").forEach(function (b) { paintQueue(b, ep); });
 	var when = document.querySelector("#aEpisode .when");
 	if (when && state.item && state.item.id === id) when.textContent = epStatus(ep);
 }
@@ -13514,6 +13554,132 @@ function findEpisode(id) {
 	if (player.ep && player.ep.id === id) return player.ep;
 	if (state.item && state.item.id === id && state.item.media_url) return state.itemEp;
 	return state.episodes.filter(function (e) { return e.id === id; })[0] || downloads[id] || null;
+}
+
+// Up next: a queue of podcast episodes, in the order you put them, kept on
+// this device (localStorage, with each episode's details, so it works
+// offline). ＋ beside an episode (or + Up next on the player page) adds it to
+// the end. When an episode ends, the next one in the queue starts and the one
+// that ended leaves it; an episode not in the queue ending starts the first
+// one. The player page's previous and next buttons step through it:
+// previous goes back to the start of the episode, or to the one before in
+// the queue when it's only just begun. The sleep timer set to the end of the
+// episode stops there, as before.
+var queue = (readJSON("readerQueue") || []).filter(function (ep) { return ep && ep.id && ep.media_url; });
+function saveQueue() {
+	store("readerQueue", JSON.stringify(queue));
+	if (state.epQueueOnly && state.route && MEDIA_TABS[state.route.name]) loadEpisodes(false);
+	else paintEpFilter();
+	renderQueue();
+}
+function queueAt(id) { for (var i = 0; i < queue.length; i++) if (queue[i].id === id) return i; return -1; }
+function queueList() { return queue.map(function (ep) { return findEpisode(ep.id) || ep; }); }
+function queueAdd(ep) {
+	if (queueAt(ep.id) >= 0 || !isAudio(ep) || isHosted(ep)) return;
+	queue.push(epFields(ep));
+	saveQueue();
+	repaintEpisode(ep.id);
+	autoSoon(5000);
+}
+function queueDrop(id) {
+	var i = queueAt(id);
+	if (i < 0) return;
+	queue.splice(i, 1);
+	saveQueue();
+	repaintEpisode(id);
+}
+function queueMove(id, by) {
+	var i = queueAt(id), j = i + by;
+	if (i < 0 || j < 0 || j >= queue.length) return;
+	var x = queue[i];
+	queue[i] = queue[j];
+	queue[j] = x;
+	saveQueue();
+}
+// The episode after (by 1) or before (by -1) the one playing, in the queue.
+// One that isn't in the queue comes before all of it.
+function queueNeighbor(ep, by) {
+	var cur = ep && !ep.book ? ep.id : null, i = cur == null ? -1 : queueAt(cur);
+	var list = queueList().filter(function (x) { return x.id !== cur; });
+	if (by > 0) return i < 0 ? list[0] || null : queueList()[i + 1] || null;
+	return i > 0 ? queueList()[i - 1] : null;
+}
+// Play an episode from the queue from its place (the start, if it was
+// played), on the player page when that's where you are.
+function queuePlay(ep) {
+	primeAudio();
+	var p = playEpisode(ep, true, epPlayed(ep) ? 0 : null);
+	p.catch(fail);
+	if (onListen() && state.listen.ep) location.replace("#/episode/" + ep.id);
+	return p;
+}
+function queueStep(by) {
+	var lp = state.listen, ep = lp && lp.ep;
+	if (!ep) return;
+	if (by < 0) {
+		var prev = queueNeighbor(ep, -1);
+		if (listenAt() > 3 || !prev) return listenGo(0, true);
+		return queuePlay(prev);
+	}
+	var next = queueNeighbor(ep, 1);
+	if (next) queuePlay(next);
+}
+// An episode came to its end: the next one in the queue starts.
+function queueEnded(ep) {
+	var next = queueNeighbor(ep, 1);
+	if (queueAt(ep.id) >= 0) queueDrop(ep.id);
+	if (!next) return;
+	var p = playEpisode(next, true, epPlayed(next) ? 0 : null);
+	p.catch(fail);
+	if (onListen() && state.listen.ep && state.listen.ep.id === ep.id) location.replace("#/episode/" + next.id);
+}
+function queueButton(ep) {
+	var b = h("button", "btn small qbtn");
+	b.type = "button";
+	b.dataset.queue = ep.id;
+	paintQueue(b, ep);
+	b.addEventListener("click", function (e) {
+		e.preventDefault();
+		if (queueAt(ep.id) >= 0) queueDrop(ep.id); else queueAdd(ep);
+	});
+	return b;
+}
+function paintQueue(b, ep) {
+	var on = queueAt(ep.id) >= 0;
+	b.classList.toggle("on", on);
+	if (b.id === "lpQueueAdd") b.textContent = on ? "✓ Up next" : "+ Up next";
+	else b.textContent = on ? "✓" : "＋";
+	b.setAttribute("aria-label", (on ? "Remove from Up next: " : "Add to Up next: ") + ep.title);
+	b.title = on ? "Remove from Up next" : "Add to Up next";
+}
+function queueMoveButton(ep, by) {
+	var i = queueAt(ep.id);
+	var b = button(by < 0 ? "↑" : "↓", "btn small", function (e) { if (e) e.preventDefault(); queueMove(ep.id, by); });
+	b.setAttribute("aria-label", (by < 0 ? "Move up: " : "Move down: ") + ep.title);
+	b.disabled = by < 0 ? i <= 0 : i < 0 || i >= queue.length - 1;
+	return b;
+}
+// Up next on an episode's player page: the queue (without the one playing),
+// each to play now, move or remove.
+function renderQueue() {
+	var lp = state.listen, sec = $("lpQueueSec"), ol = $("lpQueue");
+	if (!sec) return;
+	var ep = lp && lp.ep, cur = ep ? ep.id : null;
+	ol.textContent = "";
+	var list = ep ? queueList().filter(function (x) { return x.id !== cur; }) : [];
+	sec.hidden = !list.length;
+	list.forEach(function (x) {
+		var li = h("li"), go = h("button");
+		go.type = "button";
+		go.append(h("span", "qt", x.title), h("span", "qm", [x.feed_title, epStatus(x)].filter(Boolean).join(" · ")));
+		go.setAttribute("aria-label", "Play " + x.title);
+		go.addEventListener("click", function () { queuePlay(x); });
+		var rm = button("×", "btn small ghost", function () { queueDrop(x.id); });
+		rm.setAttribute("aria-label", "Remove from Up next: " + x.title);
+		li.append(go, queueMoveButton(x, -1), queueMoveButton(x, 1), rm);
+		ol.append(li);
+	});
+	if (ep) paintQueue($("lpQueueAdd"), ep);
 }
 
 // The box atop an episode's article.
@@ -14204,7 +14370,8 @@ function smartRewind() {
 		saveEpisodePos(true);
 		if (player.ep) repaintEpisode(player.ep.id);
 		// A podcast has no chapters: its end-of-chapter timer is the episode's end.
-		if (sleep.end != null) sleepNow();
+		if (sleep.end != null) { if (player.ep && queueAt(player.ep.id) >= 0) queueDrop(player.ep.id); sleepNow(); return; }
+		if (player.ep && !player.ep.book) queueEnded(player.ep);
 	});
 	audio.addEventListener("ratechange", renderPlayer);
 	$("pPlay").addEventListener("click", function () {
@@ -14282,7 +14449,23 @@ function smartRewind() {
 	$("epMore").addEventListener("click", function () { loadEpisodes(true).catch(fail); });
 	$("epFilter").addEventListener("click", function () {
 		state.epDownloadedOnly = !state.epDownloadedOnly;
+		state.epQueueOnly = false;
 		state.episodes = [];
+		renderEpHead();
+		reloadPodcasts().catch(fail);
+	});
+	$("epQueueBtn").addEventListener("click", function () {
+		state.epQueueOnly = !state.epQueueOnly;
+		state.epDownloadedOnly = false;
+		state.episodes = [];
+		renderEpHead();
+		reloadPodcasts().catch(fail);
+	});
+	$("epOrder").addEventListener("click", function () {
+		state.epOldest = !state.epOldest;
+		store("readerEpOrder", state.epOldest ? "oldest" : null);
+		state.episodes = [];
+		paintEpFilter();
 		reloadPodcasts().catch(fail);
 	});
 	$("epAdd").addEventListener("click", function () { openEpAdd($("epAddBox").hidden); });
@@ -15028,7 +15211,8 @@ function readAheadToast(au, ahead) {
 // title, or Player on the episode's notes): the show's artwork, a slider
 // across the episode, back 15 / forward 30, speed, sleep, Voice and car
 // mode. An episode has no chapters or bookmarks, so those stay hidden, and
-// Show notes goes to its article. state.listen is {au} for a book, {ep} for
+// Show notes goes to its article; previous and next step through Up next
+// (see "Up next"), which is listed under the controls. state.listen is {au} for a book, {ep} for
 // an episode.
 function onListen() { return !!(state.route && (state.route.name === "listen" || state.route.name === "episode") && state.listen); }
 // The page is for what's in the bar (an audiobook or an episode).
@@ -15039,9 +15223,16 @@ function listenIs(ep) {
 // The page's parts that are only for audiobooks, shown or hidden; and the
 // sleep timer's last choice says chapter or episode.
 function listenMode(book) {
-	["lpPrev", "lpNext", "lpMark", "lpRecord"].forEach(function (id) { show($(id), book); });
+	["lpMark", "lpRecord"].forEach(function (id) { show($(id), book); });
+	// Previous and next: chapters for a book, Up next for an episode.
+	$("lpPrev").setAttribute("aria-label", book ? "Previous chapter" : "Previous in Up next, or back to the start");
+	$("lpNext").setAttribute("aria-label", book ? "Next chapter" : "Next in Up next");
+	$("carPrev").setAttribute("aria-label", $("lpPrev").getAttribute("aria-label"));
+	$("carNext").setAttribute("aria-label", $("lpNext").getAttribute("aria-label"));
 	show($("lpNotes"), !book);
-	$("carMode").classList.toggle("ep", !book);
+	show($("lpQueueAdd"), !book);
+	$("lpQueueSec").hidden = true;
+	$("carMode").classList.toggle("ep", !book && !queue.length);
 	$("lpSleepOpts").querySelector("[data-sleep=chapter]").textContent = book ? "End of chapter" : "End of episode";
 	$("lpMarks").textContent = "";
 	$("lpMarkSec").hidden = true;
@@ -15071,6 +15262,7 @@ async function showListenEp(id) {
 	$("lpTitle").textContent = ep.title;
 	$("lpBy").textContent = ep.feed_title || "";
 	$("lpNotes").href = "#/item/" + ep.id;
+	renderQueue();
 	// Nothing in the bar: ready to play from its place.
 	if (!player.ep) playEpisode(ep, false).catch(fail);
 	renderPlayer();
@@ -15190,7 +15382,9 @@ function renderListen() {
 	$("lpSeek").setAttribute("aria-label", n > 1 ? "Position in chapter" : au ? "Position in book" : "Position in episode");
 	$("lpPlay").innerHTML = playing ? "&#10074;&#10074;" : "&#9654;";
 	$("lpPlay").setAttribute("aria-label", playing ? "Pause" : "Play");
-	$("lpNext").disabled = !(n > 1 && ch.i + 1 < n);
+	$("lpNext").disabled = au ? !(n > 1 && ch.i + 1 < n) : !queueNeighbor(lp.ep, 1);
+	// Car mode has previous and next for an episode only with something up next.
+	$("carMode").classList.toggle("ep", !au && !queue.length);
 	$("lpRate").textContent = player.rate + "×";
 	paintSleep();
 	$("lpBook").textContent = (n > 1 && ch.i >= 0 ? "Chapter " + (ch.i + 1) + " of " + n + " · " : "") + (total || au ? hours(Math.max(0, total - t)) + " left" : "");
@@ -15214,6 +15408,7 @@ function renderListen() {
 // just begun. Next: the next chapter's start.
 function chapterStep(by) {
 	var lp = state.listen;
+	if (lp && lp.ep) return queueStep(by);
 	if (!lp || !lp.au) return;
 	var t = audioPos(lp.au), ch = listenChapter(t, Infinity), cs = lp.chapters;
 	if (by < 0) listenGo(t - ch.start > 3 || ch.i <= 0 ? ch.start : cs[ch.i - 1].start);
@@ -15296,6 +15491,10 @@ document.addEventListener("visibilitychange", keepAwake);
 	});
 	$("lpBack").addEventListener("click", function () { if (state.listen) listenGo(listenAt() - 15); });
 	$("lpFwd").addEventListener("click", function () { if (state.listen) listenGo(listenAt() + 30); });
+	$("lpQueueAdd").addEventListener("click", function () {
+		var ep = state.listen && state.listen.ep;
+		if (ep) { if (queueAt(ep.id) >= 0) queueDrop(ep.id); else queueAdd(ep); }
+	});
 	$("lpPrev").addEventListener("click", function () { chapterStep(-1); });
 	$("lpNext").addEventListener("click", function () { chapterStep(1); });
 	$("lpRate").addEventListener("click", function () { $("pRate").click(); });
@@ -20134,6 +20333,8 @@ async function autoWanted() {
 	});
 	if (autoCfg.eps) {
 		if (now && !now.book && isAudio(now) && !isHosted(now) && !epPlayed(now)) add("ep", now, epGuess(now));
+		// The next few in Up next, so the queue keeps playing offline.
+		queueList().slice(0, 3).forEach(function (ep) { if (!isHosted(ep) && !epPlayed(ep)) add("ep", ep, epGuess(ep)); });
 		var data = await apiJSON("/api/items?view=podcasts&limit=50"), per = {};
 		data.items.map(epFields).forEach(function (ep) {
 			if (!isAudio(ep) || isHosted(ep) || epPlayed(ep)) return;
