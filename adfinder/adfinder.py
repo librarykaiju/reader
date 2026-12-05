@@ -115,6 +115,9 @@ def make_copy(src, dst, seconds):
 _whisper = {"name": None, "model": None}
 
 
+CHUNK_SECONDS = 600
+
+
 def transcribe(path, model_name=None, careful=False):
     """-> [(start, end, text)] in seconds. One Whisper model is kept loaded at
     a time (memory is tight on Archive); asking for the other swaps it."""
@@ -125,8 +128,26 @@ def transcribe(path, model_name=None, careful=False):
         log("loading Whisper", name)
         _whisper["model"] = WhisperModel(name, device="cpu", compute_type="int8", cpu_threads=WHISPER_THREADS)
         _whisper["name"] = name
-    segments, _info = _whisper["model"].transcribe(path, beam_size=5 if careful else 1, condition_on_previous_text=careful, vad_filter=True)
-    return [(round(s.start, 2), round(s.end, 2), s.text.strip()) for s in segments if s.text.strip()]
+    # Ten minutes at a time, decoded by ffmpeg: handed the whole file, Whisper
+    # decodes all of it into memory first, which an hour-long episode takes
+    # past the container's limit.
+    import numpy as np
+    out, start = [], 0.0
+    while True:
+        pcm = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", str(start), "-t", str(CHUNK_SECONDS), "-i", path,
+                              "-ac", "1", "-ar", "16000", "-f", "s16le", "-"], capture_output=True, check=True).stdout
+        if len(pcm) < 3200:  # under a tenth of a second: the end
+            break
+        audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        del pcm
+        segments, _info = _whisper["model"].transcribe(audio, beam_size=5 if careful else 1, condition_on_previous_text=careful, vad_filter=True)
+        out += [(round(start + s.start, 2), round(start + s.end, 2), s.text.strip()) for s in segments if s.text.strip()]
+        n = len(audio)
+        del audio
+        if n < CHUNK_SECONDS * 16000 - 16000:
+            break
+        start += CHUNK_SECONDS
+    return out
 
 
 def vtt_time(t):
