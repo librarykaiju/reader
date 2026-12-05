@@ -8226,6 +8226,7 @@ function previewAudio(sess, b, d) {
 		else { store("listen:" + b.id, "0"); setSleep("off"); }
 	});
 	audio.addEventListener("timeupdate", function () {
+		softKeepGoing();
 		var t = now();
 		if (Math.abs(t - saved) >= 5) { saved = t; keep(); position(t); }
 		if (sl.end != null && !audio.paused && t >= sl.end - 0.3) sleepNow();
@@ -8285,6 +8286,19 @@ function previewAudio(sess, b, d) {
 			setTimeout(function () { pausedAt = null; }, 1000);
 		}
 		showPlaying(); position(now()); paintBar();
+	};
+	// Soft paused, the lock screen still shows pause (the audio is running),
+	// so its next tap sends pause: that means play. If the phone pauses the
+	// audio itself after that tap, play again.
+	var softResume = function () {
+		softEnd(true);
+		setTimeout(function () { if (audio.paused && !soft) audio.play().catch(function () {}); }, 600);
+	};
+	// Muted audio reaching the end of a file would end the soft pause, so near
+	// the end it goes back a minute; soft.t keeps the place.
+	var softKeepGoing = function () {
+		if (!soft || !isFinite(audio.duration) || audio.duration < 5) return;
+		if (audio.currentTime > audio.duration - 3) audio.currentTime = Math.max(0, audio.duration - 60);
 	};
 	var softWake = function () { if (document.visibilityState === "visible") softEnd(false); };
 	document.addEventListener("visibilitychange", softWake);
@@ -8616,7 +8630,7 @@ function previewAudio(sess, b, d) {
 	};
 	var handlers = eng.handlers = {
 		play: function () { if (soft) softEnd(true); else audio.play().catch(function () {}); },
-		pause: function () { if (document.visibilityState === "hidden" && !audio.paused && !soft) softStart(); else if (!soft) audio.pause(); },
+		pause: function () { if (soft) softResume(); else if (document.visibilityState === "hidden" && !audio.paused) softStart(); else audio.pause(); },
 		seekbackward: function (e) { skip(-((e && e.seekOffset) || 15)); },
 		seekforward: function (e) { skip((e && e.seekOffset) || 30); },
 		seekto: function (e) { if (e && e.seekTime != null) seek(e.seekTime, !audio.paused); },
@@ -14868,6 +14882,22 @@ function softEnd(play) {
 	plog(play ? "soft pause: play" : "soft pause: now a real pause");
 	renderPlayer();
 }
+// While soft paused the audio is still running (muted), so an iPhone's lock
+// screen keeps showing pause and its next tap sends pause again, not play.
+// That tap means play: resume. The phone can pause the audio itself after
+// that tap, so if it's paused a moment later, play again.
+function softResume() {
+	var audio = $("pAudio");
+	softEnd(true);
+	setTimeout(function () { if (audio.paused && !soft && player.ep) { plog("soft pause: paused by the phone, playing again"); audio.play().catch(playFailed); } }, 600);
+}
+// Muted audio running on to the end of the file would end the soft pause
+// (and stop the audio for good), so near the end it goes back a minute.
+// soft.t keeps the place.
+function softKeepGoing(audio) {
+	if (!soft || !isFinite(audio.duration) || audio.duration < 5) return;
+	if (audio.currentTime > audio.duration - 3) audio.currentTime = Math.max(0, audio.duration - 60);
+}
 function msPlayState(s) { try { navigator.mediaSession.playbackState = s; } catch (e) {} }
 document.addEventListener("visibilitychange", function () { if (document.visibilityState === "visible") softEnd(false); });
 function smartRewind() {
@@ -14906,7 +14936,7 @@ function smartRewind() {
 		playFailed();
 	});
 	audio.addEventListener("play", abWatch);
-	audio.addEventListener("timeupdate", function () { renderPlayer(); saveEpisodePos(false); });
+	audio.addEventListener("timeupdate", function () { softKeepGoing(audio); renderPlayer(); saveEpisodePos(false); });
 	audio.addEventListener("pause", function () { saveEpisodePos(true); keepPause(); });
 	audio.addEventListener("play", smartRewind);
 	audio.addEventListener("ended", function () {
@@ -15048,7 +15078,7 @@ function smartRewind() {
 		audio.addEventListener("pause", function () { msState("paused"); });
 		on("play", function () { if (soft) softEnd(true); else audio.play().catch(playFailed); });
 		on("pause", function () {
-			if (soft) return;
+			if (soft) return softResume();
 			if (document.visibilityState === "hidden" && !audio.paused) return softStart();
 			audio.pause();
 			setTimeout(function () { if (!audio.paused) plog("still playing 1 s after pause"); }, 1000);
