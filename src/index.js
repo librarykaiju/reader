@@ -551,6 +551,27 @@ async function proxyFetch(raw, env) {
 // (podcast links bounce through a stats service or two), no time limit once
 // the file starts, and only audio/video (or a generic binary type).
 // range: the player's Range header (/media), passed on so it can seek.
+// Where the episode's address ends up, followed once. Hosts that stitch ads
+// in (Spreaker through Podtrac, say) send each request to a new copy with
+// its own ads and its own length, and the Worker asks from a different place
+// each time; the player's pieces then come from different files, and Safari
+// gives the episode a length of a second or so and plays it as done. The copy
+// it lands on is signed for a day, longer than the 12 hours /media is.
+async function mediaSettle(raw, env) {
+	const allowPrivate = env.ALLOW_PRIVATE_FETCH === "1";
+	try {
+		let target = checkTarget(raw, allowPrivate);
+		const ask = { "User-Agent": FETCH_HEADERS["User-Agent"], Accept: "audio/*, video/*, */*", Range: "bytes=0-0" };
+		for (let hop = 0; hop < MEDIA_MAX_REDIRECTS; hop++) {
+			const res = await fetch(target.href, { headers: ask, redirect: "manual" });
+			await res.body?.cancel();
+			const location = res.status >= 300 && res.status < 400 ? res.headers.get("Location") : null;
+			if (!location) return res.ok ? target.href : raw;
+			target = checkTarget(new URL(location, target).href, allowPrivate);
+		}
+	} catch (err) {}
+	return raw;
+}
 async function proxyMedia(raw, env, range) {
 	const allowPrivate = env.ALLOW_PRIVATE_FETCH === "1";
 	let target = checkTarget(raw, allowPrivate);
@@ -592,6 +613,8 @@ async function proxyMedia(raw, env, range) {
 	};
 	if (length > 0) headers["Content-Length"] = String(length);
 	if (range) for (const k of ["Content-Range", "Accept-Ranges"]) if (res.headers.get(k)) headers[k] = res.headers.get(k);
+	// Some hosts answer ranges without saying they take them; Safari asks first.
+	if (range && res.status === 206) headers["Accept-Ranges"] = "bytes";
 	return new Response(res.body, { status: range && res.status === 206 ? 206 : 200, headers });
 }
 
@@ -5051,6 +5074,7 @@ async function listenFile(request, env, url, id, n) {
 // signed as /listen/'s are (an <audio> can't send the token).
 async function mediaListen(env, raw) {
 	if (!raw) throw new HttpError(400, "No url");
+	raw = await mediaSettle(raw, env);
 	const exp = Date.now() + LISTEN_HOURS * 3600 * 1000, s = await sign(env, `media:${raw}:${exp}`);
 	return json({ url: `/media?u=${encodeURIComponent(raw)}&e=${exp}&s=${s}`, expires: exp });
 }
