@@ -71,6 +71,11 @@ CREATE TABLE IF NOT EXISTS items (
 	-- A saved article's note in wr1t3r (migration 0026), e.g. "docs/articles/2026-11-30 Title.md";
 	-- its content is NULL then (see "Saved articles in wr1t3r" in src/index.js).
 	article_path TEXT,
+	-- An episode's chapters (JSON) and transcript, from its feed's <podcast:chapters>
+	-- and <podcast:transcript> (migration 0027).
+	chapters_url TEXT,
+	transcript_url TEXT,
+	transcript_type TEXT,
 	UNIQUE (feed_id, guid)
 );
 
@@ -208,6 +213,19 @@ CREATE TABLE IF NOT EXISTS audio_marks (
 );
 
 CREATE INDEX IF NOT EXISTS audio_marks_by_book ON audio_marks (book_id, t);
+
+-- Bookmarks and clips in podcast episodes (migration 0027): t is seconds into
+-- the episode; a clip runs from t to end_t.
+CREATE TABLE IF NOT EXISTS item_marks (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	item_id INTEGER NOT NULL REFERENCES items (id) ON DELETE CASCADE,
+	t REAL NOT NULL,
+	end_t REAL,
+	note TEXT,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS item_marks_by_item ON item_marks (item_id, t);
 
 -- Saved "Compare coverage" digests: how several feeds covered one story.
 -- item_ids is a JSON array of the articles compared (the one it was asked
