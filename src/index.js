@@ -8188,7 +8188,8 @@ function previewAudio(sess, b, d) {
 		if (i < 0) return { i: -1, start: 0, end: total };
 		return { i: i, start: chapters[i].start, end: chapters[i + 1] ? chapters[i + 1].start : total };
 	};
-	var now = function () { return cur < 0 ? 0 : starts[cur] + (audio.currentTime || 0); };
+	var soft = null;
+	var now = function () { return soft ? soft.t : cur < 0 ? 0 : starts[cur] + (audio.currentTime || 0); };
 	var load = function (n, at, play) {
 		cur = n;
 		pending = at;
@@ -8201,6 +8202,8 @@ function previewAudio(sess, b, d) {
 	// A place in the whole book -> the file it's in, and the time in it.
 	var seek = function (t, play) {
 		t = Math.max(0, Math.min(t, Math.max(0, total - 1)));
+		// Soft paused (below): a skip moves the place it comes back to.
+		if (soft) { soft.t = t; render(t); keep(); position(t); return; }
 		// An end-of-chapter sleep timer follows to the chapter landed in.
 		if (sl.end != null) sl.end = chapterAt(t).end;
 		var n = 0;
@@ -8218,10 +8221,12 @@ function previewAudio(sess, b, d) {
 		pending = null;
 	});
 	audio.addEventListener("ended", function () {
+		if (soft) return softEnd(false);
 		if (cur + 1 < files.length) load(cur + 1, 0, true);
 		else { store("listen:" + b.id, "0"); setSleep("off"); }
 	});
 	audio.addEventListener("timeupdate", function () {
+		softKeepGoing();
 		var t = now();
 		if (Math.abs(t - saved) >= 5) { saved = t; keep(); position(t); }
 		if (sl.end != null && !audio.paused && t >= sl.end - 0.3) sleepNow();
@@ -8232,6 +8237,7 @@ function previewAudio(sess, b, d) {
 	var pauseKey = "listenPause:" + b.id;
 	var placeNow = function () { return cur < 0 ? 0 : starts[cur] + (pending != null ? pending : audio.currentTime || 0); };
 	var rewind = function () {
+		if (soft) return;
 		var p = null;
 		try { p = JSON.parse(read(pauseKey) || "null"); } catch (e) {}
 		store(pauseKey, "");
@@ -8246,10 +8252,78 @@ function previewAudio(sess, b, d) {
 	// play/pause follow the player instead of guessing.
 	var msState = function (s) { if (ms && nowPlaying === eng) try { ms.playbackState = s; } catch (e) {} };
 	audio.addEventListener("play", function () { ttsStop(); rewind(); voiceWire(audio); playing(); msState("playing"); showPlaying(); position(now()); paintBar(); });
+	var pausedAt = null;
 	audio.addEventListener("pause", function () {
-		if (!audio.ended && cur >= 0) store(pauseKey, JSON.stringify({ at: Date.now(), pos: placeNow() }));
+		if (!audio.ended && cur >= 0) store(pauseKey, JSON.stringify({ at: pausedAt || Date.now(), pos: placeNow() }));
+		pausedAt = null;
 		msState("paused"); showPlaying(); position(now()); paintBar();
 	});
+	// Soft pause. On an iPhone, a home-screen web app whose audio has fully
+	// stopped can't start it again from the lock screen or Bluetooth: it runs
+	// with no sound. So a pause from there while the app is in the background
+	// mutes the book and keeps it going; play goes back to the place and
+	// unmutes. Back in the app, or after 5 minutes, it becomes a real pause.
+	// While soft paused, now() is the place paused at, so it's what's saved.
+	var softStart = function (at) {
+		var t = now();
+		soft = { t: t, at: at || Date.now(), timer: setTimeout(function () { softEnd(false); }, 5 * 60 * 1000) };
+		audio.muted = true;
+		keep();
+		msState("paused"); showPlaying(); position(t); paintBar();
+	};
+	var softEnd = function (play) {
+		var sp = soft;
+		if (!sp) return;
+		soft = null;
+		clearTimeout(sp.timer);
+		audio.muted = false;
+		if (play) {
+			seek(Math.max(0, sp.t - rewindFor(Date.now() - sp.at)), true);
+			msState("playing");
+		} else {
+			pausedAt = sp.at;
+			seek(sp.t, false);
+			audio.pause();
+			setTimeout(function () { pausedAt = null; }, 1000);
+		}
+		showPlaying(); position(now()); paintBar();
+	};
+	// Soft paused, the lock screen still shows pause (the audio is running),
+	// so its next tap sends pause: that means play. If the phone pauses the
+	// audio itself after that tap, play again.
+	var softResume = function () {
+		softEnd(true);
+		setTimeout(function () { if (audio.paused && !soft) audio.play().catch(function () {}); }, 600);
+	};
+	// Muted audio reaching the end of a file would end the soft pause, so near
+	// the end it goes back a minute; soft.t keeps the place.
+	var softKeepGoing = function () {
+		if (!soft || !isFinite(audio.duration) || audio.duration < 5) return;
+		if (audio.currentTime > audio.duration - 3) audio.currentTime = Math.max(0, audio.duration - 60);
+	};
+	var softWake = function () { if (document.visibilityState === "visible") softEnd(false); else softOnLeave(); };
+	// A pause made on the page is a real pause, which the lock screen can't
+	// start again once the library is in the background. So on leaving, a
+	// pause made here in the last 5 minutes becomes a soft pause: the book
+	// starts again muted, and the lock screen's play unmutes it at the place.
+	var pagePausedAt = 0;
+	audio.addEventListener("pause", function () { if (!soft && !audio.ended && document.visibilityState === "visible") pagePausedAt = Date.now(); });
+	audio.addEventListener("play", function () { if (!soft) pagePausedAt = 0; });
+	var softOnLeave = function () {
+		if (soft || nowPlaying !== eng || cur < 0 || !audio.paused || audio.ended || audio.readyState < 2) return;
+		if (!pagePausedAt || Date.now() - pagePausedAt > 5 * 60 * 1000) return;
+		var at = pagePausedAt;
+		pagePausedAt = 0;
+		softStart(at);
+		audio.play().catch(function () {
+			if (!soft) return;
+			clearTimeout(soft.timer);
+			soft = null;
+			audio.muted = false;
+			msState("paused"); showPlaying(); paintBar();
+		});
+	};
+	document.addEventListener("visibilitychange", softWake);
 	audio.addEventListener("pause", keep);
 	audio.addEventListener("error", function () {
 		if (onPage() && audio.error) $("pvNote").textContent = "This audiobook couldn't play just now. The home server may be offline, so try again later.";
@@ -8291,7 +8365,7 @@ function previewAudio(sess, b, d) {
 	ctl.append(prev, btn(null, "&#8634;15", "Back 15 seconds", function () { skip(-15); }), playBtn,
 		btn(null, "30&#8635;", "Forward 30 seconds", function () { skip(30); }), next);
 	var showPlaying = function () {
-		var on = !audio.paused;
+		var on = !audio.paused && !soft;
 		playBtn.innerHTML = on ? SVG_PAUSE : SVG_PLAY;
 		playBtn.setAttribute("aria-label", on ? "Pause" : "Play");
 		if (car.eng === eng) carPaint();
@@ -8553,7 +8627,7 @@ function previewAudio(sess, b, d) {
 	};
 	var tick = function () {
 		var t = Date.now();
-		if (!audio.paused) sl.left -= (t - sl.last) / 1000;
+		if (!audio.paused && !soft) sl.left -= (t - sl.last) / 1000;
 		sl.last = t;
 		if (sl.left <= 0) return sleepNow();
 		audio.volume = Math.max(0, Math.min(1, sl.left / 10));
@@ -8577,8 +8651,8 @@ function previewAudio(sess, b, d) {
 		try { ms.setPositionState({ duration: total, position: Math.min(total, Math.max(0, t)), playbackRate: rate }); } catch (e) {}
 	};
 	var handlers = eng.handlers = {
-		play: function () { audio.play().catch(function () {}); },
-		pause: function () { audio.pause(); },
+		play: function () { if (soft) softEnd(true); else audio.play().catch(function () {}); },
+		pause: function () { if (soft) softResume(); else if (document.visibilityState === "hidden" && !audio.paused) softStart(); else audio.pause(); },
 		seekbackward: function (e) { skip(-((e && e.seekOffset) || 15)); },
 		seekforward: function (e) { skip((e && e.seekOffset) || 30); },
 		seekto: function (e) { if (e && e.seekTime != null) seek(e.seekTime, !audio.paused); },
@@ -8633,6 +8707,8 @@ function previewAudio(sess, b, d) {
 		if (!eng.alive) return;
 		if (car.eng === eng) carMode(null);
 		keep();
+		if (soft) { clearTimeout(soft.timer); soft = null; audio.muted = false; }
+		document.removeEventListener("visibilitychange", softWake);
 		setSleep("off");
 		eng.alive = false;
 		if (dlg && dlg.open) dlg.close();
@@ -8651,8 +8727,8 @@ function previewAudio(sess, b, d) {
 		paintBar();
 	};
 	eng.now = now;
-	eng.paused = function () { return audio.paused; };
-	eng.toggle = function () { if (audio.paused) audio.play().catch(function () {}); else audio.pause(); };
+	eng.paused = function () { return audio.paused || !!soft; };
+	eng.toggle = function () { if (soft) softEnd(true); else if (audio.paused) audio.play().catch(function () {}); else audio.pause(); };
 	eng.skip = skip;
 	eng.label = function (t) { var c = chapters[chapterAt(t).i]; return c ? c.title || "Chapter " + (chapterAt(t).i + 1) : ""; };
 	eng.chapter = chapterAt;
@@ -14645,7 +14721,7 @@ function renderPlayer() {
 	document.body.classList.toggle("has-pbar", bar);
 	renderListen();
 	if (!ep) return;
-	var span = barSpan(ep), dur = span.end - span.start, pos = (ep.book ? abNow() : audio.currentTime || 0) - span.start;
+	var span = barSpan(ep), dur = span.end - span.start, pos = (ep.book ? abNow() : soft ? soft.t : audio.currentTime || 0) - span.start;
 	$("pName").textContent = ep.title;
 	if (!state.seeking) {
 		$("pTime").textContent = span.label ? barTime(pos, dur) + " · " + span.label : (ep.feed_title ? ep.feed_title + " · " : "") + barTime(pos, dur);
@@ -14701,6 +14777,7 @@ async function sessionCover(ep) {
 function skip(by) {
 	var audio = $("pAudio");
 	if (!audio.src) return;
+	if (soft) { soft.t = Math.max(0, soft.t + by); if (player.ep && player.ep.book) player.ep.t = soft.t; renderPlayer(); return; }
 	if (player.ep && player.ep.book) return abSeek(abNow() + by, !audio.paused);
 	audio.currentTime = clamp(audio.currentTime + by, 0, audio.duration || 1e9);
 	renderPlayer();
@@ -14709,6 +14786,9 @@ function skip(by) {
 // pause, end, or leaving the page.
 function saveEpisodePos(now) {
 	var audio = $("pAudio");
+	// Soft paused: the place was saved when it paused, and the muted audio
+	// running on isn't listening.
+	if (soft) return;
 	if (player.ep && player.ep.book) return keepListening(now);
 	if (!player.ep || !audio.src || !(audio.currentTime > 0)) return;
 	keepPos(player, audio.ended ? audio.duration : audio.currentTime, isFinite(audio.duration) ? audio.duration : null, audio.ended, now);
@@ -14779,15 +14859,95 @@ function placeNow() {
 	var audio = $("pAudio"), ep = player.ep;
 	if (!ep) return 0;
 	if (ep.book) return abNow();
+	if (soft) return soft.t;
 	return audio.readyState ? audio.currentTime || 0 : epPos(ep);
 }
 function keepPause() {
-	var audio = $("pAudio");
+	var audio = $("pAudio"), at = softPausedAt;
+	softPausedAt = null;
 	if (!player.ep || audio.ended || !audio.src) return;
-	store("readerPause", JSON.stringify({ id: player.ep.id, at: Date.now(), pos: placeNow() }));
+	store("readerPause", JSON.stringify({ id: player.ep.id, at: at || Date.now(), pos: placeNow() }));
 }
+// Soft pause. On an iPhone, a home-screen web app whose audio has fully
+// stopped can't start it again from the lock screen or Bluetooth: it runs
+// with no sound. So a pause from there while the app is in the background
+// mutes the book or episode and keeps it going; play goes back to the place
+// (with smart rewind) and unmutes. Back in the app, or after 5 minutes, it
+// becomes a real pause. While soft paused, abNow() is the place paused at,
+// and nothing is saved, so the muted audio running on doesn't move the place.
+var soft = null, softPausedAt = null, SOFT_MS = 5 * 60 * 1000;
+function softStart(at) {
+	var audio = $("pAudio");
+	saveEpisodePos(true);
+	soft = { t: placeNow(), at: at || Date.now(), timer: setTimeout(function () { softEnd(false); }, SOFT_MS) };
+	audio.muted = true;
+	msPlayState("paused");
+	plog(at ? "soft pause (paused in the app)" : "soft pause");
+}
+// A pause made in the app is a real pause, so leaving the app (or locking
+// the phone) would leave the lock screen unable to start it again. So on
+// leaving, a pause made in the app in the last 5 minutes becomes a soft
+// pause: the audio starts again muted, and the lock screen's play unmutes it
+// at the place paused. If the phone won't start it, it stays a real pause.
+var appPausedAt = 0;
+function softOnLeave() {
+	var audio = $("pAudio");
+	if (soft || !player.ep || !audio.src || !audio.paused || audio.ended || audio.readyState < 2) return;
+	if (!appPausedAt || Date.now() - appPausedAt > SOFT_MS) return;
+	var at = appPausedAt;
+	appPausedAt = 0;
+	softStart(at);
+	audio.play().catch(function (e) {
+		if (!soft) return;
+		clearTimeout(soft.timer);
+		soft = null;
+		audio.muted = false;
+		plog("soft pause (paused in the app): the phone wouldn't start it (" + (e && e.name) + ")");
+	});
+}
+document.addEventListener("visibilitychange", function () { if (document.visibilityState === "hidden") softOnLeave(); });
+function softEnd(play) {
+	var sp = soft, audio = $("pAudio");
+	if (!sp) return;
+	soft = null;
+	clearTimeout(sp.timer);
+	audio.muted = false;
+	var t = play ? Math.max(0, sp.t - rewindFor(Date.now() - sp.at)) : sp.t;
+	if (player.ep && player.ep.book) abSeek(t, play);
+	else if (audio.src) audio.currentTime = t;
+	if (play) {
+		if (audio.paused) audio.play().catch(playFailed);
+		msPlayState("playing");
+	} else {
+		softPausedAt = sp.at;
+		audio.pause();
+		setTimeout(function () { softPausedAt = null; }, 1000);
+	}
+	plog(play ? "soft pause: play" : "soft pause: now a real pause");
+	renderPlayer();
+}
+// While soft paused the audio is still running (muted), so an iPhone's lock
+// screen keeps showing pause and its next tap sends pause again, not play.
+// That tap means play: resume. The phone can pause the audio itself after
+// that tap, so if it's paused a moment later, play again.
+function softResume() {
+	var audio = $("pAudio");
+	softEnd(true);
+	setTimeout(function () { if (audio.paused && !soft && player.ep) { plog("soft pause: paused by the phone, playing again"); audio.play().catch(playFailed); } }, 600);
+}
+// Muted audio running on to the end of the file would end the soft pause
+// (and stop the audio for good), so near the end it goes back a minute.
+// soft.t keeps the place.
+function softKeepGoing(audio) {
+	if (!soft || !isFinite(audio.duration) || audio.duration < 5) return;
+	if (audio.currentTime > audio.duration - 3) audio.currentTime = Math.max(0, audio.duration - 60);
+}
+function msPlayState(s) { try { navigator.mediaSession.playbackState = s; } catch (e) {} }
+document.addEventListener("visibilitychange", function () { if (document.visibilityState === "visible") softEnd(false); });
 function smartRewind() {
 	var audio = $("pAudio"), ep = player.ep, p = null;
+	// A soft pause's muted start: play from it does the rewind.
+	if (soft) return;
 	// primeAudio's play on the empty player isn't listening yet.
 	if (!audio.src) return;
 	try { p = JSON.parse(read("readerPause") || "null"); } catch (e) {}
@@ -14822,10 +14982,15 @@ function smartRewind() {
 		playFailed();
 	});
 	audio.addEventListener("play", abWatch);
-	audio.addEventListener("timeupdate", function () { renderPlayer(); saveEpisodePos(false); });
-	audio.addEventListener("pause", function () { saveEpisodePos(true); keepPause(); });
+	audio.addEventListener("timeupdate", function () { softKeepGoing(audio); renderPlayer(); saveEpisodePos(false); });
+	audio.addEventListener("pause", function () {
+		if (!soft && !audio.ended && document.visibilityState === "visible") appPausedAt = Date.now();
+		saveEpisodePos(true); keepPause();
+	});
+	audio.addEventListener("play", function () { if (!soft) appPausedAt = 0; });
 	audio.addEventListener("play", smartRewind);
 	audio.addEventListener("ended", function () {
+		if (soft) return softEnd(false);
 		var ab = player.ab;
 		if (ab && player.ep && player.ep.book) {
 			if (ab.cur + 1 < ab.files.length) abLoad(ab.cur + 1, 0, true);
@@ -14961,8 +15126,10 @@ function smartRewind() {
 		var msState = function (s) { try { navigator.mediaSession.playbackState = s; } catch (e) {} };
 		audio.addEventListener("play", function () { msState("playing"); });
 		audio.addEventListener("pause", function () { msState("paused"); });
-		on("play", function () { audio.play().catch(playFailed); });
+		on("play", function () { if (soft) softEnd(true); else audio.play().catch(playFailed); });
 		on("pause", function () {
+			if (soft) return softResume();
+			if (document.visibilityState === "hidden" && !audio.paused) return softStart();
 			audio.pause();
 			setTimeout(function () { if (!audio.paused) plog("still playing 1 s after pause"); }, 1000);
 		});
@@ -14970,6 +15137,7 @@ function smartRewind() {
 		on("seekforward", function (d) { skip((d && d.seekOffset) || 30); });
 		on("seekto", function (d) {
 			if (!d || d.seekTime == null) return;
+			if (soft) { soft.t = d.seekTime; if (player.ep && player.ep.book) player.ep.t = d.seekTime; renderPlayer(); return; }
 			if (player.ep && player.ep.book) abSeek(d.seekTime, !audio.paused); else audio.currentTime = d.seekTime;
 		});
 	}
@@ -15289,7 +15457,7 @@ function abWatch() {
 	if (!ab || ab.cur < 0 || ab.files[ab.cur].local || audio.readyState >= 1) return;
 	var cur = ab.cur, src = audio.src;
 	abWatchTimer = setTimeout(function () {
-		if (player.ab !== ab || ab.cur !== cur || audio.src !== src || audio.readyState >= 1 || audio.paused) return;
+		if (player.ab !== ab || ab.cur !== cur || audio.src !== src || audio.readyState >= 1 || audio.paused || soft) return;
 		abStreamDown(ab, "nothing from the home server in 15 s");
 	}, 15000);
 }
@@ -15386,6 +15554,7 @@ function listenTo(au, at) {
 }
 function abNow() {
 	var ab = player.ab, audio = $("pAudio");
+	if (soft) return soft.t;
 	if (ab && ab.cur >= 0 && ab.pending == null) return ab.starts[ab.cur] + (audio.currentTime || 0);
 	if (ab && ab.cur >= 0) return ab.starts[ab.cur] + ab.pending;
 	return (player.ep && player.ep.t) || 0;
@@ -15427,6 +15596,8 @@ function abSeek(t, play) {
 	var ab = player.ab, audio = $("pAudio");
 	if (!ab) return;
 	t = clamp(t, 0, Math.max(0, ab.total - 1));
+	// Soft paused: a skip moves the place it comes back to.
+	if (soft) { soft.t = t; player.ep.t = t; renderPlayer(); return; }
 	var n = 0;
 	while (n + 1 < ab.files.length && ab.starts[n + 1] <= t) n++;
 	if (n !== ab.cur) abLoad(n, t - ab.starts[n], play);
@@ -15855,6 +16026,7 @@ function listenGo(t, play) {
 		var len = listenTotal();
 		t = clamp(t, 0, len ? Math.max(0, len - 1) : 1e9);
 		if (!listenHere()) { primeAudio(); playEpisode(lp.ep, true, t).catch(fail); return; }
+		if (soft) { soft.t = t; renderPlayer(); return; }
 		audio.currentTime = t;
 		if (play && audio.paused) audio.play().catch(playFailed);
 		renderPlayer();
@@ -16378,7 +16550,7 @@ function sleepPicker(btn, opts) {
 }
 function sleepTick() {
 	var audio = $("pAudio"), now = Date.now();
-	if (!audio.paused) sleep.left -= (now - sleep.last) / 1000;
+	if (!audio.paused && !soft) sleep.left -= (now - sleep.last) / 1000;
 	sleep.last = now;
 	if (sleep.left <= 0) return sleepNow();
 	audio.volume = clamp(sleep.left / 10, 0, 1);
