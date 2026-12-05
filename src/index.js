@@ -67,6 +67,7 @@
 //   GET    /api/items?view=unread|saved|all|podcasts|videos&feed=&tag=&before=&limit=
 //                                  newest first -> {"items", "next"} (tag=0: untagged feeds);
 //                                  order=oldest (not Unread or All): oldest first, and the cursor goes in after=
+//                                  unplayed=1 (podcasts, videos): leaves out the ones played to the end
 //                                  Unread and All list a story once, with its other items in related
 //                                  (view=top&tag=: the stories the most feeds covered in the last day, most first,
 //                                  each its lead article with sources (how many feeds) and the other feeds' articles
@@ -903,6 +904,11 @@ async function listItems(env, url) {
 	else if (tag) {
 		where.push("i.feed_id IN (SELECT feed_id FROM feed_tags WHERE tag_id = ?)");
 		params.push(toId(tag));
+	}
+	// Unplayed only (Hide played): an episode or video counts as played once
+	// its place is within 30 seconds of its end, as the page reckons it.
+	if (sp.get("unplayed") === "1" && (view === "podcasts" || view === "videos")) {
+		where.push("NOT (i.media_len > 0 AND i.media_pos IS NOT NULL AND i.media_pos >= i.media_len - 30)");
 	}
 	// Oldest first (a show's episodes from the start): not Unread or All,
 	// whose stories are walked newest first.
@@ -10240,6 +10246,7 @@ const PAGE = String.raw`<!doctype html>
 			<button id="epAdd" class="btn ghost small" type="button" aria-expanded="false" aria-controls="epAddBox" hidden>+ Add</button>
 			<button id="epAllRead" class="btn ghost small" type="button" hidden>Mark all read</button>
 			<button id="epOrder" class="btn ghost small" type="button" aria-pressed="false" hidden>Oldest first</button>
+			<button id="epHidePlayed" class="btn ghost small" type="button" aria-pressed="false" hidden>Hide played</button>
 			<button id="epQueueBtn" class="btn ghost small" type="button" aria-pressed="false">Up next</button>
 			<button id="epFilter" class="btn ghost small" type="button" aria-pressed="false">Downloaded</button>
 		</div>
@@ -10668,7 +10675,7 @@ var UNAUTH = "Unauthorized";
 var state = {
 	route: null, prev: null, fromList: false, lastList: "#/unread",
 	view: "unread", feed: null, tag: null,
-	episodes: [], epNext: null, epOffline: false, epDownloadedOnly: false, epQueueOnly: false, epOldest: read("readerEpOrder") === "oldest", epKind: "podcasts", epFeed: null, itemEp: null, fromPodcasts: false,
+	episodes: [], epNext: null, epOffline: false, epDownloadedOnly: false, epQueueOnly: false, epOldest: read("readerEpOrder") === "oldest", epHidePlayed: read("readerHidePlayed") === "1", epKind: "podcasts", epFeed: null, itemEp: null, fromPodcasts: false,
 	feeds: [], tags: [], books: null, bookTags: readJSON("readerBookTags") || [], libTag: null, libTags: [], libSearch: "", libSort: read("readerBookSort") || "recent", libFormat: read("readerBookFormat") || "", libScroll: 0, record: null, libView: read("readerBookView") === "covers" ? "covers" : "list",
 	items: [], next: null, listKey: "", listScroll: 0, stale: true,
 	refreshing: false, errors: {}, editFeeds: false, editBooks: false, libSel: {}, item: null
@@ -13671,7 +13678,7 @@ async function loadEpisodes(append) {
 	try {
 		var data = await apiJSON("/api/items?view=" + state.epKind + "&limit=50" + (state.epFeed != null ? "&feed=" + state.epFeed : "") +
 			(state.epQ ? "&q=" + encodeURIComponent(state.epQ) : "") +
-			(state.epOldest ? "&order=oldest" : "") +
+			(state.epOldest ? "&order=oldest" : "") + (state.epHidePlayed ? "&unplayed=1" : "") +
 			(append && state.epNext ? (state.epOldest ? "&after=" : "&before=") + encodeURIComponent(state.epNext) : ""));
 		// A search result's line of text rides along beside the episode (not in
 		// epFields, which is also what a download keeps).
@@ -13692,6 +13699,7 @@ function downloadedList() {
 	return Object.keys(downloads).map(function (id) { return downloads[id]; })
 		.filter(function (ep) {
 			if (!inTab(ep)) return false;
+			if (state.epHidePlayed && epPlayed(ep)) return false;
 			// A search, on what's on the device: the titles and show notes.
 			var hay = (ep.title + " " + ep.feed_title + " " + (ep.notes || "")).toLowerCase();
 			if (!searchTerms(state.epQ).every(function (w) { return hay.indexOf(w) >= 0; })) return false;
@@ -13709,6 +13717,7 @@ function epMeta(ep) {
 function renderEpisodes() {
 	var ul = $("episodes");
 	ul.textContent = "";
+	if (hidingPlayed()) state.episodes = state.episodes.filter(function (ep) { return !epPlayed(ep); });
 	state.episodes.forEach(function (ep) {
 		var li = h("li", epPlayed(ep) ? "read" : ""), a = h("a");
 		li.dataset.id = ep.id;
@@ -13731,6 +13740,7 @@ function renderEpisodes() {
 	show($("shows"), false);
 	show(ul, true);
 	$("epEmpty").textContent = state.epQ && !state.epOffline ? "Nothing " + (state.epDownloadedOnly ? "downloaded " : "") + "matches “" + state.epQ + "”."
+		: hidingPlayed() && !state.epNext ? "Nothing unplayed here. Tap Hide played to see the played ones too."
 		: state.epQueueOnly ? "Nothing up next. Tap ＋ beside an episode to add it, and it plays after the one playing."
 		: state.epDownloadedOnly ? "Nothing downloaded on this device."
 		: state.epOffline ? "You're offline, and nothing is downloaded on this device."
@@ -13743,8 +13753,11 @@ function renderEpisodes() {
 	show($("epNote"), state.epOffline && !!state.episodes.length && !isNetDown());
 	paintEpFilter();
 }
+// Hide played: for a list of episodes (a show, a search, Downloaded), not
+// Up next, which is in the order you put it.
+function hidingPlayed() { return !!state.epHidePlayed && !state.epQueueOnly; }
 function paintEpFilter() {
-	[["epFilter", state.epDownloadedOnly], ["epQueueBtn", state.epQueueOnly], ["epOrder", state.epOldest]].forEach(function (x) {
+	[["epFilter", state.epDownloadedOnly], ["epQueueBtn", state.epQueueOnly], ["epOrder", state.epOldest], ["epHidePlayed", state.epHidePlayed]].forEach(function (x) {
 		$(x[0]).setAttribute("aria-pressed", String(!!x[1]));
 		$(x[0]).classList.toggle("on", !!x[1]);
 	});
@@ -13753,6 +13766,7 @@ function paintEpFilter() {
 	// Oldest first is for a list of episodes (a show, a search, Downloaded),
 	// not the gallery or Up next, which is in the order you put it.
 	show($("epOrder"), !galleryOn() && !state.epQueueOnly);
+	show($("epHidePlayed"), !galleryOn() && !state.epQueueOnly);
 }
 // The start of the show notes under the title, two lines until tapped.
 function notesButton(text) {
@@ -13805,7 +13819,20 @@ function setPlayed(ep, on) {
 	if (mine) { try { audio.currentTime = on && real ? real : 0; } catch (e) {} }
 	repaintEpisode(ep.id);
 	sendEpPatch(ep.id, patch);
+	if (on && hidingPlayed()) dropPlayedRow(ep.id);
 	if (on) autoSoon(5000);
+}
+// Played with Hide played on: out of the list, after a moment to see the check.
+function dropPlayedRow(id) {
+	setTimeout(function () {
+		if (!hidingPlayed()) return;
+		var ep = findListed(id) || findEpisode(id);
+		if (ep && !epPlayed(ep)) return;
+		state.episodes = state.episodes.filter(function (e) { return e.id !== id; });
+		var li = document.querySelector("#episodes li[data-id='" + id + "']");
+		if (li) li.remove();
+		show($("epEmpty"), !state.episodes.length);
+	}, 700);
 }
 function playButton(ep, small) {
 	var b = h("button", "btn" + (small ? " small" : " primary"));
@@ -14913,6 +14940,13 @@ function smartRewind() {
 		state.epDownloadedOnly = false;
 		state.episodes = [];
 		renderEpHead();
+		reloadPodcasts().catch(fail);
+	});
+	$("epHidePlayed").addEventListener("click", function () {
+		state.epHidePlayed = !state.epHidePlayed;
+		store("readerHidePlayed", state.epHidePlayed ? "1" : null);
+		state.episodes = [];
+		paintEpFilter();
 		reloadPodcasts().catch(fail);
 	});
 	$("epOrder").addEventListener("click", function () {
