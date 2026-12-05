@@ -5966,6 +5966,22 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	.lpsleep { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 	.pfile { font-size: 13px; margin: 10px 0 0; }
 	.lpchaps h2 { font: 600 13px/1.3 var(--sans); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 26px 0 0; }
+	.lptimes .lpinfo { flex: 1 1 auto; min-width: 0; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.lpdots { letter-spacing: .08em; font-weight: 700; }
+	.lpmore .lpdots[aria-expanded=true] { border-color: var(--accent); color: var(--accent); }
+	/* ⋯: the settings used now and then, in a card under the row. */
+	.lpmenu { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; margin-top: 10px; padding: 10px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+	.lpmenu[hidden] { display: none; }
+	.lpmenu button { appearance: none; width: 100%; border: 1px solid var(--line); background: var(--bg); color: var(--fg); border-radius: 999px; padding: 5px 13px; min-height: 36px; font: inherit; font-size: 14px; cursor: pointer; }
+	.lpmenu .voicebtn.on { border-color: var(--accent); color: var(--accent); }
+	/* Chapters and bookmarks: one at a time, in tabs. */
+	.lptabs { display: flex; gap: 4px; margin: 26px 0 0; padding: 4px; overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+	.lptabs[hidden] { display: none; }
+	.lptabs button { flex: 1 0 auto; appearance: none; border: 0; background: none; color: var(--muted); font: 600 14px/1.2 var(--sans); padding: 9px 12px; border-radius: 9px; cursor: pointer; white-space: nowrap; }
+	.lptabs button[hidden] { display: none; }
+	.lptabs button[aria-selected=true] { background: var(--bg); color: var(--accent); }
+	.lpchaps.tabbed > h2 { display: none; }
+	.lpchaps.tab-off { display: none; }
 	.chapters { list-style: none; margin: 10px 0 0; padding: 0; max-height: 420px; overflow-y: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--card); font-family: var(--sans); }
 	.chapters li + li { border-top: 1px solid var(--line); }
 	.chapters button { appearance: none; display: flex; width: 100%; justify-content: space-between; gap: 12px; border: 0; background: transparent; color: inherit; padding: 10px 14px; text-align: left; font: inherit; font-size: 15px; cursor: pointer; }
@@ -8404,9 +8420,6 @@ function previewAudio(sess, b, d) {
 		rateBtn.textContent = rate + "×";
 		position(now());
 	});
-	var chapsBtn = btn("small", "Chapters", null, function () { pick(); });
-	chapsBtn.setAttribute("aria-haspopup", "dialog");
-	chapsBtn.hidden = !chapters.length;
 	var sleepBtn = btn("small sleepbtn", "Sleep", null, function () {
 		var open = sleepOpts.hidden;
 		sleepOpts.hidden = !open;
@@ -8433,7 +8446,8 @@ function previewAudio(sess, b, d) {
 		marks.push({ id: Date.now(), t: t, end_t: null, note: null, created_at: Date.now() });
 		saveMarks();
 		paintMarks();
-		markBtn.textContent = "Bookmarked " + clock(t);
+		// Short, so the row doesn't wrap while it shows.
+		markBtn.textContent = "✓ " + clock(t);
 		clearTimeout(markBtn.timer);
 		markBtn.timer = setTimeout(function () { markBtn.textContent = "Bookmark"; }, 2500);
 	});
@@ -8455,6 +8469,7 @@ function previewAudio(sess, b, d) {
 			markList.append(li);
 		});
 		markSec.hidden = !marks.length;
+		paintTabs();
 	};
 	// Its panel. A clip is kept by its end (where Bookmark was tapped):
 	// picking a length moves its start back from there.
@@ -8520,7 +8535,44 @@ function previewAudio(sess, b, d) {
 	var carBtn = btn("small", "Car mode", null, function () { carMode(eng); });
 	carBtn.setAttribute("aria-haspopup", "dialog");
 	var info = h("span", "lpinfo"), more = h("div", "lpmore");
-	more.append(rateBtn, chapsBtn, sleepBtn, voiceBtn, markBtn, carBtn, info);
+	// ⋯: Voice and Car mode, in a card that opens under the row.
+	var menu = h("div", "lpmenu"), dots = btn("small lpdots", "&middot;&middot;&middot;", "More", function () { menuOpen(menu.hidden); });
+	var menuOpen = function (open) { menu.hidden = !open; dots.setAttribute("aria-expanded", String(open)); };
+	menu.setAttribute("role", "group");
+	menu.setAttribute("aria-label", "More");
+	menu.append(voiceBtn, carBtn);
+	menuOpen(false);
+	carBtn.addEventListener("click", function () { menuOpen(false); });
+	document.addEventListener("click", function (e) {
+		if (menu.hidden || menu.contains(e.target) || dots.contains(e.target)) return;
+		menuOpen(false);
+	});
+	more.append(rateBtn, sleepBtn, markBtn, dots);
+	times.insertBefore(info, left);
+	// Chapters and bookmarks under the player: one at a time, in tabs, when
+	// there are both; one on its own shows without tabs.
+	var tabs = h("nav", "lptabs"), tabOn = "", tabBtns = {};
+	tabs.setAttribute("aria-label", "Player sections");
+	var paintTabs = function () {
+		var secs = { chapters: typeof sec !== "undefined" && sec ? sec : null, marks: markSec };
+		var have = ["chapters", "marks"].filter(function (k) { return secs[k] && !secs[k].hidden; });
+		if (have.indexOf(tabOn) < 0) tabOn = have[0] || "";
+		var many = have.length > 1;
+		tabs.hidden = !many;
+		["chapters", "marks"].forEach(function (k) {
+			var b = tabBtns[k];
+			if (b) { b.hidden = have.indexOf(k) < 0; b.setAttribute("aria-selected", String(k === tabOn)); }
+			if (secs[k]) secs[k].classList.toggle("tab-off", many && k !== tabOn);
+			if (secs[k]) secs[k].classList.toggle("tabbed", many);
+		});
+	};
+	[["chapters", "Chapters"], ["marks", "Bookmarks"]].forEach(function (o) {
+		var b = h("button", null, o[1]);
+		b.type = "button";
+		b.addEventListener("click", function () { tabOn = o[0]; paintTabs(); });
+		tabBtns[o[0]] = b;
+		tabs.append(b);
+	});
 	var sleepOpts = h("div", "lpsleep");
 	sleepOpts.setAttribute("role", "group");
 	sleepOpts.setAttribute("aria-label", "Sleep timer");
@@ -8535,9 +8587,9 @@ function previewAudio(sess, b, d) {
 
 	var cov = h("div", "lpcov"), main = h("div", "lpmain"), box = h("div", "lplay");
 	cov.append(fillCover(h("div", "cover"), b));
-	main.append(chap, seekBar, times, ctl, more, sleepOpts, part);
+	main.append(chap, seekBar, times, ctl, more, menu, sleepOpts, part);
 	box.append(cov, main);
-	$("pvBody").append(box, markSec, markDlg);
+	$("pvBody").append(box, tabs, markSec, markDlg);
 
 	// Every chapter: a list under the player, and the same list in a picker
 	// over the page, opened from the chapter's name or the Chapters button.
@@ -8582,6 +8634,7 @@ function previewAudio(sess, b, d) {
 		});
 		$("pvBody").append(sec, dlg);
 	}
+	paintTabs();
 
 	var marked = null;
 	var render = function (t) {
@@ -8695,8 +8748,9 @@ function previewAudio(sess, b, d) {
 	};
 	eng.attach = function (s) {
 		$("pvNote").textContent = eng.note;
-		$("pvBody").append(box, markSec, markDlg);
+		$("pvBody").append(box, tabs, markSec, markDlg);
 		if (sec) $("pvBody").append(sec, dlg);
+		paintTabs();
 		render(now());
 		paintVoice();
 		previewEnd(b, "");
@@ -9709,8 +9763,29 @@ const PAGE = String.raw`<!doctype html>
 	.lplog { margin: 18px 0 0; font-size: 14px; color: var(--muted); }
 	.lplog summary { cursor: pointer; }
 	.lplog pre { max-height: 40vh; overflow: auto; margin: 8px 0; padding: 8px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; font-size: 12px; white-space: pre-wrap; }
-	.lpmore { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 14px; font-size: 14px; color: var(--muted); }
+	.lpmore { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-top: 14px; font-size: 14px; color: var(--muted); }
 	.lpmore #lpRate, .sleepbtn { font-variant-numeric: tabular-nums; }
+	.lpdots { letter-spacing: .08em; font-weight: 700; }
+	.lpdots[aria-expanded=true] { border-color: var(--accent); color: var(--accent); }
+	.lptimes .lpinfo { flex: 1 1 auto; min-width: 0; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	/* ⋯: the settings used now and then, in a card under the row. */
+	.lpmenu { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; margin-top: 10px; padding: 10px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+	.lpmenu[hidden] { display: none; }
+	.lpmenu .btn { width: 100%; justify-content: center; text-align: center; box-sizing: border-box; }
+	.lpmenu .btn[hidden] { display: none; }
+	/* Notes, transcript, chapters, Up next and bookmarks: one at a time, in tabs. */
+	.lptabs { display: flex; gap: 4px; margin: 26px 0 0; padding: 4px; overflow-x: auto; scrollbar-width: none; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+	.lptabs[hidden] { display: none; }
+	.lptabs::-webkit-scrollbar { display: none; }
+	.lptabs button { flex: 1 0 auto; appearance: none; border: 0; background: none; color: var(--muted); font: 600 14px/1.2 var(--sans); padding: 9px 12px; border-radius: 9px; cursor: pointer; white-space: nowrap; }
+	.lptabs button[hidden] { display: none; }
+	.lptabs button[aria-selected=true] { background: var(--bg); color: var(--accent); }
+	.tabbed .rsec { border-top: 0; margin-top: 12px; padding-top: 0; }
+	.tabbed .rsec > h3 { display: none; }
+	.rsec.tab-off { display: none; }
+	.lpnotes { font-family: var(--read); font-size: 17px; line-height: 1.55; overflow-wrap: anywhere; }
+	.lpnotes img, .lpnotes video, .lpnotes iframe { max-width: 100%; height: auto; }
+	.lpnotes a { color: var(--accent); }
 	.sleepbtn.on, .voicebtn.on { border-color: var(--accent); color: var(--accent); }
 	.lpsleep { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 	#lpChapters { max-height: 420px; }
@@ -10423,7 +10498,7 @@ const PAGE = String.raw`<!doctype html>
 			<p id="lpBy" class="rby"></p>
 			<button id="lpChap" class="lpchap" type="button" aria-haspopup="dialog" hidden></button>
 			<input id="lpSeek" class="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Position in chapter">
-			<div class="lptimes"><span id="lpPos"></span><span id="lpLeft"></span></div>
+			<div class="lptimes"><span id="lpPos"></span><span id="lpBook" class="lpinfo"></span><span id="lpLeft"></span></div>
 			<div class="lpctl">
 				<button id="lpPrev" class="btn ghost" type="button" aria-label="Previous chapter"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h2.2v14H6zM19 5v14L9.5 12z"/></svg></button>
 				<button id="lpBack" class="btn ghost" type="button" aria-label="Back 15 seconds">&#8634;15</button>
@@ -10433,17 +10508,18 @@ const PAGE = String.raw`<!doctype html>
 			</div>
 			<div class="lpmore">
 				<button id="lpRate" class="btn small" type="button" aria-label="Playback speed">1&times;</button>
-				<button id="lpChapBtn" class="btn small" type="button" aria-haspopup="dialog" hidden>Chapters</button>
 				<button id="lpSleep" class="btn small sleepbtn" type="button" aria-controls="lpSleepOpts">Sleep</button>
-				<button id="lpVoice" class="btn small voicebtn" type="button" aria-label="Voice boost: off">Voice</button>
 				<button id="lpMark" class="btn small" type="button">Bookmark</button>
-				<button id="lpCar" class="btn small" type="button" aria-haspopup="dialog">Car mode</button>
-				<span id="lpBook"></span>
-				<a id="lpRecord" class="btn small" href="#/library">Record</a>
-				<a id="lpNotes" class="btn small" href="#/podcasts" hidden>Show notes</a>
-				<button id="lpQueueAdd" class="btn small" type="button" hidden>+ Up next</button>
+				<button id="lpMoreBtn" class="btn small lpdots" type="button" aria-label="More" aria-expanded="false" aria-controls="lpMenu">&middot;&middot;&middot;</button>
+			</div>
+			<div id="lpMenu" class="lpmenu" role="group" aria-label="More" hidden>
+				<button id="lpVoice" class="btn small voicebtn" type="button" aria-label="Voice boost: off">Voice</button>
 				<button id="lpSilence" class="btn small" type="button" aria-pressed="false" hidden>Skip silence</button>
-				<button id="lpTransBtn" class="btn small" type="button" aria-expanded="false" aria-controls="lpTransSec" hidden>Transcript</button>
+				<button id="lpCar" class="btn small" type="button" aria-haspopup="dialog">Car mode</button>
+				<button id="lpQueueAdd" class="btn small" type="button" hidden>+ Up next</button>
+				<a id="lpRecord" class="btn small" href="#/library">Record</a>
+				<a id="lpNotes" class="btn small" href="#/podcasts" hidden>Show notes page</a>
+				<button id="lpLogBtn" class="btn small" type="button">Player log</button>
 			</div>
 			<div id="lpSleepOpts" class="lpsleep" role="group" aria-label="Sleep timer" hidden>
 				<button class="btn small" type="button" data-sleep="15">15 min</button>
@@ -10455,16 +10531,25 @@ const PAGE = String.raw`<!doctype html>
 			</div>
 		</div>
 	</div>
-	<details id="lpLog" class="lplog">
-		<summary>Player log</summary>
-		<pre id="lpLogText"></pre>
-		<button id="lpLogCopy" class="btn small" type="button">Copy</button>
-		<button id="lpLogClear" class="btn small ghost" type="button">Clear</button>
-	</details>
+	<nav id="lpTabs" class="lptabs" aria-label="Player sections" hidden>
+		<button type="button" data-sec="lpNotesSec">Notes</button>
+		<button type="button" data-sec="lpTransSec">Transcript</button>
+		<button type="button" data-sec="lpChapSec">Chapters</button>
+		<button type="button" data-sec="lpQueueSec">Up next</button>
+		<button type="button" data-sec="lpMarkSec">Bookmarks</button>
+	</nav>
+	<section id="lpNotesSec" class="rsec" hidden>
+		<h3>Show notes</h3>
+		<div id="lpNotesBody" class="lpnotes"></div>
+	</section>
 	<section id="lpTransSec" class="rsec" hidden>
 		<h3>Transcript</h3>
 		<p id="lpTransNote" class="hint" hidden></p>
 		<div id="lpTrans" class="trans"></div>
+	</section>
+	<section id="lpChapSec" class="rsec" hidden>
+		<h3>Chapters</h3>
+		<ol id="lpChapters" class="chapters"></ol>
 	</section>
 	<section id="lpQueueSec" class="rsec" hidden>
 		<h3>Up next</h3>
@@ -10491,14 +10576,16 @@ const PAGE = String.raw`<!doctype html>
 			<button id="lpMarkSave" class="btn primary" type="button">Save</button>
 		</div>
 	</dialog>
-	<section id="lpChapSec" class="rsec" hidden>
-		<h3>Chapters</h3>
-		<ol id="lpChapters" class="chapters"></ol>
-	</section>
 	<dialog id="lpChapDlg" class="chapdlg" aria-labelledby="lpChapDlgH">
 		<div class="chapdlghd"><h2 id="lpChapDlgH">Chapters</h2><button id="lpChapClose" class="btn ghost" type="button" aria-label="Close">&times;</button></div>
 		<ol id="lpChapPick" class="chapters"></ol>
 	</dialog>
+	<details id="lpLog" class="lplog" hidden>
+		<summary>Player log</summary>
+		<pre id="lpLogText"></pre>
+		<button id="lpLogCopy" class="btn small" type="button">Copy</button>
+		<button id="lpLogClear" class="btn small ghost" type="button">Clear</button>
+	</details>
 	<div id="carMode" class="car" role="dialog" aria-modal="true" aria-label="Car mode" hidden>
 		<div class="carhd"><span id="carBook"></span><button id="carExit" class="btn" type="button">Exit</button></div>
 		<div class="carnow"><p id="carChap"></p><p id="carTime"></p></div>
@@ -15855,13 +15942,77 @@ function listenIs(ep) {
 	var lp = state.listen;
 	return !!lp && (lp.au ? ep.book === lp.au.id : !ep.book && ep.id === lp.ep.id);
 }
+// ⋯ on the player page: Voice, Skip silence, Car mode, Up next, the Record or
+// the show notes page, and the player log, in a card that opens under the row.
+function lpMenuOpen(open) {
+	$("lpMenu").hidden = !open;
+	$("lpMoreBtn").setAttribute("aria-expanded", String(open));
+}
+(function () {
+	$("lpMoreBtn").addEventListener("click", function () { lpMenuOpen($("lpMenu").hidden); });
+	// Car mode, the Record and the notes page leave the page: the card closes.
+	["lpCar", "lpRecord", "lpNotes"].forEach(function (id) { $(id).addEventListener("click", function () { lpMenuOpen(false); }); });
+	document.addEventListener("click", function (e) {
+		if ($("lpMenu").hidden || $("lpMenu").contains(e.target) || $("lpMoreBtn").contains(e.target)) return;
+		lpMenuOpen(false);
+	});
+})();
+// The sections under the player (show notes, transcript, chapters, Up next,
+// bookmarks) one at a time, in tabs. A section with nothing to show is
+// hidden, and so is its tab; with only one, it shows on its own, no tabs.
+var lpTab = "";
+function paintLpTabs() {
+	var nav = $("lpTabs"), tabs = Array.prototype.slice.call(nav.querySelectorAll("button"));
+	var have = tabs.filter(function (b) { return !$(b.dataset.sec).hidden; });
+	if (!have.some(function (b) { return b.dataset.sec === lpTab; })) lpTab = have.length ? have[0].dataset.sec : "";
+	var many = have.length > 1;
+	nav.hidden = !many;
+	$("listenView").classList.toggle("tabbed", many);
+	tabs.forEach(function (b) {
+		var sec = $(b.dataset.sec), on = b.dataset.sec === lpTab;
+		b.hidden = sec.hidden;
+		b.setAttribute("aria-selected", String(on));
+		sec.classList.toggle("tab-off", many && !on);
+	});
+	lpTabShown();
+}
+// What a tab loads the first time it's seen: the show notes and the transcript.
+function lpTabShown() {
+	var lp = state.listen;
+	if (!lp || !lp.ep || !lpTab) return;
+	if (lpTab === "lpNotesSec" && !$("lpNotesSec").hidden && !lp.notes) loadLpNotes(lp);
+	if (lpTab === "lpTransSec" && !$("lpTransSec").hidden && !lp.trans) loadTranscript(lp);
+}
+async function loadLpNotes(lp) {
+	lp.notes = true;
+	var box = $("lpNotesBody"), it = null;
+	box.textContent = "Loading…";
+	try { it = (await apiJSON("/api/items/" + lp.ep.id)).item; } catch (e) {}
+	if (state.listen !== lp) return;
+	box.textContent = "";
+	if (it && it.content) box.append(sanitize(it.content, it.link || it.site_url || location.href));
+	else box.append(h("p", "hint", it ? "This episode has no show notes." : "Couldn't load the show notes. Try again later."));
+	if (!it) lp.notes = null;
+}
+(function () {
+	var nav = $("lpTabs");
+	nav.addEventListener("click", function (e) {
+		var b = e.target.closest && e.target.closest("button");
+		if (!b || !nav.contains(b)) return;
+		lpTab = b.dataset.sec;
+		paintLpTabs();
+	});
+	// The page shows or hides a section as it learns what there is (chapters
+	// loading, a bookmark added, Up next changing): the tabs follow.
+	var mo = new MutationObserver(paintLpTabs);
+	nav.querySelectorAll("button").forEach(function (b) { mo.observe($(b.dataset.sec), { attributes: true, attributeFilter: ["hidden"] }); });
+})();
 // The page's parts that are only for audiobooks, shown or hidden; and the
 // sleep timer's last choice says chapter or episode.
 function listenMode(book) {
 	show($("lpRecord"), book);
 	show($("lpSilence"), !book);
 	paintSilence();
-	show($("lpTransBtn"), false);
 	$("lpTransSec").hidden = true;
 	$("lpTrans").textContent = "";
 	// Previous and next: chapters for a book, Up next for an episode.
@@ -15871,13 +16022,18 @@ function listenMode(book) {
 	$("carNext").setAttribute("aria-label", $("lpNext").getAttribute("aria-label"));
 	show($("lpNotes"), !book);
 	show($("lpQueueAdd"), !book);
+	lpTab = "";
+	lpMenuOpen(false);
 	$("lpQueueSec").hidden = true;
 	$("carMode").classList.toggle("ep", !book && !queue.length);
 	$("lpSleepOpts").querySelector("[data-sleep=chapter]").textContent = book ? "End of chapter" : "End of episode";
 	$("lpMarks").textContent = "";
 	$("lpMarkSec").hidden = true;
 	$("lpChapters").textContent = $("lpChapPick").textContent = "";
-	$("lpChapSec").hidden = $("lpChapBtn").hidden = true;
+	$("lpChapSec").hidden = true;
+	$("lpNotesSec").hidden = book;
+	$("lpNotesBody").textContent = "";
+	paintLpTabs();
 }
 async function showListenEp(id) {
 	showView("listen");
@@ -15949,7 +16105,7 @@ async function showListen(id) {
 function paintChapterLists(lp) {
 	$("lpChapters").textContent = $("lpChapPick").textContent = "";
 	lp.cur = -1;
-	if (lp.chapters.length < 2) { $("lpChapSec").hidden = $("lpChapBtn").hidden = true; return; }
+	if (lp.chapters.length < 2) { $("lpChapSec").hidden = true; return; }
 	[$("lpChapters"), $("lpChapPick")].forEach(function (ol) {
 		lp.chapters.forEach(function (c, i) {
 			var li = h("li"), btn = h("button");
@@ -15963,7 +16119,7 @@ function paintChapterLists(lp) {
 			ol.append(li);
 		});
 	});
-	$("lpChapSec").hidden = $("lpChapBtn").hidden = false;
+	$("lpChapSec").hidden = false;
 }
 // A podcast's chapters (Podcasting 2.0's JSON chapters file, from the feed's
 // <podcast:chapters>): asked of the host from here first, then through the
@@ -16067,7 +16223,9 @@ function renderListen() {
 	$("lpRate").textContent = player.rate + "×";
 	paintSleep();
 	if (lp.ep) { transFollow(lp, t); paintSilence(); }
-	$("lpBook").textContent = (n > 1 && ch.i >= 0 ? "Chapter " + (ch.i + 1) + " of " + n + " · " : "") + (total || au ? hours(Math.max(0, total - t)) + " left" : "");
+	// The chapter and the time left in the whole book or episode, when the
+	// times beside it are for a chapter.
+	$("lpBook").textContent = n > 1 || au ? (n > 1 && ch.i >= 0 ? "Chapter " + (ch.i + 1) + " of " + n + " · " : "") + (total || au ? hours(Math.max(0, total - t)) + " left" : "") : "";
 	if (!$("carMode").hidden) {
 		$("carBook").textContent = name + (by ? " · " + by : "");
 		$("carChap").textContent = n > 1 && c ? c.title || "Chapter " + (ch.i + 1) : name;
@@ -16146,6 +16304,13 @@ document.addEventListener("visibilitychange", keepAwake);
 	var audio = $("pAudio");
 	$("lpCar").addEventListener("click", function () { carMode(true); });
 	$("lpLog").addEventListener("toggle", function () { if (this.open) paintLog(); });
+	$("lpLogBtn").addEventListener("click", function () {
+		var d = $("lpLog");
+		d.hidden = false;
+		d.open = true;
+		lpMenuOpen(false);
+		d.scrollIntoView({ behavior: "smooth", block: "start" });
+	});
 	$("lpLogCopy").addEventListener("click", function () {
 		navigator.clipboard.writeText($("lpLogText").textContent).then(function () { toast("Copied the player log."); }, function () { toast("Couldn't copy. Select the text instead."); });
 	});
@@ -16185,7 +16350,6 @@ document.addEventListener("visibilitychange", keepAwake);
 		chapterInView($("lpChapPick"));
 	};
 	$("lpChap").addEventListener("click", pick);
-	$("lpChapBtn").addEventListener("click", pick);
 	$("lpChapClose").addEventListener("click", function () { dlg.close(); });
 	// A tap on the dimmed page around it closes it.
 	dlg.addEventListener("click", function (e) {
@@ -16224,9 +16388,7 @@ async function fetchText(u) {
 	return (await proxyGet(u)).text;
 }
 function transReset(lp) {
-	show($("lpTransBtn"), !!(lp && lp.ep && lp.ep.transcript_url));
-	$("lpTransBtn").setAttribute("aria-expanded", "false");
-	$("lpTransSec").hidden = true;
+	$("lpTransSec").hidden = !(lp && lp.ep && lp.ep.transcript_url);
 	$("lpTrans").textContent = "";
 	if (lp) lp.trans = null;
 }
@@ -16311,7 +16473,7 @@ async function loadTranscript(lp) {
 // The line playing, tinted and kept in view inside the box.
 function transFollow(lp, t) {
 	var tr = lp.trans;
-	if (!tr || !tr.cues || $("lpTransSec").hidden) return;
+	if (!tr || !tr.cues || $("lpTransSec").hidden || $("lpTransSec").classList.contains("tab-off")) return;
 	var lo = 0, hi = tr.cues.length - 1, i = -1;
 	while (lo <= hi) { var mid = (lo + hi) >> 1; if (tr.cues[mid].start <= t + 0.2) { i = mid; lo = mid + 1; } else hi = mid - 1; }
 	if (i === tr.cur) return;
@@ -16325,16 +16487,6 @@ function transFollow(lp, t) {
 }
 (function () {
 	var box = $("lpTrans");
-	$("lpTransBtn").addEventListener("click", function () {
-		var lp = state.listen;
-		if (!lp || !lp.ep) return;
-		var open = $("lpTransSec").hidden;
-		$("lpTransSec").hidden = !open;
-		this.setAttribute("aria-expanded", String(open));
-		this.classList.toggle("on", open);
-		if (open && !lp.trans) loadTranscript(lp);
-		if (open) $("lpTransSec").scrollIntoView({ behavior: "smooth", block: "start" });
-	});
 	box.addEventListener("click", function (e) {
 		var lp = state.listen, c = e.target.closest && e.target.closest(".cue");
 		if (!c || !lp || !lp.trans || !lp.trans.cues) return;
