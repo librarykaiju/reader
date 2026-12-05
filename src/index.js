@@ -9447,6 +9447,9 @@ const PAGE = String.raw`<!doctype html>
 	.carctl button:disabled { opacity: .35; cursor: default; }
 	.carctl button:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
 	.carctl svg { width: clamp(34px, 8vw, 56px); height: clamp(34px, 8vw, 56px); fill: currentColor; }
+	/* An episode has no chapters: back and forward take the whole height. */
+	.car.ep #carPrev, .car.ep #carNext { display: none; }
+	.car.ep #carBack, .car.ep #carFwd { grid-row: 1 / 3; }
 	#carPlay { grid-column: 2; grid-row: 1 / 3; background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-size: clamp(40px, min(12vw, 16vh), 80px); line-height: 1; }
 	#carPrev { grid-column: 1 / 2; }
 	#carNext { grid-column: 3 / 4; }
@@ -10108,7 +10111,8 @@ const PAGE = String.raw`<!doctype html>
 				<button id="lpMark" class="btn small" type="button">Bookmark</button>
 				<button id="lpCar" class="btn small" type="button" aria-haspopup="dialog">Car mode</button>
 				<span id="lpBook"></span>
-				<a id="lpRecord" href="#/library">Record</a>
+				<a id="lpRecord" class="btn small" href="#/library">Record</a>
+				<a id="lpNotes" class="btn small" href="#/podcasts" hidden>Show notes</a>
 			</div>
 			<div id="lpSleepOpts" class="lpsleep" role="group" aria-label="Sleep timer" hidden>
 				<button class="btn small" type="button" data-sleep="15">15 min</button>
@@ -12102,6 +12106,7 @@ async function route() {
 		if (r.name === "book" && r.id) return await openBook(r.id);
 		if (r.name === "record" && r.id) return await showRecord(r.id);
 		if (r.name === "listen" && r.id) return await showListen(r.id);
+		if (r.name === "episode" && r.id) return await showListenEp(r.id);
 		if (r.name === "family") return await showFamily();
 		if (r.name === "downloads") return await showDownloads();
 		location.replace("#/unread");
@@ -12236,7 +12241,7 @@ function renderContinue() {
 			[ep.feed_title, epStatus(ep)].filter(Boolean).join(" · "), len ? epPos(ep) / len * 100 : 0);
 		c.type = "button";
 		c.setAttribute("aria-label", "Continue listening: " + ep.title);
-		c.addEventListener("click", function () { playEpisode(ep, true).then(renderContinue).catch(fail); });
+		c.addEventListener("click", function () { playOpen(ep, renderContinue); });
 		box.append(c);
 	}
 	var ab = player.ep && player.ep.book && player.ep.t > 5 && !$("pAudio").src ? player.ep : null;
@@ -12421,10 +12426,10 @@ $("famForm").addEventListener("submit", function (e) {
 
 function goBack() {
 	// The player page opens from the player bar, over whatever was showing.
-	var listening = state.route && (state.route.name === "listen" || state.route.name === "downloads");
+	var listening = state.route && (state.route.name === "listen" || state.route.name === "episode" || state.route.name === "downloads");
 	if (state.fromList || (listening && state.prev)) history.back();
 	else if (state.route && state.route.name === "downloads") location.hash = state.lastList;
-	else if (listening) location.hash = "#/record/" + state.route.id;
+	else if (listening) location.hash = (state.route.name === "episode" ? "#/item/" : "#/record/") + state.route.id;
 	else location.hash = state.route && (state.route.name === "book" || state.route.name === "record") ? "#/library" : state.lastList;
 }
 
@@ -13451,8 +13456,17 @@ function playButton(ep, small) {
 	b.type = "button";
 	b.dataset.play = ep.id;
 	paintPlay(b, ep, small);
-	b.addEventListener("click", function (e) { e.preventDefault(); playEpisode(ep, true).catch(fail); });
+	b.addEventListener("click", function (e) { e.preventDefault(); playOpen(ep); });
 	return b;
+}
+// Play opens the player page, as in a podcast app; a tap that pauses the
+// episode playing stays where it is. Videos open their article, as before.
+function playOpen(ep, then) {
+	var pausing = !!player.ep && player.ep.id === ep.id && !$("pAudio").paused;
+	var p = playEpisode(ep, true);
+	if (then) p = p.then(then);
+	p.catch(fail);
+	if (!pausing && isAudio(ep)) location.hash = "#/episode/" + ep.id;
 }
 function paintPlay(b, ep, small) {
 	var mine = player.ep && player.ep.id === ep.id, playing = mine && !$("pAudio").paused;
@@ -13520,7 +13534,8 @@ function renderEpisodeBox() {
 		var vb = h("button", "btn small voicebtn", "Voice");
 		vb.type = "button";
 		vb.addEventListener("click", voiceNext);
-		box.append(playButton(ep, false), downloadButton(ep, false), sb, vb, h("span", "when", epStatus(ep)), so);
+		var pb = button("Player", "btn small", function () { location.hash = "#/episode/" + ep.id; });
+		box.append(playButton(ep, false), downloadButton(ep, false), pb, sb, vb, h("span", "when", epStatus(ep)), so);
 		paintSleep();
 		paintVoice();
 	}
@@ -13900,7 +13915,8 @@ var player = { ep: null, url: null, savedAt: 0, rate: Number(read("readerRate"))
 // restored ("Back where you left off") as the page starts.
 var sleep = { left: null, end: null, last: 0, timer: null };
 var RATES = [0.8, 1, 1.2, 1.5, 1.75, 2];
-async function playEpisode(ep, start) {
+// at: where to start (the episode's saved place when left out).
+async function playEpisode(ep, start, at) {
 	var audio = $("pAudio");
 	if (voice.level) voiceCtx();
 	if (ep.book) return playAudiobook(ep, start);
@@ -13917,7 +13933,7 @@ async function playEpisode(ep, start) {
 	if (player.ep !== ep) return;
 	if (player.url && player.url.indexOf("blob:") === 0) URL.revokeObjectURL(player.url);
 	player.url = src;
-	var at = epPlayed(ep) ? 0 : epPos(ep);
+	if (at == null) at = epPlayed(ep) ? 0 : epPos(ep);
 	audio.src = src;
 	audio.playbackRate = player.rate;
 	// Safari only seeks once it knows the length.
@@ -13948,7 +13964,7 @@ function renderPlayer() {
 	// The player page has the bar's controls, so the bar steps aside there.
 	// It only shows with the things it plays: Podcasts, Videos (and an episode
 	// opened from them or from the bar) and the Library, not the feed lists or articles.
-	var bar = !!ep && barHere() && !(onListen() && ep.book === state.route.id);
+	var bar = !!ep && barHere() && !(onListen() && listenIs(ep));
 	show($("pbar"), bar);
 	document.body.classList.toggle("has-pbar", bar);
 	renderListen();
@@ -13965,7 +13981,7 @@ function renderPlayer() {
 	$("pPlay").setAttribute("aria-label", audio.paused ? "Play" : "Pause");
 	$("pRate").textContent = player.rate + "×";
 }
-var BAR_ROUTES = { podcasts: 1, videos: 1, library: 1, record: 1, listen: 1 };
+var BAR_ROUTES = { podcasts: 1, videos: 1, library: 1, record: 1, listen: 1, episode: 1 };
 function barHere() {
 	var r = state.route;
 	return !!r && (!!BAR_ROUTES[r.name] || (r.name === "item" && (state.fromPodcasts || (!!player.ep && player.ep.id === r.id))));
@@ -14218,7 +14234,7 @@ function smartRewind() {
 		if (id) repaintEpisode(id);
 		repaintRecord();
 	});
-	$("pTitle").addEventListener("click", function () { if (player.ep) location.hash = player.ep.book ? "#/listen/" + player.ep.book : "#/item/" + player.ep.id; });
+	$("pTitle").addEventListener("click", function () { if (player.ep) location.hash = player.ep.book ? "#/listen/" + player.ep.book : "#/episode/" + player.ep.id; });
 	// The bar's slider seeks on a drag, not a tap: a tap on the track (one
 	// meant for the buttons under it, usually) puts it back where it was.
 	// Keyboard changes have no pointer down, so they still go through.
@@ -14461,7 +14477,7 @@ function renderRecord(b) {
 		acts.append(read);
 	}
 	if (au) {
-		var listen = button(listenLabel(au), "btn" + (e ? "" : " primary"), function () { listenTo(au); });
+		var listen = button(listenLabel(au), "btn" + (e ? "" : " primary"), function () { listenOpen(au); });
 		listen.id = "recListen";
 		if (off && !bookDownloads[au.id]) listen.disabled = true;
 		acts.append(listen);
@@ -14565,7 +14581,7 @@ async function loadChapters(b) {
 		btn.type = "button";
 		btn.dataset.start = c.start;
 		btn.append(h("span", null, c.title || "Chapter " + (i + 1)), h("span", "chtime", clock(c.start)));
-		btn.addEventListener("click", function () { listenTo(au, c.start); });
+		btn.addEventListener("click", function () { listenOpen(au, c.start); });
 		li.append(btn);
 		ol.append(li);
 	});
@@ -14699,6 +14715,13 @@ function primeAudio() {
 	if (audio.src || !audio.paused) return;
 	try { var p = audio.play(); if (p && p.catch) p.catch(function () {}); } catch (e) {}
 }
+// Listen opens the player page with the book playing; a tap that pauses it
+// stays where it is.
+function listenOpen(au, at) {
+	var pausing = at == null && playingBook(au) && !$("pAudio").paused;
+	listenTo(au, at);
+	if (!pausing) location.hash = "#/listen/" + au.id;
+}
 function listenTo(au, at) {
 	var audio = $("pAudio");
 	if (voice.level) voiceCtx();
@@ -14733,7 +14756,10 @@ async function playAudiobook(ep, start, at) {
 	player.ab = null;
 	store("readerNowPlaying", JSON.stringify(ep));
 	renderPlayer();
-	var d = await listenInfo(ep.book);
+	// Starting: the player page, opening meanwhile, leaves it be.
+	ep.loading = true;
+	var d;
+	try { d = await listenInfo(ep.book); } finally { ep.loading = false; }
 	if (player.ep !== ep) return;
 	var starts = [], total = 0;
 	d.files.forEach(function (f) { starts.push(total); total += f.duration || 0; });
@@ -14998,7 +15024,57 @@ function readAheadToast(au, ahead) {
 // drives the same audio as the bar, which steps aside while it shows. Opened
 // for a book that isn't in the bar, it shows that book's saved place, and
 // its controls start it.
-function onListen() { return !!(state.route && state.route.name === "listen" && state.listen); }
+// #/episode/<id> is the same page for a podcast episode (from the bar's
+// title, or Player on the episode's notes): the show's artwork, a slider
+// across the episode, back 15 / forward 30, speed, sleep, Voice and car
+// mode. An episode has no chapters or bookmarks, so those stay hidden, and
+// Show notes goes to its article. state.listen is {au} for a book, {ep} for
+// an episode.
+function onListen() { return !!(state.route && (state.route.name === "listen" || state.route.name === "episode") && state.listen); }
+// The page is for what's in the bar (an audiobook or an episode).
+function listenIs(ep) {
+	var lp = state.listen;
+	return !!lp && (lp.au ? ep.book === lp.au.id : !ep.book && ep.id === lp.ep.id);
+}
+// The page's parts that are only for audiobooks, shown or hidden; and the
+// sleep timer's last choice says chapter or episode.
+function listenMode(book) {
+	["lpPrev", "lpNext", "lpMark", "lpRecord"].forEach(function (id) { show($(id), book); });
+	show($("lpNotes"), !book);
+	$("carMode").classList.toggle("ep", !book);
+	$("lpSleepOpts").querySelector("[data-sleep=chapter]").textContent = book ? "End of chapter" : "End of episode";
+	$("lpMarks").textContent = "";
+	$("lpMarkSec").hidden = true;
+	$("lpChapters").textContent = $("lpChapPick").textContent = "";
+	$("lpChapSec").hidden = $("lpChapBtn").hidden = true;
+}
+async function showListenEp(id) {
+	showView("listen");
+	window.scrollTo(0, 0);
+	state.listen = null;
+	var ep = findEpisode(id);
+	if (!ep) {
+		var it;
+		try { it = (await apiJSON("/api/items/" + id)).item; } catch (e) { return fail(e); }
+		if (!state.route || state.route.name !== "episode" || state.route.id !== id) return;
+		ep = it && it.media_url ? epFields(it) : null;
+	}
+	if (!ep || !isAudio(ep)) { location.replace("#/item/" + id); return; }
+	if (player.ep && player.ep.id === ep.id) ep = player.ep;
+	state.listen = { ep: ep, chapters: [], cur: -1, marks: null };
+	listenMode(false);
+	document.title = ep.title + " — Reader";
+	var cov = h("div", "cover showart");
+	showArt(cov, { title: ep.feed_title || ep.title, image_url: ep.feed_image }, false);
+	$("lpCover").textContent = "";
+	$("lpCover").append(cov);
+	$("lpTitle").textContent = ep.title;
+	$("lpBy").textContent = ep.feed_title || "";
+	$("lpNotes").href = "#/item/" + ep.id;
+	// Nothing in the bar: ready to play from its place.
+	if (!player.ep) playEpisode(ep, false).catch(fail);
+	renderPlayer();
+}
 async function showListen(id) {
 	showView("listen");
 	window.scrollTo(0, 0);
@@ -15011,8 +15087,7 @@ async function showListen(id) {
 		return;
 	}
 	var lp = state.listen = { au: au, chapters: [], cur: -1, marks: null };
-	$("lpMarks").textContent = "";
-	$("lpMarkSec").hidden = true;
+	listenMode(true);
 	loadMarks(lp);
 	document.title = au.title + " — Reader";
 	$("lpCover").textContent = "";
@@ -15020,10 +15095,8 @@ async function showListen(id) {
 	$("lpTitle").textContent = au.title;
 	$("lpBy").textContent = au.author ? "by " + au.author : "";
 	$("lpRecord").href = "#/record/" + (libEntry(au.id) || au).id;
-	$("lpChapters").textContent = $("lpChapPick").textContent = "";
-	$("lpChapSec").hidden = $("lpChapBtn").hidden = true;
 	// Nothing in the bar, or this book back from last time: ready to play from its place.
-	if (!player.ep || (playingBook(au) && !player.ab)) {
+	if (!player.ep || (playingBook(au) && !player.ab && !player.ep.loading)) {
 		var t = listenLabel(au) === "Listen again" ? 0 : audioPos(au);
 		playAudiobook({ book: au.id, title: au.title, feed_title: au.author || "", duration: au.duration, t: t }, false, t).catch(fail);
 	}
@@ -15057,11 +15130,37 @@ function chapterInView(ol) {
 	var on = ol.querySelector("[aria-current]");
 	if (on) ol.scrollTop = on.parentNode.offsetTop - ol.offsetTop - ol.clientHeight / 3;
 }
-// Here: the page's book is the one in the bar, loaded.
-function listenHere() { var lp = state.listen; return !!(lp && playingBook(lp.au) && player.ab); }
+// Here: the page's book (or episode) is the one in the bar, loaded.
+function listenHere() {
+	var lp = state.listen;
+	if (!lp) return false;
+	if (lp.ep) return !!(player.ep && listenIs(player.ep) && $("pAudio").src);
+	return !!(playingBook(lp.au) && player.ab);
+}
+// The place on the page, and how long it all is.
+function listenAt() {
+	var lp = state.listen;
+	if (lp.au) return audioPos(lp.au);
+	return listenHere() ? placeNow() : epPlayed(lp.ep) ? 0 : epPos(lp.ep);
+}
+function listenTotal() {
+	var lp = state.listen, d = $("pAudio").duration;
+	if (lp.au) return listenHere() ? player.ab.total : lp.au.duration || 0;
+	return listenHere() && isFinite(d) ? d : epLen(lp.ep);
+}
 function listenGo(t, play) {
 	var lp = state.listen, audio = $("pAudio");
 	if (!lp) return;
+	if (lp.ep) {
+		var len = listenTotal();
+		t = clamp(t, 0, len ? Math.max(0, len - 1) : 1e9);
+		if (!listenHere()) { primeAudio(); playEpisode(lp.ep, true, t).catch(fail); return; }
+		if (soft) { soft.t = t; renderPlayer(); return; }
+		audio.currentTime = t;
+		if (play && audio.paused) audio.play().catch(playFailed);
+		renderPlayer();
+		return;
+	}
 	if (listenHere()) abSeek(t, play != null ? play : !audio.paused);
 	else listenTo(lp.au, clamp(t, 0, Math.max(0, (lp.au.duration || 0) - 1)));
 }
@@ -15075,7 +15174,8 @@ function listenChapter(t, total) {
 function renderListen() {
 	if (!onListen()) return;
 	var lp = state.listen, au = lp.au, audio = $("pAudio"), here = listenHere();
-	var t = audioPos(au), total = here ? player.ab.total : au.duration || 0, playing = here && !audio.paused;
+	var t = listenAt(), total = listenTotal(), playing = here && !audio.paused;
+	var name = au ? au.title : lp.ep.title, by = au ? au.author : lp.ep.feed_title;
 	var ch = listenChapter(t, total), len = Math.max(0, ch.end - ch.start), n = lp.chapters.length;
 	var c = lp.chapters[ch.i];
 	$("lpChap").textContent = n > 1 && c ? (c.title || "Chapter " + (ch.i + 1)) : "";
@@ -15087,16 +15187,16 @@ function renderListen() {
 		$("lpPos").textContent = clock(Math.max(0, t - ch.start));
 		$("lpLeft").textContent = "−" + clock(Math.max(0, ch.end - t));
 	}
-	$("lpSeek").setAttribute("aria-label", n > 1 ? "Position in chapter" : "Position in book");
+	$("lpSeek").setAttribute("aria-label", n > 1 ? "Position in chapter" : au ? "Position in book" : "Position in episode");
 	$("lpPlay").innerHTML = playing ? "&#10074;&#10074;" : "&#9654;";
 	$("lpPlay").setAttribute("aria-label", playing ? "Pause" : "Play");
 	$("lpNext").disabled = !(n > 1 && ch.i + 1 < n);
 	$("lpRate").textContent = player.rate + "×";
 	paintSleep();
-	$("lpBook").textContent = (n > 1 && ch.i >= 0 ? "Chapter " + (ch.i + 1) + " of " + n + " · " : "") + hours(Math.max(0, total - t)) + " left";
+	$("lpBook").textContent = (n > 1 && ch.i >= 0 ? "Chapter " + (ch.i + 1) + " of " + n + " · " : "") + (total || au ? hours(Math.max(0, total - t)) + " left" : "");
 	if (!$("carMode").hidden) {
-		$("carBook").textContent = au.title + (au.author ? " · " + au.author : "");
-		$("carChap").textContent = n > 1 && c ? c.title || "Chapter " + (ch.i + 1) : au.title;
+		$("carBook").textContent = name + (by ? " · " + by : "");
+		$("carChap").textContent = n > 1 && c ? c.title || "Chapter " + (ch.i + 1) : name;
 		$("carTime").textContent = (n > 1 && ch.i >= 0 ? "Chapter " + (ch.i + 1) + " of " + n + " · " : "") + clock(Math.max(0, ch.end - t)) + " left";
 		$("carPlay").innerHTML = $("lpPlay").innerHTML;
 		$("carPlay").setAttribute("aria-label", playing ? "Pause" : "Play");
@@ -15114,7 +15214,7 @@ function renderListen() {
 // just begun. Next: the next chapter's start.
 function chapterStep(by) {
 	var lp = state.listen;
-	if (!lp) return;
+	if (!lp || !lp.au) return;
 	var t = audioPos(lp.au), ch = listenChapter(t, Infinity), cs = lp.chapters;
 	if (by < 0) listenGo(t - ch.start > 3 || ch.i <= 0 ? ch.start : cs[ch.i - 1].start);
 	else if (cs[ch.i + 1]) listenGo(cs[ch.i + 1].start);
@@ -15147,7 +15247,7 @@ var awake = { on: read("readerAwake") !== "off", lock: null };
 function keepAwake() {
 	if (!awake || !("wakeLock" in navigator)) return;
 	var r = state.route;
-	var want = document.visibilityState === "visible" && (!$("carMode").hidden || (awake.on && !!r && (r.name === "book" || r.name === "listen")));
+	var want = document.visibilityState === "visible" && (!$("carMode").hidden || (awake.on && !!r && (r.name === "book" || r.name === "listen" || r.name === "episode")));
 	if (want && !awake.lock) {
 		awake.lock = "asking";
 		navigator.wakeLock.request("screen").then(function (l) {
@@ -15177,20 +15277,25 @@ document.addEventListener("visibilitychange", keepAwake);
 	$("lpLogClear").addEventListener("click", function () { store("readerPlayerLog", null); paintLog(); });
 	$("carExit").addEventListener("click", function () { carMode(false); });
 	$("carPlay").addEventListener("click", function () { $("lpPlay").click(); });
-	$("carBack").addEventListener("click", function () { if (state.listen) listenGo(audioPos(state.listen.au) - 30); });
-	$("carFwd").addEventListener("click", function () { if (state.listen) listenGo(audioPos(state.listen.au) + 30); });
+	$("carBack").addEventListener("click", function () { if (state.listen) listenGo(listenAt() - 30); });
+	$("carFwd").addEventListener("click", function () { if (state.listen) listenGo(listenAt() + 30); });
 	$("carPrev").addEventListener("click", function () { chapterStep(-1); });
 	$("carNext").addEventListener("click", function () { chapterStep(1); });
 	document.addEventListener("keydown", function (e) { if (e.key === "Escape" && !$("carMode").hidden) carMode(false); });
 	$("lpPlay").addEventListener("click", function () {
 		var lp = state.listen;
 		if (!lp) return;
+		if (lp.ep) {
+			if (!player.ep || !listenIs(player.ep) || !audio.src) { primeAudio(); return playEpisode(lp.ep, true).catch(fail); }
+			if (audio.paused) audio.play().catch(playFailed); else audio.pause();
+			return;
+		}
 		if (!playingBook(lp.au) || (audio.paused && readAhead(lp.au))) return listenTo(lp.au);
 		if (!audio.src) return playEpisode(player.ep, true).catch(fail);
 		if (audio.paused) audio.play().catch(playFailed); else audio.pause();
 	});
-	$("lpBack").addEventListener("click", function () { if (state.listen) listenGo(audioPos(state.listen.au) - 15); });
-	$("lpFwd").addEventListener("click", function () { if (state.listen) listenGo(audioPos(state.listen.au) + 30); });
+	$("lpBack").addEventListener("click", function () { if (state.listen) listenGo(listenAt() - 15); });
+	$("lpFwd").addEventListener("click", function () { if (state.listen) listenGo(listenAt() + 30); });
 	$("lpPrev").addEventListener("click", function () { chapterStep(-1); });
 	$("lpNext").addEventListener("click", function () { chapterStep(1); });
 	$("lpRate").addEventListener("click", function () { $("pRate").click(); });
@@ -15209,8 +15314,7 @@ document.addEventListener("visibilitychange", keepAwake);
 		if (e.target === dlg && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) dlg.close();
 	});
 	var at = function (v) {
-		var lp = state.listen, here = listenHere();
-		var ch = listenChapter(audioPos(lp.au), here ? player.ab.total : lp.au.duration || 0);
+		var ch = listenChapter(listenAt(), listenTotal());
 		return { ch: ch, t: ch.start + v / 1000 * (ch.end - ch.start) };
 	};
 	$("lpSeek").addEventListener("input", function () {
@@ -15272,7 +15376,7 @@ function playMark(m) {
 }
 async function addMark() {
 	var lp = state.listen;
-	if (!lp) return;
+	if (!lp || !lp.au) return;
 	var t = Math.floor(audioPos(lp.au) * 10) / 10;
 	try {
 		var d = await apiJSON("/api/books/" + lp.au.id + "/marks", { method: "POST", json: { t: t } });
@@ -16791,7 +16895,7 @@ function openBookCtx(b, x, y) {
 	ctxBook = b;
 	menu.textContent = "";
 	if (!isAudiobook(b)) item("Read", function () { location.hash = "#/book/" + b.id; });
-	if (b.audio || isAudiobook(b)) item(listenLabel(audioOf(b)), function () { listenTo(audioOf(b)); });
+	if (b.audio || isAudiobook(b)) item(listenLabel(audioOf(b)), function () { listenOpen(audioOf(b)); });
 	item("Record", function () { location.hash = "#/record/" + b.id; });
 	if (!off) {
 		item("Edit details", function () { openDetails(b); });
