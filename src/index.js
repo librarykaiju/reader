@@ -10296,7 +10296,7 @@ const PAGE = String.raw`<!doctype html>
 			<button id="epAddGo" class="btn primary" type="submit">Search</button>
 		</form>
 		<div id="epBrowse" class="epbrowse">
-			<label for="epGenre">Or browse Apple's top shows by topic</label>
+			<label for="epGenre">Or browse top shows by topic</label>
 			<select id="epGenre"><option value="">Choose a topic…</option></select>
 		</div>
 		<div id="epAddStatus" class="status" role="status" hidden></div>
@@ -13636,12 +13636,12 @@ async function epBrowse(g) {
 		var entries = (d.feed && d.feed.entry) || [];
 		if (!Array.isArray(entries)) entries = [entries];
 		var ids = entries.map(function (e) { return e.id && e.id.attributes && e.id.attributes["im:id"]; }).filter(Boolean);
-		if (!ids.length) return epAddStatus("Apple has no chart for " + name + " right now.");
+		if (!ids.length) return epAddStatus("No top shows for " + name + " right now.");
 		var res = await itunes("lookup?entity=podcast&id=" + ids.join(",")), by = {};
 		res.forEach(function (x) { by[String(x.collectionId)] = x; });
 		if ($("epGenre").value !== g) return;
 		var list = ids.map(function (id) { return by[id]; }).filter(function (x) { return x && x.feedUrl; });
-		epAddStatus(list.length ? "Apple Podcasts' top shows in " + name + ":" : "Couldn't get those shows' feeds from Apple. Try again in a minute.");
+		epAddStatus(list.length ? "" : "Couldn't get those shows' feeds. Try again in a minute.");
 		list.forEach(function (x) { $("epFound").append(foundRow(x)); });
 	} catch (err) {
 		if (err.message !== UNAUTH) epAddStatus("Couldn't load the chart: " + err.message, true);
