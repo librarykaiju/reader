@@ -9919,6 +9919,22 @@ const PAGE = String.raw`<!doctype html>
 	.upnext li > button { width: auto; flex: none; min-width: 40px; min-height: 44px; padding: 8px 10px; justify-content: center; font-size: 17px; }
 	.upnext li > button:first-child { flex: 1; min-width: 0; display: block; padding: 9px 14px; font-size: 15px; }
 	.upnext li > button:disabled { opacity: .3; cursor: default; }
+	/* The Podcasts (and Videos) page's tabs: Subscribed, Browse, Up next, Downloaded. */
+	.eptabs { display: flex; gap: 4px; margin: 4px 0 12px; padding: 3px; border-radius: 10px; background: var(--sel); font: 600 14px/1.2 var(--sans); }
+	.eptabs a { flex: 1; text-align: center; padding: 8px 4px; border-radius: 8px; color: var(--muted); text-decoration: none; white-space: nowrap; }
+	.eptabs a[aria-current=page] { background: var(--card); color: var(--accent); box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+	.eptabs .n { font-weight: 400; }
+	/* Browse: the shows found, as a grid of covers. */
+	.found.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 20px 16px; margin-top: 14px; }
+	.found.grid li { display: flex; flex-direction: column; align-items: stretch; gap: 3px; padding: 0; border: 0; min-width: 0; }
+	.found.grid .showart { position: relative; aspect-ratio: 1; border-radius: 10px; overflow: hidden; background: var(--sel); box-shadow: 0 1px 3px rgba(0,0,0,.15); }
+	.found.grid .showart img, .found.grid .showart .gen { width: 100%; height: 100%; object-fit: cover; border-radius: 0; display: block; }
+	.found.grid .ct { font-weight: 600; font-size: 14px; line-height: 1.25; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+	.found.grid .ca { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+	.found.grid .btn { position: absolute; right: 8px; bottom: 8px; box-shadow: 0 1px 4px rgba(0,0,0,.3); }
+	.found.grid .btn:disabled { opacity: 1; background: var(--card); color: var(--accent); }
+	.found.grid .showart a { display: block; width: 100%; height: 100%; }
+	@media (max-width: 520px) { .found.grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 12px; } }
 	.epbrowse { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 10px 0 0; font: 14px/1.4 var(--sans); color: var(--muted); }
 	.epbrowse select { flex: 1 1 12em; font: inherit; font-size: 16px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg, inherit); }
 	/* An episode's transcript: tap a line to play from there; the line playing is tinted. */
@@ -10247,10 +10263,14 @@ const PAGE = String.raw`<!doctype html>
 			<button id="epAllRead" class="btn ghost small" type="button" hidden>Mark all read</button>
 			<button id="epOrder" class="btn ghost small" type="button" aria-pressed="false" hidden>Oldest first</button>
 			<button id="epHidePlayed" class="btn ghost small" type="button" aria-pressed="false" hidden>Hide played</button>
-			<button id="epQueueBtn" class="btn ghost small" type="button" aria-pressed="false">Up next</button>
-			<button id="epFilter" class="btn ghost small" type="button" aria-pressed="false">Downloaded</button>
 		</div>
 	</div>
+	<nav id="epTabs" class="eptabs" aria-label="Podcasts">
+		<a data-tab="subscribed" href="#/podcasts">Subscribed</a>
+		<a data-tab="browse" href="#/podcasts?tab=browse">Browse</a>
+		<a data-tab="queue" href="#/podcasts?tab=queue">Up next</a>
+		<a data-tab="downloaded" href="#/podcasts?tab=downloaded">Downloaded</a>
+	</nav>
 	<form id="epSearchForm" class="search" role="search">
 		<label class="vh" for="epSearch">Search episodes</label>
 		<input id="epSearch" type="search" placeholder="Search episodes" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
@@ -10266,7 +10286,7 @@ const PAGE = String.raw`<!doctype html>
 			<select id="epGenre"><option value="">Choose a topic…</option></select>
 		</div>
 		<div id="epAddStatus" class="status" role="status" hidden></div>
-		<ul id="epFound" class="found"></ul>
+		<ul id="epFound" class="found grid"></ul>
 	</div>
 	<p id="epNote" class="hint" hidden></p>
 	<ul id="shows" class="shows" hidden></ul>
@@ -10675,7 +10695,7 @@ var UNAUTH = "Unauthorized";
 var state = {
 	route: null, prev: null, fromList: false, lastList: "#/unread",
 	view: "unread", feed: null, tag: null,
-	episodes: [], epNext: null, epOffline: false, epDownloadedOnly: false, epQueueOnly: false, epOldest: read("readerEpOrder") === "oldest", epHidePlayed: read("readerHidePlayed") === "1", epKind: "podcasts", epFeed: null, itemEp: null, fromPodcasts: false,
+	episodes: [], epNext: null, epOffline: false, epDownloadedOnly: false, epQueueOnly: false, epBrowse: false, epTab: "subscribed", epOldest: read("readerEpOrder") === "oldest", epHidePlayed: read("readerHidePlayed") === "1", epKind: "podcasts", epFeed: null, itemEp: null, fromPodcasts: false,
 	feeds: [], tags: [], books: null, bookTags: readJSON("readerBookTags") || [], libTag: null, libTags: [], libSearch: "", libSort: read("readerBookSort") || "recent", libFormat: read("readerBookFormat") || "", libScroll: 0, record: null, libView: read("readerBookView") === "covers" ? "covers" : "list",
 	items: [], next: null, listKey: "", listScroll: 0, stale: true,
 	refreshing: false, errors: {}, editFeeds: false, editBooks: false, libSel: {}, item: null
@@ -12364,6 +12384,8 @@ function parseHash() {
 	return {
 		name: parts[0] || "unread", id: num(parts[1]),
 		feed: num(params.get("feed")), tag: num(params.get("tag")), series: params.get("series"),
+		// Podcasts and Videos: which tab (Subscribed when left out).
+		tab: params.get("tab"),
 		// A search of the feeds' items, or of the episodes or videos.
 		q: (params.get("q") || "").trim() || null,
 		// The Library takes several: ?tag=3,7 is books with both.
@@ -13404,26 +13426,58 @@ function epStatus(ep) {
 // episodes in the corner; a show opens its own episodes
 // (#/podcasts?feed=<id>). What's downloaded stays one list, newest first
 // unless Oldest first is on (it is for a show's list and a search too).
-function galleryOn() { return state.epFeed == null && !state.epDownloadedOnly && !state.epQueueOnly && !state.epQ; }
+// The tabs atop the page (#/podcasts?tab=...): Subscribed (the gallery),
+// Browse (find new shows: Apple's directory and top charts, as covers), Up
+// next (the queue) and Downloaded. Videos has Subscribed and Downloaded, and
+// + Add for a channel's link. Inside a show, or a search, there are no tabs.
+var EP_TABS = { podcasts: ["subscribed", "browse", "queue", "downloaded"], videos: ["subscribed", "downloaded"] };
+function galleryOn() { return state.epFeed == null && !state.epDownloadedOnly && !state.epQueueOnly && !state.epBrowse && !state.epQ; }
+// The page's address for this tab (and show), for links and the search box.
+function epHash(tab, feed) {
+	var ps = [];
+	if (feed != null) ps.push("feed=" + feed);
+	if (tab && tab !== "subscribed") ps.push("tab=" + tab);
+	return "#/" + state.epKind + (ps.length ? "?" + ps.join("&") : "");
+}
 async function showPodcasts(r) {
 	var back = state.prev && state.prev.name === "item";
-	var changed = !sameId(state.epFeed, r.feed) || state.epKind !== r.name || (state.epQ || null) !== r.q;
+	var tab = EP_TABS[r.name].indexOf(r.tab) >= 0 ? r.tab : "subscribed";
+	// Inside a show: its episodes (Downloaded still narrows them to the device's).
+	if (r.feed != null && tab !== "downloaded") tab = "subscribed";
+	if (r.q && (tab === "browse" || tab === "queue")) tab = "subscribed";
+	var changed = !sameId(state.epFeed, r.feed) || state.epKind !== r.name || (state.epQ || null) !== r.q || state.epTab !== tab;
 	if (changed) state.episodes = [];
-	if (state.epKind !== r.name) { openEpAdd(false); $("epFound").textContent = ""; epAddStatus(""); $("epAddUrl").value = ""; }
+	if (state.epKind !== r.name) { openEpAdd(false); $("epFound").textContent = ""; epAddStatus(""); $("epAddUrl").value = ""; $("epGenre").value = ""; }
 	state.epKind = r.name;
 	state.epFeed = r.feed;
 	state.epQ = r.q;
+	state.epTab = tab;
+	state.epDownloadedOnly = tab === "downloaded";
+	state.epQueueOnly = tab === "queue";
+	state.epBrowse = tab === "browse";
 	$("epSearch").placeholder = r.name === "videos" ? "Search videos" : "Search episodes";
 	paintSearch($("epSearch"), r.q);
 	showView("podcasts");
 	renderTabs(r.name);
 	renderEpHead();
 	if (!(back && !changed)) window.scrollTo(0, 0);
+	if (state.epBrowse) return showBrowse();
 	if (galleryOn()) return await loadShows();
 	if (back && !changed && state.episodes.length) { renderEpisodes(); return; }
 	await loadEpisodes(false);
 }
-function reloadPodcasts() { return galleryOn() ? loadShows() : loadEpisodes(false); }
+function reloadPodcasts() { return state.epBrowse ? Promise.resolve(showBrowse()) : galleryOn() ? loadShows() : loadEpisodes(false); }
+// Browse: the directory's search and the topic charts, open on the page,
+// starting with the top shows in all topics.
+function showBrowse() {
+	["shows", "episodes", "epMore", "epEmpty", "epNote"].forEach(function (id) { show($(id), false); });
+	openEpAdd(true, true);
+	if (!$("epGenre").value && !$("epFound").children.length && !$("epAddUrl").value) {
+		$("epGenre").value = "all";
+		epBrowse("all").catch(fail);
+	}
+	paintEpFilter();
+}
 // The show being viewed, if one is.
 function epShow() {
 	return state.epFeed == null ? null : state.feeds.filter(function (f) { return f.id === state.epFeed; })[0] || null;
@@ -13435,16 +13489,19 @@ function showStats(f) {
 }
 function renderEpHead() {
 	var f = epShow(), name = f ? f.title : MEDIA_TABS[state.epKind];
-	$("epHead").textContent = state.epQueueOnly && !state.epQ ? "Up next" : state.epQ ? "“" + state.epQ + "”" + (f ? " · " + f.title : "") : name;
+	$("epHead").textContent = state.epQ ? "“" + state.epQ + "”" + (f ? " · " + f.title : "") : name;
 	document.title = name + " — Reader";
 	var up = $("epUp");
 	// Searching inside a show goes up to the show; otherwise, to the gallery.
 	up.textContent = "‹ " + (f && state.epQ ? f.title : MEDIA_TABS[state.epKind]);
-	up.href = "#/" + state.epKind + (f && state.epQ ? "?feed=" + f.id : "");
+	up.href = f && state.epQ ? epHash(null, f.id) : epHash(state.epTab === "downloaded" ? "downloaded" : null);
 	show(up, state.epFeed != null || !!state.epQ);
 	show($("epAllRead"), !!f && showStats(f).unread > 0);
-	show($("epAdd"), galleryOn());
-	if (!galleryOn()) openEpAdd(false);
+	// Videos keep + Add (a channel's link); Podcasts find shows under Browse.
+	show($("epAdd"), galleryOn() && state.epKind === "videos");
+	if (!state.epBrowse && !(galleryOn() && state.epKind === "videos" && !$("epAddBox").hidden)) openEpAdd(false);
+	// The episode search box is for episodes: not on Browse or Up next.
+	show($("epSearchForm"), !state.epBrowse && !state.epQueueOnly);
 	paintEpFilter();
 }
 // Shows the gallery from the feeds already here at once, then again with
@@ -13490,7 +13547,7 @@ function renderShows() {
 	show($("epMore"), false);
 	$("epEmpty").textContent = state.epOffline ? "You're offline."
 		: videos ? "No videos yet. Add a YouTube channel, or another video feed, to get started."
-		: "No podcasts yet. Add a podcast's feed to get started.";
+		: "No podcasts yet. Find some under Browse, or paste a feed link there.";
 	show($("epEmpty"), !ul.children.length);
 	$("epNote").textContent = "You're offline. The counts are from when you were last online.";
 	show($("epNote"), state.epOffline && !!ul.children.length && !isNetDown());
@@ -13502,7 +13559,7 @@ function renderShows() {
 // no search without an API key.
 var ITUNES = "https://itunes.apple.com/";
 function looksLikeLink(v) { return /^(https?:\/\/|www\.)|^[\w-]+(\.[\w-]+)+(\/|$)/i.test(v) || /^@[\w.-]+$/.test(v); }
-function openEpAdd(on) {
+function openEpAdd(on, noFocus) {
 	show($("epAddBox"), on);
 	$("epAdd").setAttribute("aria-expanded", String(on));
 	$("epAdd").classList.toggle("on", on);
@@ -13511,7 +13568,7 @@ function openEpAdd(on) {
 	$("epAddUrl").placeholder = videos ? "Paste a YouTube channel link or @handle" : "Search podcasts, or paste a feed link";
 	show($("epBrowse"), !videos);
 	paintEpAddGo();
-	$("epAddUrl").focus();
+	if (!noFocus) $("epAddUrl").focus();
 }
 function paintEpAddGo() {
 	var v = $("epAddUrl").value.trim();
@@ -13612,21 +13669,28 @@ async function epLink(v) {
 	}
 	return v;
 }
+// A show found (a search or a chart), as a cover with its name under it and
+// Add on the cover; one already followed says so and opens it.
 function foundRow(x) {
-	var li = h("li"), info = h("div", "fi"), b = h("button", "btn small", "Add");
+	var li = h("li"), art = h("div", "showart"), b = h("button", "btn small primary", "+ Add");
+	var name = x.collectionName || x.trackName || x.feedUrl;
 	var f = state.feeds.filter(function (y) { return y.feed_url === x.feedUrl; })[0];
-	if (x.artworkUrl100) {
-		var img = h("img");
-		img.alt = "";
-		img.loading = "lazy";
-		img.src = x.artworkUrl100.replace(/^http:/, "https:");
-		li.append(img);
-	} else li.append(h("span", "noart"));
-	info.append(h("span", "ft", x.collectionName || x.trackName || x.feedUrl), h("span", "fa", x.artistName || ""));
+	var pic = x.artworkUrl600 || x.artworkUrl100;
+	showArt(art, { title: name, image_url: pic || null }, false);
+	if (f) {
+		var go = h("a");
+		go.href = epHash(null, f.id);
+		go.setAttribute("aria-label", "Open " + name);
+		go.append.apply(go, [].slice.call(art.childNodes));
+		art.append(go);
+		b.textContent = "✓ Added";
+		b.disabled = true;
+	}
 	b.type = "button";
-	if (f) { b.textContent = "Added"; b.disabled = true; }
+	b.setAttribute("aria-label", (f ? "Added: " : "Add ") + name);
 	b.addEventListener("click", function () { epFollow(x.feedUrl, b); });
-	li.append(info, b);
+	art.append(b);
+	li.append(art, h("span", "ct", name), h("span", "ca", x.artistName || ""));
 	return li;
 }
 async function epFollow(link, btn) {
@@ -13641,9 +13705,9 @@ async function epFollow(link, btn) {
 		var where = mine.videos > 0 && state.epKind !== "videos" ? " It's under Videos." : mine.episodes > 0 && state.epKind !== "podcasts" ? " It's under Podcasts."
 			: !mine.episodes && !mine.videos ? " It has no episodes or videos, so it's with the news feeds." : "";
 		epAddStatus((x.data.existing ? "Already following " : "Added ") + feed.title + "." + where);
-		if (btn) btn.textContent = "Added";
+		if (btn) btn.textContent = "✓ Added";
 		else $("epAddUrl").value = "";
-		renderShows();
+		if (galleryOn()) renderShows(); else paintEpTabs();
 	} catch (err) {
 		if (btn) btn.disabled = false;
 		if (err.message !== UNAUTH) epAddStatus("Couldn't add that: " + err.message, true);
@@ -13757,16 +13821,30 @@ function renderEpisodes() {
 // Up next, which is in the order you put it.
 function hidingPlayed() { return !!state.epHidePlayed && !state.epQueueOnly; }
 function paintEpFilter() {
-	[["epFilter", state.epDownloadedOnly], ["epQueueBtn", state.epQueueOnly], ["epOrder", state.epOldest], ["epHidePlayed", state.epHidePlayed]].forEach(function (x) {
+	[["epOrder", state.epOldest], ["epHidePlayed", state.epHidePlayed]].forEach(function (x) {
 		$(x[0]).setAttribute("aria-pressed", String(!!x[1]));
 		$(x[0]).classList.toggle("on", !!x[1]);
 	});
-	$("epQueueBtn").textContent = "Up next" + (queue.length ? " (" + queue.length + ")" : "");
-	show($("epQueueBtn"), state.epKind === "podcasts");
+	paintEpTabs();
 	// Oldest first is for a list of episodes (a show, a search, Downloaded),
 	// not the gallery or Up next, which is in the order you put it.
-	show($("epOrder"), !galleryOn() && !state.epQueueOnly);
-	show($("epHidePlayed"), !galleryOn() && !state.epQueueOnly);
+	show($("epOrder"), !galleryOn() && !state.epQueueOnly && !state.epBrowse);
+	show($("epHidePlayed"), !galleryOn() && !state.epQueueOnly && !state.epBrowse);
+}
+function paintEpTabs() {
+	var nav = $("epTabs"), tabs = EP_TABS[state.epKind] || EP_TABS.podcasts;
+	show(nav, state.epFeed == null && !state.epQ);
+	nav.querySelectorAll("a").forEach(function (a) {
+		var t = a.dataset.tab, on = t === state.epTab;
+		show(a, tabs.indexOf(t) >= 0);
+		a.href = epHash(t);
+		if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+		if (t === "subscribed") a.textContent = state.epKind === "videos" ? "Channels" : "Subscribed";
+		if (t === "queue") {
+			a.textContent = "Up next";
+			if (queue.length) a.append(" ", h("span", "n", "(" + queue.length + ")"));
+		}
+	});
 }
 // The start of the show notes under the title, two lines until tapped.
 function notesButton(text) {
@@ -14928,20 +15006,6 @@ function smartRewind() {
 		else if (audio.duration) audio.currentTime = this.value / 1000 * audio.duration;
 	});
 	$("epMore").addEventListener("click", function () { loadEpisodes(true).catch(fail); });
-	$("epFilter").addEventListener("click", function () {
-		state.epDownloadedOnly = !state.epDownloadedOnly;
-		state.epQueueOnly = false;
-		state.episodes = [];
-		renderEpHead();
-		reloadPodcasts().catch(fail);
-	});
-	$("epQueueBtn").addEventListener("click", function () {
-		state.epQueueOnly = !state.epQueueOnly;
-		state.epDownloadedOnly = false;
-		state.episodes = [];
-		renderEpHead();
-		reloadPodcasts().catch(fail);
-	});
 	$("epHidePlayed").addEventListener("click", function () {
 		state.epHidePlayed = !state.epHidePlayed;
 		store("readerHidePlayed", state.epHidePlayed ? "1" : null);
@@ -20850,7 +20914,7 @@ wireSearch($("itemSearch"), function (q) {
 	var v = state.view === "top" || (q && !state.q) ? "all" : state.view;
 	return addQ(listHash(v, v === "top" ? null : state.feed, state.tag), q);
 });
-wireSearch($("epSearch"), function (q) { return addQ("#/" + state.epKind + (state.epFeed != null ? "?feed=" + state.epFeed : ""), q); });
+wireSearch($("epSearch"), function (q) { return addQ(epHash(state.epTab === "downloaded" ? "downloaded" : null, state.epFeed), q); });
 $("markAll").addEventListener("click", async function () {
 	var body = state.feed != null ? { feed: state.feed } : state.tag != null ? { tag: state.tag } : {};
 	try {
