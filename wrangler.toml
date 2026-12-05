@@ -59,6 +59,8 @@ binding = "AI"
 #                         for a read-only user there (docs/setup.md, "Audiobooks")
 #   CF_ACCESS_CLIENT_ID, CF_ACCESS_CLIENT_SECRET -- the Cloudflare Access service
 #                         token in front of ABS_URL
+#   ADS_TOKEN -- optional; the ad finder's token (adfinder/, docs/setup.md Part 9),
+#                which opens /api/ads/ and nothing else
 #
 # Dev only (put it in .dev.vars, never in production):
 #   ALLOW_PRIVATE_FETCH = "1"  -- lets /api/fetch reach localhost/private IPs

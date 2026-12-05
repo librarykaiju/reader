@@ -194,6 +194,7 @@ npx wrangler d1 execute reader --remote --file migrations/0024_fewer_reads.sql
 npx wrangler d1 execute reader --remote --file migrations/0025_feed_dates.sql
 npx wrangler d1 execute reader --remote --file migrations/0026_saved_articles.sql
 npx wrangler d1 execute reader --remote --file migrations/0027_podcast_extras.sql
+npx wrangler d1 execute reader --remote --file migrations/0028_ad_skip.sql
 npx wrangler deploy
 ```
 
@@ -251,6 +252,7 @@ An icon added before Reader had a web manifest (October 2026) can send a tap on 
 - **Speed per show:** the speed button sets the speed for the show playing, and its episodes play at that speed from then on; a show you haven't set plays at the speed audiobooks use. It's kept on each device.
 - **Chapters** (update with migration 0027): an episode whose feed has chapters (`<podcast:chapters>`, which many shows publish) gets them on the player page as audiobooks do: the chapter's name above the slider (tap for the list), the slider across the chapter, **Chapters**, and the list under the controls. Previous and next still step through Up next. A downloaded episode keeps its chapters offline once they've been shown.
 - **Transcript** (migration 0027): for a show whose feed has transcripts (`<podcast:transcript>`), the player page's **Transcript** tab shows it. A timed one (WebVTT, SRT or JSON) tints the line playing and keeps it in view (unless you've just scrolled), with speakers' names where the file has them, and a tap on a line plays from there. HTML or plain text ones are just the text.
+- **Skip ads** (migration 0028; needs the ad finder at home, Part 9): on a show's page, **Skip ads** turns it on for that show. Each new episode (from the last two weeks, not yet played) then goes to the ad finder, which takes a few minutes per episode. Once it's done, the episode plays from the copy the finder checked (so the ads are where it found them, even on shows that put different ads in each download), and the player jumps over each ad break with a toast that has **Undo** to hear it. Skipping back into a break from after it lands as far back before the break instead, so back 15 still works. On the player page, **⋯** shows **Find ads** for any episode (it goes first in line), **Finding ads…** while it waits, and once found **Skipping ads · 3 breaks**, which turns skipping off and on for every episode on that device. An episode the finder has checked also gets a **Transcript** tab, from its Whisper transcript. A download (or auto-download) of a checked episode is made from that copy; auto-download waits up to 12 hours for the finder on a Skip ads show. The copies are kept in the R2 bucket and cleared away 45 days after they're made, or 3 days after the episode's been played.
 - **Bookmark** (migration 0027) works on episodes as on audiobooks: it marks the place playing, with **Add note** on the toast, and ✎ turns one into a clip of the last 15, 30 or 60 seconds. They sync across devices.
 - **Skip silence** on the player page plays the quiet stretches of an episode at three times the speed (four at most) until the sound comes back, and the button counts the minutes it saved. Like **Voice**, it sends the episode through the Worker (`/media`) when it streams from the show's own site. It only works while Reader is in front: a phone slows a page down once the screen locks, so with the screen off it plays normally. It stays set on that device.
 - **New-episode notifications** (optional): set the secret `NTFY_TOPIC` (Worker → **Settings** → **Variables and Secrets**, type Secret) to a topic name you make up, long and random since anyone who knows it can read it, and subscribe to that topic in the free **ntfy** app (or set it to a whole `https://` address on your own ntfy server). Every 30 minutes the Worker reads each podcast's feed and sends a notification for each episode it hasn't seen that came out in the last three days. The first check of a show only notes what's there. Set `APP_URL` (a plain variable) to Reader's address, such as `https://reader.example.com`, and tapping a notification opens the show. It checks up to 30 shows each half hour, taking turns if you have more. The episode itself shows up in Reader the next time Reader refreshes its feeds.
@@ -446,6 +448,33 @@ How they behave:
 - Its cover is its own first page, not the folder's cover.
 - A folder with just one comic is one book, titled and covered the way ABS has it.
 - CBR is left out, as for ebooks: convert it to CBZ (same pages, a different archive).
+
+## Part 9: Ad skipping (the ad finder at home)
+
+The ad finder is a small container on Archive (`adfinder/` in this repo). It asks Reader for episodes to check, downloads each one, makes the copy that will play (a mono MP3 under 95 MB, so 128 kbps for most and lower for episodes over about 1¾ hours), transcribes it with Whisper on Archive's CPU, asks the model on Cerebro (Ollama, `qwen3:8b`) which lines are ads, and sends the copy, the breaks and the transcript back to Reader. Only the copy and the results leave home, and only to Reader. When Cerebro is off it waits and tries again every 10 minutes; an episode it took and never finished goes back in line after 3 hours.
+
+1. Run migration 0028 (Updating, above) and deploy.
+2. Make the finder's token and give it to the Worker: `openssl rand -hex 32`, then `npx wrangler secret put ADS_TOKEN` and paste it. It opens `/api/ads/` and nothing else.
+3. On Archive: copy `adfinder/Dockerfile`, `adfinder/adfinder.py` and `adfinder/compose.yaml` into `/mnt/user/appdata/adfinder/`, and put `ADS_TOKEN=<the token>` in `/mnt/user/appdata/adfinder/.env`.
+4. Docker tab → **Add New Stack**, name `adfinder`, then **Edit Stack → Compose File** and paste `compose.yaml`; in the stack's settings set its folder to `/mnt/user/appdata/adfinder` so `build: .` finds the Dockerfile. **Compose Up**. (Or in the Unraid terminal: `cd /mnt/user/appdata/adfinder && docker compose up -d --build`.)
+5. Check it: `docker logs -f adfinder` shows `ad finder: https://reader.brandonj.ink, model qwen3:8b ...`, then each episode as it goes. The first one downloads Whisper's model (about 150 MB for `base.en`) into `/mnt/user/appdata/adfinder/models`.
+6. In Reader, turn on **Skip ads** for a show, or **⋯ → Find ads** on an episode.
+
+Settings (in `compose.yaml`): `WHISPER_MODEL` (`base.en` is quick and good enough to find ads; `small.en` is better and about three times slower), `WHISPER_THREADS` and `cpus` (how much of the CPU it takes), `OLLAMA_URL` and `OLLAMA_MODEL`. It runs one episode at a time, about 5 to 10 minutes for an hour on 3 cores with `base.en`.
+
+If an episode says **Find ads again**, the finder failed on it; `docker logs adfinder` says why (Reader keeps the reason in `items.ad_note`). If it skips something that wasn't an ad, **Undo** plays it, and **⋯ → Skipping ads** turns skipping off.
+
+### Video transcripts into wr1t3r
+
+The same container also turns videos you pick in MeTube into transcript notes in wr1t3r, under `content/docs/transcripts`. This part doesn't touch Reader and doesn't need Cerebro. Each note is named with the day and the video's title, has the title, link and channel at the top, and splits the transcript into paragraphs that each start with a time link back into the video. The finder deletes the video once the note is saved. One that fails goes to `failed/` in the folder, with a `.error.txt` beside it saying why.
+
+1. In wr1t3r, make its token and give it to wr1t3r's Worker: `openssl rand -hex 32`, then `npx wrangler secret put TRANSCRIPTS_TOKEN` in the wr1t3r repo. It can only create new notes in `content/docs/transcripts`.
+2. Put `TRANSCRIPTS_TOKEN=<the token>` in `/mnt/user/appdata/adfinder/.env` too.
+3. In the media stack, add a destination to MeTube's volumes: `- /mnt/user/data/transcripts-inbox:/downloads/Transcripts`, then **Compose Up** the media stack. `compose.yaml` here mounts the same host folder into the finder as `/transcripts`.
+4. **Compose Up** the adfinder stack again so it picks up the new settings and folder.
+5. In MeTube, add a video with the **Audio** format (smaller, and all Whisper needs) and the **Transcripts** folder. A couple of minutes after it finishes downloading, `docker logs adfinder` shows `video: <channel>: <title>`, then `saved to wr1t3r as ...`.
+
+MeTube doesn't put the video's address in the file name, so the finder looks it up by title and channel. To have it always exact, add `"writeinfojson": true` to MeTube's `YTDL_OPTIONS`; the finder reads the `.info.json` beside the file and deletes it with the video. Settings: `TRANSCRIPT_MODEL` (`small.en`; `medium.en` is better and slower) and `TRANSCRIPTS_FOLDER`.
 
 ## If something goes wrong
 
