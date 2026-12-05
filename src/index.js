@@ -31,6 +31,10 @@
 //                        read-only user there: its audiobooks join the family library (see "Audiobooks")
 //   CF_ACCESS_CLIENT_ID, CF_ACCESS_CLIENT_SECRET
 //                        secrets, optional; the Cloudflare Access service token in front of ABS_URL
+//   NTFY_TOPIC           secret, optional; an ntfy topic (or a whole https:// address on your own ntfy server):
+//                        every 30 minutes the Worker looks at each podcast's feed and sends a notification
+//                        there for each new episode (see "New-episode notifications")
+//   APP_URL              optional; Reader's address (https://reader.example.com), so a notification opens the show
 //   ALLOW_PRIVATE_FETCH  dev only: "1" lets /api/fetch reach localhost and
 //                        private IPs, for local test fixtures. Never in production.
 //
@@ -62,6 +66,7 @@
 //   DELETE /api/feeds/:id          also deletes its items
 //   GET    /api/items?view=unread|saved|all|podcasts|videos&feed=&tag=&before=&limit=
 //                                  newest first -> {"items", "next"} (tag=0: untagged feeds);
+//                                  order=oldest (not Unread or All): oldest first, and the cursor goes in after=
 //                                  Unread and All list a story once, with its other items in related
 //                                  (view=top&tag=: the stories the most feeds covered in the last day, most first,
 //                                  each its lead article with sources (how many feeds) and the other feeds' articles
@@ -72,6 +77,10 @@
 //   POST   /api/items/:id/article  {markdown} -> {"path", "open", "existed"}: saves the article as a note in wr1t3r
 //                                  and keeps only its row here (see "Saved articles in wr1t3r"); 501 when not set up
 //   PATCH  /api/items/:id          {read?, saved?, content?, media_pos?, media_len?} (read covers its whole story)
+//   GET/POST /api/items/:id/marks  a podcast episode's bookmarks and clips, {t, end_t?, note?} (migration 0027)
+//   PATCH/DELETE /api/itemmarks/:id {note?, t?, end_t?}
+//   GET    /api/queue              -> {"ids", "at", "items"}: Up next, the podcast queue, with its episodes
+//   PUT    /api/queue              {ids, at} (at: when it changed; an older change than the one kept is ignored)
 //   POST   /api/items/mark-read    {feed?, tag?} or {ids: [...]} (ids: those items and their stories,
 //                                  as the list marks rows read on scroll)
 //   GET    /api/items/:id/coverage -> {"sources", "digest", "new_sources", "enabled"}: the article and its best
@@ -300,8 +309,10 @@ export default {
 	},
 
 	// Every 30 minutes (wrangler.toml): new and changed audiobooks and ebooks from Audiobookshelf.
+	// And, with NTFY_TOPIC set, a notification for each new podcast episode.
 	async scheduled(event, env, ctx) {
 		if (absOn(env)) ctx.waitUntil(absCron(env).catch((err) => console.warn("audiobooks", err)));
+		if ((env.NTFY_TOPIC || "").trim()) ctx.waitUntil(episodeAlerts(env).catch((err) => console.warn("episode alerts", err)));
 	},
 };
 
@@ -374,6 +385,19 @@ async function api(request, env, url) {
 	if (brief && m === "POST") return newsBrief(request, env, toId(brief[1]));
 	const art = p.match(/^\/api\/items\/(\d+)\/article$/);
 	if (art && m === "POST") return saveArticle(request, env, toId(art[1]));
+	const imarks = p.match(/^\/api\/items\/(\d+)\/marks$/);
+	if (imarks) {
+		if (m === "GET") return listItemMarks(env, toId(imarks[1]));
+		if (m === "POST") return addItemMark(request, env, toId(imarks[1]));
+	}
+	if ((id = matchId(p, "/api/itemmarks/"))) {
+		if (m === "PATCH") return updateItemMark(request, env, id);
+		if (m === "DELETE") return deleteItemMark(env, id);
+	}
+	if (p === "/api/queue") {
+		if (m === "GET") return getQueue(env);
+		if (m === "PUT") return putQueue(request, env);
+	}
 	if ((id = matchId(p, "/api/items/"))) {
 		if (m === "GET") return getItem(env, id);
 		if (m === "PATCH") return updateItem(request, env, id);
@@ -858,6 +882,7 @@ async function deleteFeed(env, id) {
 const ITEM_LIST_COLUMNS = `i.id, i.feed_id, f.title AS feed_title, i.title, i.link, i.author,
 	i.published_at, i.created_at, i.read, i.saved, i.content IS NOT NULL AS has_content, i.article_path,
 	i.media_url, i.media_type, i.media_pos, i.media_len, f.image_url AS feed_image,
+	i.chapters_url, i.transcript_url, i.transcript_type,
 	COALESCE(i.published_at, i.created_at) AS sort_at`;
 
 async function listItems(env, url) {
@@ -879,13 +904,19 @@ async function listItems(env, url) {
 		where.push("i.feed_id IN (SELECT feed_id FROM feed_tags WHERE tag_id = ?)");
 		params.push(toId(tag));
 	}
-	// Cursor is "<sort_at>_<id>" of the last item on the previous page.
-	const before = sp.get("before");
-	if (before) {
-		const m = before.match(/^(\d+)_(\d+)$/);
-		if (!m) throw new HttpError(400, "Bad before cursor");
+	// Oldest first (a show's episodes from the start): not Unread or All,
+	// whose stories are walked newest first.
+	const oldest = sp.get("order") === "oldest";
+	if (oldest && (view === "unread" || view === "all")) throw new HttpError(400, "order=oldest isn't for Unread or All");
+	// Cursor is "<sort_at>_<id>" of the last item on the previous page:
+	// before= newest first, after= oldest first.
+	const cursor = sp.get(oldest ? "after" : "before");
+	if (cursor) {
+		const m = cursor.match(/^(\d+)_(\d+)$/);
+		if (!m) throw new HttpError(400, "Bad " + (oldest ? "after" : "before") + " cursor");
+		const cmp = oldest ? ">" : "<";
 		where.push(
-			"(COALESCE(i.published_at, i.created_at) < ? OR (COALESCE(i.published_at, i.created_at) = ? AND i.id < ?))",
+			`(COALESCE(i.published_at, i.created_at) ${cmp} ? OR (COALESCE(i.published_at, i.created_at) = ? AND i.id ${cmp} ?))`,
 		);
 		params.push(Number(m[1]), Number(m[1]), Number(m[2]));
 	}
@@ -912,7 +943,7 @@ async function listItems(env, url) {
 			`SELECT ${ITEM_LIST_COLUMNS}${media ? ", substr(i.content, 1, 6000) AS notes" : ""}${words.length ? ", i.content AS body" : ""}
 			FROM items i JOIN feeds f ON f.id = i.feed_id
 			WHERE ${where.join(" AND ")}
-			ORDER BY COALESCE(i.published_at, i.created_at) DESC, i.id DESC LIMIT ?`,
+			ORDER BY COALESCE(i.published_at, i.created_at) ${oldest ? "ASC" : "DESC"}, i.id ${oldest ? "ASC" : "DESC"} LIMIT ?`,
 		)
 			.bind(...params, limit + 1)
 			.all();
@@ -969,6 +1000,108 @@ async function listItems(env, url) {
 		for (const it of results) it.related = (byStory.get(it.story) || []).filter((r) => r.id !== it.id).map(({ story, ...r }) => r);
 	}
 	return itemPage(results, limit);
+}
+
+// ---------------------------------------------------------------------------
+// New-episode notifications
+// Feeds are read in the browser, so with the app closed nothing here knows a
+// show has a new episode. With NTFY_TOPIC set, the half-hourly cron reads
+// each podcast's feed itself (just enough of the RSS: each item's guid, title
+// and date) and sends a notification through ntfy (https://ntfy.sh, or your
+// own server) for an episode it hasn't seen: not in items, not already sent,
+// and out in the last three days (so a show reshuffling its old episodes
+// doesn't set it off). The first look at a show only notes what's there. The
+// guids it has sent or seen, the newest 60 per show, are kept in sync_state
+// as 'alerts:<feed id>'. The episode itself still arrives the usual way, the
+// next time the app refreshes its feeds.
+const ALERT_FEEDS_PER_RUN = 30;
+async function episodeAlerts(env) {
+	const { results: feeds } = await env.DB.prepare(
+		`SELECT f.id, f.title, COALESCE(f.feed_url, f.url) AS feed_url FROM feeds f
+		WHERE EXISTS (SELECT 1 FROM items i WHERE i.feed_id = f.id AND ${VIEWS.podcasts})
+		ORDER BY f.id`,
+	).all();
+	if (!feeds.length) return;
+	// More shows than one run can read (Workers allow 50 fetches a run): a
+	// different stretch of them each half hour.
+	const start = feeds.length > ALERT_FEEDS_PER_RUN ? Math.floor(Date.now() / 1800000) * ALERT_FEEDS_PER_RUN % feeds.length : 0;
+	const batch = feeds.concat(feeds).slice(start, start + Math.min(feeds.length, ALERT_FEEDS_PER_RUN));
+	const { results: kept } = await env.DB.prepare("SELECT k, v FROM sync_state WHERE k LIKE 'alerts:%'").all();
+	const seenBy = new Map(kept.map((r) => [r.k, r.v]));
+	const sends = [], saves = [];
+	await Promise.all(batch.map(async (f) => {
+		let xml;
+		try {
+			const res = await fetch(f.feed_url, { headers: { "User-Agent": "Reader (podcast check)", Accept: "application/rss+xml, application/xml, text/xml, */*" }, signal: AbortSignal.timeout(10000) });
+			if (!res.ok) return;
+			xml = (await res.text()).slice(0, 2000000);
+		} catch { return; }
+		const eps = rssEpisodes(xml).slice(0, 20);
+		if (!eps.length) return;
+		const key = "alerts:" + f.id, raw = seenBy.get(key);
+		let seen = null;
+		try { seen = raw ? JSON.parse(raw) : null; } catch { seen = null; }
+		const guids = eps.map((e) => e.guid);
+		if (!Array.isArray(seen)) {
+			saves.push([key, guids.slice(0, 60)]);
+			return;
+		}
+		const fresh = eps.filter((e) => !seen.includes(e.guid) && e.published && Date.now() - e.published < 3 * 86400000);
+		if (!fresh.length) return;
+		const { results: have } = await env.DB.prepare("SELECT guid FROM items WHERE feed_id = ? AND guid IN (SELECT value FROM json_each(?))")
+			.bind(f.id, JSON.stringify(fresh.map((e) => e.guid)))
+			.all();
+		const stored = new Set(have.map((r) => r.guid));
+		for (const e of fresh) if (!stored.has(e.guid)) sends.push({ feed: f, ep: e });
+		saves.push([key, [...new Set(guids.concat(seen))].slice(0, 60)]);
+	}));
+	for (const { feed, ep } of sends.slice(0, 10)) await ntfySend(env, feed, ep).catch((err) => console.warn("ntfy", err));
+	if (saves.length) {
+		await env.DB.batch(saves.map(([k, v]) =>
+			env.DB.prepare("INSERT INTO sync_state (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(k, JSON.stringify(v))));
+	}
+}
+// Each <item>'s guid (as the page reads it: the guid, else the link, else
+// the title), title and date, from an RSS feed's text.
+function rssEpisodes(xml) {
+	const out = [];
+	const tag = (block, name) => {
+		const m = new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)</${name}>`, "i").exec(block);
+		return m ? rssText(m[1]) : "";
+	};
+	for (const m of xml.matchAll(/<item[\s>][\s\S]*?<\/item>/gi)) {
+		const block = m[0];
+		if (!/<enclosure\b[^>]*\btype=["']audio\//i.test(block)) continue;
+		const title = tag(block, "title");
+		const guid = tag(block, "guid") || tag(block, "link") || title;
+		if (!guid) continue;
+		const when = Date.parse(tag(block, "pubDate"));
+		out.push({ guid: guid.slice(0, 2000), title: title || "New episode", published: Number.isFinite(when) ? when : 0 });
+	}
+	return out;
+}
+function rssText(s) {
+	return s.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+		.replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (m, e) => {
+			if (e[0] !== "#") return ENTITIES[e.toLowerCase()] ?? m;
+			const n = e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : Number(e.slice(1));
+			return n > 0 && n < 0x110000 ? String.fromCodePoint(n) : " ";
+		})
+		.trim();
+}
+async function ntfySend(env, feed, ep) {
+	const topic = env.NTFY_TOPIC.trim();
+	const url = /^https?:\/\//i.test(topic) ? topic : "https://ntfy.sh/" + encodeURIComponent(topic);
+	const headers = { Title: asciiHeader(feed.title || "New episode"), Tags: "headphones" };
+	const app = httpUrl(env.APP_URL);
+	if (app) headers.Click = app.replace(/\/+$/, "") + "/#/podcasts?feed=" + feed.id;
+	const res = await fetch(url, { method: "POST", headers, body: ep.title });
+	if (!res.ok) throw new Error("ntfy answered " + res.status);
+}
+// A header value has to be plain ASCII: ntfy reads RFC 2047 for the rest.
+function asciiHeader(s) {
+	s = String(s).replace(/[\r\n]+/g, " ").slice(0, 200);
+	return /^[\x20-\x7e]*$/.test(s) ? s : "=?UTF-8?B?" + btoa(String.fromCharCode(...new TextEncoder().encode(s))) + "?=";
 }
 
 // Show notes as a few hundred characters of plain text: tags dropped,
@@ -1091,14 +1224,16 @@ async function addItems(request, env) {
 	}
 
 	const insert = env.DB.prepare(
-		`INSERT OR IGNORE INTO items (feed_id, guid, title, link, author, published_at, content, media_url, media_type, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT OR IGNORE INTO items (feed_id, guid, title, link, author, published_at, content, media_url, media_type,
+			chapters_url, transcript_url, transcript_type, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	);
 	const stmts = clean
 		.slice()
 		.reverse()
 		.map((it) =>
-			insert.bind(feedId, it.guid, it.title, it.link, it.author, it.published_at, it.content, it.media_url, it.media_type, now),
+			insert.bind(feedId, it.guid, it.title, it.link, it.author, it.published_at, it.content, it.media_url, it.media_type,
+				it.chapters_url, it.transcript_url, it.transcript_type, now),
 		);
 	// Episodes stored before podcasts were a thing get their file now.
 	const media = clean.filter((it) => it.media_url).map((it) => ({ g: it.guid, u: it.media_url, t: it.media_type }));
@@ -1110,6 +1245,23 @@ async function addItems(request, env) {
 				media_type = (${find.replace("%s", "json_extract(value, '$.t')")})
 				WHERE feed_id = ?1 AND media_url IS NULL AND guid IN (SELECT json_extract(value, '$.g') FROM json_each(?2))`,
 			).bind(feedId, JSON.stringify(media)),
+		);
+	}
+	// Episodes stored before chapters and transcripts were kept (or that got
+	// them later) get them now.
+	const extras = clean.filter((it) => it.chapters_url || it.transcript_url)
+		.map((it) => ({ g: it.guid, c: it.chapters_url, t: it.transcript_url, y: it.transcript_type }));
+	if (extras.length) {
+		const find = "SELECT %s FROM json_each(?2) WHERE json_extract(value, '$.g') = items.guid";
+		stmts.push(
+			env.DB.prepare(
+				`UPDATE items SET chapters_url = (${find.replace("%s", "json_extract(value, '$.c')")}),
+				transcript_url = (${find.replace("%s", "json_extract(value, '$.t')")}),
+				transcript_type = (${find.replace("%s", "json_extract(value, '$.y')")})
+				WHERE feed_id = ?1 AND guid IN (SELECT json_extract(value, '$.g') FROM json_each(?2))
+				AND (chapters_url IS NOT (${find.replace("%s", "json_extract(value, '$.c')")})
+					OR transcript_url IS NOT (${find.replace("%s", "json_extract(value, '$.t')")}))`,
+			).bind(feedId, JSON.stringify(extras)),
 		);
 	}
 	// The feed's artwork (a podcast's cover), as the page found it.
@@ -1288,9 +1440,14 @@ function cleanItem(raw, now) {
 	if (content && content.length > MAX_CONTENT_CHARS) content = null;
 	const mediaUrl = httpUrl(raw.media_url);
 	const mediaType = mediaUrl && typeof raw.media_type === "string" && MEDIA_TYPE.test(raw.media_type) ? raw.media_type.toLowerCase() : null;
+	// An episode's chapters and transcript files (<podcast:chapters>, <podcast:transcript>).
+	const chaptersUrl = mediaUrl ? httpUrl(raw.chapters_url) : null;
+	const transcriptUrl = mediaUrl ? httpUrl(raw.transcript_url) : null;
+	const transcriptType = transcriptUrl ? str(raw.transcript_type, 100) : null;
 	return {
 		guid, link, title: str(raw.title, 1000) || "", author: str(raw.author, 300), published_at: published, content,
 		media_url: mediaUrl, media_type: mediaUrl ? mediaType || "audio/mpeg" : null,
+		chapters_url: chaptersUrl, transcript_url: transcriptUrl, transcript_type: transcriptType,
 	};
 }
 
@@ -3650,6 +3807,92 @@ async function deleteMark(env, id) {
 	const del = await env.DB.prepare("DELETE FROM audio_marks WHERE id = ?").bind(id).run();
 	if (!del.meta.changes) throw new HttpError(404, "No such bookmark");
 	return json({ ok: true });
+}
+
+// Bookmarks and clips in podcast episodes (migration 0027), the same as an
+// audiobook's: t is seconds into the episode.
+const ITEM_MARK_COLUMNS = "id, item_id, t, end_t, note, created_at, updated_at";
+async function listItemMarks(env, itemId) {
+	const { results } = await env.DB.prepare(`SELECT ${ITEM_MARK_COLUMNS} FROM item_marks WHERE item_id = ? ORDER BY t, id`).bind(itemId).all();
+	return json({ marks: results });
+}
+async function addItemMark(request, env, itemId) {
+	const body = await readJSON(request);
+	const item = await env.DB.prepare("SELECT id, media_url, media_len FROM items WHERE id = ?").bind(itemId).first();
+	if (!item) throw new HttpError(404, "No such item");
+	if (!item.media_url) throw new HttpError(400, "Bookmarks here are for podcast episodes");
+	const [t, end] = markSpan(body, item.media_len > 60 ? { duration: item.media_len } : null);
+	const now = Date.now();
+	const mark = await env.DB.prepare(
+		`INSERT INTO item_marks (item_id, t, end_t, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING ${ITEM_MARK_COLUMNS}`,
+	)
+		.bind(itemId, t, end, noteOf(body.note), now, now)
+		.first();
+	return json({ mark });
+}
+async function updateItemMark(request, env, id) {
+	const body = await readJSON(request);
+	const sets = [], params = [];
+	if (body.note !== undefined) {
+		sets.push("note = ?");
+		params.push(noteOf(body.note));
+	}
+	if (body.t !== undefined || body.end_t !== undefined) {
+		sets.push("t = ?", "end_t = ?");
+		params.push(...markSpan(body, null));
+	}
+	if (!sets.length) throw new HttpError(400, "Nothing to change");
+	const mark = await env.DB.prepare(`UPDATE item_marks SET ${sets.join(", ")}, updated_at = ? WHERE id = ? RETURNING ${ITEM_MARK_COLUMNS}`)
+		.bind(...params, Date.now(), id)
+		.first();
+	if (!mark) throw new HttpError(404, "No such bookmark");
+	return json({ mark });
+}
+async function deleteItemMark(env, id) {
+	const del = await env.DB.prepare("DELETE FROM item_marks WHERE id = ?").bind(id).run();
+	if (!del.meta.changes) throw new HttpError(404, "No such bookmark");
+	return json({ ok: true });
+}
+
+// Up next, the podcast queue, so every device has the same one: the
+// episodes' ids in order and when it last changed (at, the device's clock),
+// in sync_state as 'queue'. The newest change wins. GET sends the
+// episodes' details too, so a device can show them without loading them.
+const MAX_QUEUE = 200;
+async function getQueue(env) {
+	const raw = await env.DB.prepare("SELECT v FROM sync_state WHERE k = 'queue'").first("v");
+	let q = { ids: [], at: 0 };
+	try { if (raw) q = JSON.parse(raw); } catch { /* an empty queue, then */ }
+	const ids = Array.isArray(q.ids) ? q.ids.filter((x) => Number.isInteger(x)).slice(0, MAX_QUEUE) : [];
+	let items = [];
+	if (ids.length) {
+		const { results } = await env.DB.prepare(
+			`SELECT ${ITEM_LIST_COLUMNS} FROM items i JOIN feeds f ON f.id = i.feed_id
+			WHERE i.id IN (SELECT value FROM json_each(?)) AND i.media_url IS NOT NULL`,
+		)
+			.bind(JSON.stringify(ids))
+			.all();
+		const byId = new Map(results.map((r) => [r.id, r]));
+		// In the queue's order; an episode pruned since is left out.
+		items = ids.map((x) => byId.get(x)).filter(Boolean);
+	}
+	return json({ ids: items.map((it) => it.id), at: Number(q.at) || 0, items });
+}
+async function putQueue(request, env) {
+	const body = await readJSON(request);
+	if (!Array.isArray(body.ids) || !body.ids.every((x) => Number.isInteger(x) && x > 0)) throw new HttpError(400, "ids must be episode ids");
+	const at = Number(body.at);
+	if (!Number.isFinite(at) || at <= 0) throw new HttpError(400, "at must be a time");
+	const ids = [...new Set(body.ids)].slice(0, MAX_QUEUE);
+	// An older change (a device that was offline) doesn't undo a newer one.
+	const raw = await env.DB.prepare("SELECT v FROM sync_state WHERE k = 'queue'").first("v");
+	let cur = null;
+	try { cur = raw ? JSON.parse(raw) : null; } catch { /* replaced, then */ }
+	if (cur && Number(cur.at) > at) return json({ ok: false, stale: true, at: Number(cur.at) });
+	await env.DB.prepare("INSERT INTO sync_state (k, v) VALUES ('queue', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v")
+		.bind(JSON.stringify({ ids, at }))
+		.run();
+	return json({ ok: true, at });
 }
 
 // Every book with highlights or audiobook bookmarks, for "Export notes"
@@ -9616,7 +9859,7 @@ const PAGE = String.raw`<!doctype html>
 	.shows .ct { font-weight: 600; font-size: 14px; line-height: 1.25; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 	.shows .ca { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 	@media (max-width: 520px) { .shows { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 12px; } }
-	.ephead-btns { display: flex; gap: 6px; flex: none; }
+	.ephead-btns { display: flex; flex-wrap: wrap; gap: 6px; flex: 0 1 auto; }
 	/* + Add on a gallery: search Apple's podcast directory, or paste a link. */
 	.epadd { margin: 10px 0 4px; }
 	.epaddrow { display: flex; gap: 8px; }
@@ -9664,6 +9907,22 @@ const PAGE = String.raw`<!doctype html>
 	.eps li > a { flex: 1; min-width: 0; border-bottom: 0; }
 	.eps .ep-btns { display: flex; gap: 6px; flex: none; }
 	.eps .ep-btns .btn { min-width: 44px; font-variant-numeric: tabular-nums; }
+	.eps .ep-btns .qbtn.on { color: var(--accent); }
+	/* Up next on the player page: each episode, with up, down and remove. */
+	.upnext li { display: flex; align-items: center; padding-right: 4px; }
+	.upnext li > button { width: auto; flex: none; min-width: 40px; min-height: 44px; padding: 8px 10px; justify-content: center; font-size: 17px; }
+	.upnext li > button:first-child { flex: 1; min-width: 0; display: block; padding: 9px 14px; font-size: 15px; }
+	.upnext li > button:disabled { opacity: .3; cursor: default; }
+	.epbrowse { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 10px 0 0; font: 14px/1.4 var(--sans); color: var(--muted); }
+	.epbrowse select { flex: 1 1 12em; font: inherit; font-size: 16px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg, inherit); }
+	/* An episode's transcript: tap a line to play from there; the line playing is tinted. */
+	.trans { position: relative; max-height: 50vh; overflow-y: auto; border: 1px solid var(--line); border-radius: 10px; padding: 6px 14px; font: 16px/1.55 var(--sans); }
+	.trans p { margin: 10px 0; }
+	.trans .spk { display: block; font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+	.trans .cue { cursor: pointer; border-radius: 3px; }
+	.trans .cue.now { background: var(--sel); color: var(--accent); }
+	.upnext .qt { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.upnext .qm { display: block; font-size: 13px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.episode { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: -8px 0 22px; font-family: var(--sans); }
 	.episode video { width: 100%; max-height: 70vh; background: #000; border-radius: 6px; }
 	.episode .player { width: 100%; }
@@ -9980,6 +10239,8 @@ const PAGE = String.raw`<!doctype html>
 		<div class="ephead-btns">
 			<button id="epAdd" class="btn ghost small" type="button" aria-expanded="false" aria-controls="epAddBox" hidden>+ Add</button>
 			<button id="epAllRead" class="btn ghost small" type="button" hidden>Mark all read</button>
+			<button id="epOrder" class="btn ghost small" type="button" aria-pressed="false" hidden>Oldest first</button>
+			<button id="epQueueBtn" class="btn ghost small" type="button" aria-pressed="false">Up next</button>
 			<button id="epFilter" class="btn ghost small" type="button" aria-pressed="false">Downloaded</button>
 		</div>
 	</div>
@@ -9993,6 +10254,10 @@ const PAGE = String.raw`<!doctype html>
 			<input id="epAddUrl" type="search" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go">
 			<button id="epAddGo" class="btn primary" type="submit">Search</button>
 		</form>
+		<div id="epBrowse" class="epbrowse">
+			<label for="epGenre">Or browse Apple's top shows by topic</label>
+			<select id="epGenre"><option value="">Choose a topic…</option></select>
+		</div>
 		<div id="epAddStatus" class="status" role="status" hidden></div>
 		<ul id="epFound" class="found"></ul>
 	</div>
@@ -10113,6 +10378,9 @@ const PAGE = String.raw`<!doctype html>
 				<span id="lpBook"></span>
 				<a id="lpRecord" class="btn small" href="#/library">Record</a>
 				<a id="lpNotes" class="btn small" href="#/podcasts" hidden>Show notes</a>
+				<button id="lpQueueAdd" class="btn small" type="button" hidden>+ Up next</button>
+				<button id="lpSilence" class="btn small" type="button" aria-pressed="false" hidden>Skip silence</button>
+				<button id="lpTransBtn" class="btn small" type="button" aria-expanded="false" aria-controls="lpTransSec" hidden>Transcript</button>
 			</div>
 			<div id="lpSleepOpts" class="lpsleep" role="group" aria-label="Sleep timer" hidden>
 				<button class="btn small" type="button" data-sleep="15">15 min</button>
@@ -10130,6 +10398,15 @@ const PAGE = String.raw`<!doctype html>
 		<button id="lpLogCopy" class="btn small" type="button">Copy</button>
 		<button id="lpLogClear" class="btn small ghost" type="button">Clear</button>
 	</details>
+	<section id="lpTransSec" class="rsec" hidden>
+		<h3>Transcript</h3>
+		<p id="lpTransNote" class="hint" hidden></p>
+		<div id="lpTrans" class="trans"></div>
+	</section>
+	<section id="lpQueueSec" class="rsec" hidden>
+		<h3>Up next</h3>
+		<ol id="lpQueue" class="chapters upnext"></ol>
+	</section>
 	<section id="lpMarkSec" class="rsec" hidden>
 		<h3>Bookmarks</h3>
 		<ol id="lpMarks" class="chapters marks"></ol>
@@ -10391,7 +10668,7 @@ var UNAUTH = "Unauthorized";
 var state = {
 	route: null, prev: null, fromList: false, lastList: "#/unread",
 	view: "unread", feed: null, tag: null,
-	episodes: [], epNext: null, epOffline: false, epDownloadedOnly: false, epKind: "podcasts", epFeed: null, itemEp: null, fromPodcasts: false,
+	episodes: [], epNext: null, epOffline: false, epDownloadedOnly: false, epQueueOnly: false, epOldest: read("readerEpOrder") === "oldest", epKind: "podcasts", epFeed: null, itemEp: null, fromPodcasts: false,
 	feeds: [], tags: [], books: null, bookTags: readJSON("readerBookTags") || [], libTag: null, libTags: [], libSearch: "", libSort: read("readerBookSort") || "recent", libFormat: read("readerBookFormat") || "", libScroll: 0, record: null, libView: read("readerBookView") === "covers" ? "covers" : "list",
 	items: [], next: null, listKey: "", listScroll: 0, stale: true,
 	refreshing: false, errors: {}, editFeeds: false, editBooks: false, libSel: {}, item: null
@@ -10677,14 +10954,37 @@ function parseRSS(channel, items, base, kind) {
 			var content = kidText(it, "encoded") || kidText(it, "description") || kidText(it, "summary");
 			var media = pickMedia(kids(it, "enclosure").map(function (e) { return { url: e.getAttribute("url"), type: e.getAttribute("type") }; }), base)
 				|| videoPage(link);
+			var extra = media ? epExtras(it, base) : {};
 			return {
 				media_url: media && media.url, media_type: media && media.type,
+				chapters_url: extra.chapters_url || null, transcript_url: extra.transcript_url || null, transcript_type: extra.transcript_type || null,
 				guid: guid || link || plain(kidText(it, "title")), title: plain(kidText(it, "title")), link: link,
 				author: plain(kidText(it, "creator") || kidText(it, "author")),
 				published_at: toTime(kidText(it, "pubDate") || kidText(it, "date")), content: content || null
 			};
 		})
 	};
+}
+// An episode's <podcast:chapters> (JSON) and <podcast:transcript>, the
+// transcript that's easiest to follow along with first: one with times
+// (WebVTT, SRT, JSON) before HTML or plain text.
+var TRANSCRIPT_TYPES = ["text/vtt", "application/x-subrip", "application/srt", "text/srt", "application/json", "text/html", "text/plain"];
+function epExtras(it, base) {
+	var out = {};
+	kids(it, "chapters").forEach(function (c) {
+		var u = absUrl(c.getAttribute("url"), base);
+		if (u && !out.chapters_url && /json/i.test(c.getAttribute("type") || "application/json")) out.chapters_url = u;
+	});
+	var best = 99;
+	kids(it, "transcript").forEach(function (t) {
+		var u = absUrl(t.getAttribute("url"), base), type = (t.getAttribute("type") || "").toLowerCase().split(";")[0].trim();
+		var rank = TRANSCRIPT_TYPES.indexOf(type);
+		if (!u || rank < 0 || rank >= best) return;
+		best = rank;
+		out.transcript_url = u;
+		out.transcript_type = type;
+	});
+	return out;
 }
 function atomLink(node, base) {
 	var links = kids(node, "link"), pick = null;
@@ -11701,7 +12001,8 @@ function saveItems(feedId, items, image) {
 		return {
 			guid: String(it.guid).slice(0, 2000), title: it.title || "", link: it.link || null, author: it.author || null,
 			published_at: it.published_at || null, content: it.content && it.content.length <= 400000 ? it.content : null,
-			media_url: it.media_url || null, media_type: it.media_type || null
+			media_url: it.media_url || null, media_type: it.media_type || null,
+			chapters_url: it.chapters_url || null, transcript_url: it.transcript_url || null, transcript_type: it.transcript_type || null
 		};
 	});
 	return apiJSON("/api/items", { method: "POST", json: { feed_id: feedId, items: clean, image: image || undefined } });
@@ -13067,7 +13368,8 @@ function inTab(ep) { return state.epKind === "videos" ? !isAudio(ep) : isAudio(e
 function epFields(it) {
 	return { id: it.id, feed_id: it.feed_id, feed_title: it.feed_title || "", title: it.title || "Untitled", media_url: it.media_url,
 		media_type: it.media_type || "audio/mpeg", media_pos: it.media_pos, media_len: it.media_len, published_at: it.published_at, created_at: it.created_at,
-		notes: it.notes || null, feed_image: it.feed_image || null };
+		notes: it.notes || null, feed_image: it.feed_image || null,
+		chapters_url: it.chapters_url || null, transcript_url: it.transcript_url || null, transcript_type: it.transcript_type || null };
 }
 function saveDownloads() { store("readerDownloads", JSON.stringify(downloads)); }
 // The furthest point reached on this device or saved on the item.
@@ -13093,8 +13395,9 @@ function epStatus(ep) {
 // Podcasts and Videos: the shows (or channels), as a gallery of their
 // artwork (a drawn tile where one has none yet), each with its unread
 // episodes in the corner; a show opens its own episodes
-// (#/podcasts?feed=<id>). What's downloaded stays one newest-first list.
-function galleryOn() { return state.epFeed == null && !state.epDownloadedOnly && !state.epQ; }
+// (#/podcasts?feed=<id>). What's downloaded stays one list, newest first
+// unless Oldest first is on (it is for a show's list and a search too).
+function galleryOn() { return state.epFeed == null && !state.epDownloadedOnly && !state.epQueueOnly && !state.epQ; }
 async function showPodcasts(r) {
 	var back = state.prev && state.prev.name === "item";
 	var changed = !sameId(state.epFeed, r.feed) || state.epKind !== r.name || (state.epQ || null) !== r.q;
@@ -13125,7 +13428,7 @@ function showStats(f) {
 }
 function renderEpHead() {
 	var f = epShow(), name = f ? f.title : MEDIA_TABS[state.epKind];
-	$("epHead").textContent = state.epQ ? "“" + state.epQ + "”" + (f ? " · " + f.title : "") : name;
+	$("epHead").textContent = state.epQueueOnly && !state.epQ ? "Up next" : state.epQ ? "“" + state.epQ + "”" + (f ? " · " + f.title : "") : name;
 	document.title = name + " — Reader";
 	var up = $("epUp");
 	// Searching inside a show goes up to the show; otherwise, to the gallery.
@@ -13135,6 +13438,7 @@ function renderEpHead() {
 	show($("epAllRead"), !!f && showStats(f).unread > 0);
 	show($("epAdd"), galleryOn());
 	if (!galleryOn()) openEpAdd(false);
+	paintEpFilter();
 }
 // Shows the gallery from the feeds already here at once, then again with
 // fresh counts (an episode opened since is read now).
@@ -13198,6 +13502,7 @@ function openEpAdd(on) {
 	if (!on) return;
 	var videos = state.epKind === "videos";
 	$("epAddUrl").placeholder = videos ? "Paste a YouTube channel link or @handle" : "Search podcasts, or paste a feed link";
+	show($("epBrowse"), !videos);
 	paintEpAddGo();
 	$("epAddUrl").focus();
 }
@@ -13227,6 +13532,42 @@ async function epAddSubmit(e) {
 	} catch (err) {
 		if (err.message !== UNAUTH) epAddStatus("Couldn't search: " + err.message, true);
 	} finally { $("epAddGo").disabled = false; }
+}
+// Browse by topic, under + Add's search: Apple Podcasts' top shows in a
+// genre (its chart feed, no key needed), then their feeds from Apple's
+// lookup, in the chart's order, each with Add like a search result.
+var GENRES = [["all", "All topics"], ["1301", "Arts"], ["1321", "Business"], ["1303", "Comedy"], ["1304", "Education"], ["1483", "Fiction"],
+	["1511", "Government"], ["1512", "Health & Fitness"], ["1487", "History"], ["1305", "Kids & Family"], ["1502", "Leisure"], ["1310", "Music"],
+	["1489", "News"], ["1314", "Religion & Spirituality"], ["1533", "Science"], ["1324", "Society & Culture"], ["1545", "Sports"],
+	["1318", "Technology"], ["1488", "True Crime"], ["1309", "TV & Film"]];
+async function itunesJSON(path) {
+	try {
+		var res = await fetch(ITUNES + path, { headers: { Accept: "application/json" } });
+		if (res.ok) return await res.json();
+	} catch (e) { /* the Worker asks instead */ }
+	return JSON.parse((await proxyGet(ITUNES + path)).text);
+}
+async function epBrowse(g) {
+	$("epFound").textContent = "";
+	if (!g) return epAddStatus("");
+	var name = GENRES.filter(function (x) { return x[0] === g; })[0][1];
+	$("epGenre").disabled = true;
+	epAddStatus("Loading the top shows in " + name + "…");
+	try {
+		var d = await itunesJSON("us/rss/toppodcasts/limit=40/" + (g === "all" ? "" : "genre=" + g + "/") + "json");
+		var entries = (d.feed && d.feed.entry) || [];
+		if (!Array.isArray(entries)) entries = [entries];
+		var ids = entries.map(function (e) { return e.id && e.id.attributes && e.id.attributes["im:id"]; }).filter(Boolean);
+		if (!ids.length) return epAddStatus("Apple has no chart for " + name + " right now.");
+		var res = await itunes("lookup?entity=podcast&id=" + ids.join(",")), by = {};
+		res.forEach(function (x) { by[String(x.collectionId)] = x; });
+		if ($("epGenre").value !== g) return;
+		var list = ids.map(function (id) { return by[id]; }).filter(function (x) { return x && x.feedUrl; });
+		epAddStatus(list.length ? "Apple Podcasts' top shows in " + name + ":" : "Couldn't get those shows' feeds from Apple. Try again in a minute.");
+		list.forEach(function (x) { $("epFound").append(foundRow(x)); });
+	} catch (err) {
+		if (err.message !== UNAUTH) epAddStatus("Couldn't load the chart: " + err.message, true);
+	} finally { $("epGenre").disabled = false; }
 }
 // Asked from the browser first: Apple's search answers any site (CORS), and
 // this way it counts against this device's address. Through the Worker it
@@ -13324,12 +13665,14 @@ function showArt(box, f, videos) {
 	box.append(img);
 }
 async function loadEpisodes(append) {
+	if (state.epQueueOnly) { state.episodes = queueList(); state.epNext = null; state.epOffline = false; renderEpisodes(); return; }
 	if (state.epDownloadedOnly) { state.episodes = downloadedList(); state.epNext = null; state.epOffline = false; renderEpisodes(); return; }
 	if (!append && !state.episodes.length) { $("epEmpty").textContent = "Loading…"; show($("epEmpty"), true); show($("shows"), false); }
 	try {
 		var data = await apiJSON("/api/items?view=" + state.epKind + "&limit=50" + (state.epFeed != null ? "&feed=" + state.epFeed : "") +
 			(state.epQ ? "&q=" + encodeURIComponent(state.epQ) : "") +
-			(append && state.epNext ? "&before=" + encodeURIComponent(state.epNext) : ""));
+			(state.epOldest ? "&order=oldest" : "") +
+			(append && state.epNext ? (state.epOldest ? "&after=" : "&before=") + encodeURIComponent(state.epNext) : ""));
 		// A search result's line of text rides along beside the episode (not in
 		// epFields, which is also what a download keeps).
 		if (!append) epSnips = {};
@@ -13354,7 +13697,10 @@ function downloadedList() {
 			if (!searchTerms(state.epQ).every(function (w) { return hay.indexOf(w) >= 0; })) return false;
 			return state.epFeed == null || ep.feed_id === state.epFeed;
 		})
-		.sort(function (a, b) { return (b.published_at || b.created_at || 0) - (a.published_at || a.created_at || 0); });
+		.sort(function (a, b) {
+			var d = (b.published_at || b.created_at || 0) - (a.published_at || a.created_at || 0);
+			return state.epOldest ? -d : d;
+		});
 }
 // An episode's line under its title; inside a show, without the show's name.
 function epMeta(ep) {
@@ -13376,6 +13722,8 @@ function renderEpisodes() {
 		btns.append(playButton(ep, true));
 		if (!isHosted(ep)) btns.append(downloadButton(ep, true));
 		btns.append(playedButton(ep));
+		if (isAudio(ep)) btns.append(queueButton(ep));
+		if (state.epQueueOnly) btns.append(queueMoveButton(ep, -1), queueMoveButton(ep, 1));
 		li.append(a, btns);
 		if (ep.notes && !(state.epQ && epSnips[ep.id])) li.append(notesButton(ep.notes));
 		ul.append(li);
@@ -13383,6 +13731,7 @@ function renderEpisodes() {
 	show($("shows"), false);
 	show(ul, true);
 	$("epEmpty").textContent = state.epQ && !state.epOffline ? "Nothing " + (state.epDownloadedOnly ? "downloaded " : "") + "matches “" + state.epQ + "”."
+		: state.epQueueOnly ? "Nothing up next. Tap ＋ beside an episode to add it, and it plays after the one playing."
 		: state.epDownloadedOnly ? "Nothing downloaded on this device."
 		: state.epOffline ? "You're offline, and nothing is downloaded on this device."
 		: state.epFeed != null ? "No episodes from this show yet."
@@ -13395,8 +13744,15 @@ function renderEpisodes() {
 	paintEpFilter();
 }
 function paintEpFilter() {
-	$("epFilter").setAttribute("aria-pressed", String(!!state.epDownloadedOnly));
-	$("epFilter").classList.toggle("on", !!state.epDownloadedOnly);
+	[["epFilter", state.epDownloadedOnly], ["epQueueBtn", state.epQueueOnly], ["epOrder", state.epOldest]].forEach(function (x) {
+		$(x[0]).setAttribute("aria-pressed", String(!!x[1]));
+		$(x[0]).classList.toggle("on", !!x[1]);
+	});
+	$("epQueueBtn").textContent = "Up next" + (queue.length ? " (" + queue.length + ")" : "");
+	show($("epQueueBtn"), state.epKind === "podcasts");
+	// Oldest first is for a list of episodes (a show, a search, Downloaded),
+	// not the gallery or Up next, which is in the order you put it.
+	show($("epOrder"), !galleryOn() && !state.epQueueOnly);
 }
 // The start of the show notes under the title, two lines until tapped.
 function notesButton(text) {
@@ -13507,6 +13863,7 @@ function repaintEpisode(id) {
 	document.querySelectorAll("#episodes li[data-id='" + id + "']").forEach(function (li) { li.classList.toggle("read", epPlayed(ep)); li.classList.toggle("have", !!downloads[id]); });
 	paintDlRow("e" + id);
 	document.querySelectorAll("[data-played='" + id + "']").forEach(function (b) { paintPlayed(b, ep); });
+	document.querySelectorAll("[data-queue='" + id + "']").forEach(function (b) { paintQueue(b, ep); });
 	var when = document.querySelector("#aEpisode .when");
 	if (when && state.item && state.item.id === id) when.textContent = epStatus(ep);
 }
@@ -13514,6 +13871,175 @@ function findEpisode(id) {
 	if (player.ep && player.ep.id === id) return player.ep;
 	if (state.item && state.item.id === id && state.item.media_url) return state.itemEp;
 	return state.episodes.filter(function (e) { return e.id === id; })[0] || downloads[id] || null;
+}
+
+// Up next: a queue of podcast episodes, in the order you put them, kept on
+// this device (localStorage, with each episode's details, so it works
+// offline) and synced through the server (see queueSync below). ＋ beside an episode (or + Up next on the player page) adds it to
+// the end. When an episode ends, the next one in the queue starts and the one
+// that ended leaves it; an episode not in the queue ending starts the first
+// one. The player page's previous and next buttons step through it:
+// previous goes back to the start of the episode, or to the one before in
+// the queue when it's only just begun. The sleep timer set to the end of the
+// episode stops there, as before.
+var queue = (readJSON("readerQueue") || []).filter(function (ep) { return ep && ep.id && ep.media_url; });
+// It syncs through the server (/api/queue): a change is sent a moment
+// later, and the server's is fetched as the app opens and comes back to the
+// front. Whichever changed last wins; a change made offline waits (dirty)
+// and goes the next time.
+var queueSync = { at: Number(read("readerQueueAt")) || 0, dirty: read("readerQueueDirty") === "1", timer: 0, pulling: false };
+function saveQueue(fromServer) {
+	store("readerQueue", JSON.stringify(queue));
+	if (!fromServer) {
+		queueSync.at = Date.now();
+		queueSync.dirty = true;
+		store("readerQueueAt", String(queueSync.at));
+		store("readerQueueDirty", "1");
+		clearTimeout(queueSync.timer);
+		queueSync.timer = setTimeout(queuePush, 800);
+	}
+	if (state.epQueueOnly && state.route && MEDIA_TABS[state.route.name]) loadEpisodes(false);
+	else paintEpFilter();
+	renderQueue();
+}
+async function queuePush() {
+	if (!token()) return;
+	try {
+		var d = await apiJSON("/api/queue", { method: "PUT", json: { ids: queue.map(function (e) { return e.id; }), at: queueSync.at } });
+		queueSync.dirty = false;
+		store("readerQueueDirty", null);
+		if (d.stale) queuePull();
+	} catch (e) { /* offline: it goes next time */ }
+}
+async function queuePull() {
+	if (!token() || queueSync.pulling) return;
+	queueSync.pulling = true;
+	try {
+		var d = await apiJSON("/api/queue");
+		if (d.at > queueSync.at) {
+			var before = queue.map(function (e) { return e.id; });
+			queue = d.items.map(epFields);
+			queueSync.at = d.at;
+			queueSync.dirty = false;
+			store("readerQueueAt", String(d.at));
+			store("readerQueueDirty", null);
+			saveQueue(true);
+			before.concat(queue.map(function (e) { return e.id; })).forEach(repaintEpisode);
+			renderListen();
+		} else if (queueSync.dirty || d.at < queueSync.at) queuePush();
+	} catch (e) { /* offline: this device's, for now */ }
+	finally { queueSync.pulling = false; }
+}
+setTimeout(queuePull, 1500);
+document.addEventListener("visibilitychange", function () { if (document.visibilityState === "visible") queuePull(); });
+function queueAt(id) { for (var i = 0; i < queue.length; i++) if (queue[i].id === id) return i; return -1; }
+function queueList() { return queue.map(function (ep) { return findEpisode(ep.id) || ep; }); }
+function queueAdd(ep) {
+	if (queueAt(ep.id) >= 0 || !isAudio(ep) || isHosted(ep)) return;
+	queue.push(epFields(ep));
+	saveQueue();
+	repaintEpisode(ep.id);
+	autoSoon(5000);
+}
+function queueDrop(id) {
+	var i = queueAt(id);
+	if (i < 0) return;
+	queue.splice(i, 1);
+	saveQueue();
+	repaintEpisode(id);
+}
+function queueMove(id, by) {
+	var i = queueAt(id), j = i + by;
+	if (i < 0 || j < 0 || j >= queue.length) return;
+	var x = queue[i];
+	queue[i] = queue[j];
+	queue[j] = x;
+	saveQueue();
+}
+// The episode after (by 1) or before (by -1) the one playing, in the queue.
+// One that isn't in the queue comes before all of it.
+function queueNeighbor(ep, by) {
+	var cur = ep && !ep.book ? ep.id : null, i = cur == null ? -1 : queueAt(cur);
+	var list = queueList().filter(function (x) { return x.id !== cur; });
+	if (by > 0) return i < 0 ? list[0] || null : queueList()[i + 1] || null;
+	return i > 0 ? queueList()[i - 1] : null;
+}
+// Play an episode from the queue from its place (the start, if it was
+// played), on the player page when that's where you are.
+function queuePlay(ep) {
+	primeAudio();
+	var p = playEpisode(ep, true, epPlayed(ep) ? 0 : null);
+	p.catch(fail);
+	if (onListen() && state.listen.ep) location.replace("#/episode/" + ep.id);
+	return p;
+}
+function queueStep(by) {
+	var lp = state.listen, ep = lp && lp.ep;
+	if (!ep) return;
+	if (by < 0) {
+		var prev = queueNeighbor(ep, -1);
+		if (listenAt() > 3 || !prev) return listenGo(0, true);
+		return queuePlay(prev);
+	}
+	var next = queueNeighbor(ep, 1);
+	if (next) queuePlay(next);
+}
+// An episode came to its end: the next one in the queue starts.
+function queueEnded(ep) {
+	var next = queueNeighbor(ep, 1);
+	if (queueAt(ep.id) >= 0) queueDrop(ep.id);
+	if (!next) return;
+	var p = playEpisode(next, true, epPlayed(next) ? 0 : null);
+	p.catch(fail);
+	if (onListen() && state.listen.ep && state.listen.ep.id === ep.id) location.replace("#/episode/" + next.id);
+}
+function queueButton(ep) {
+	var b = h("button", "btn small qbtn");
+	b.type = "button";
+	b.dataset.queue = ep.id;
+	paintQueue(b, ep);
+	b.addEventListener("click", function (e) {
+		e.preventDefault();
+		if (queueAt(ep.id) >= 0) queueDrop(ep.id); else queueAdd(ep);
+	});
+	return b;
+}
+function paintQueue(b, ep) {
+	var on = queueAt(ep.id) >= 0;
+	b.classList.toggle("on", on);
+	if (b.id === "lpQueueAdd") b.textContent = on ? "✓ Up next" : "+ Up next";
+	else b.textContent = on ? "✓" : "＋";
+	b.setAttribute("aria-label", (on ? "Remove from Up next: " : "Add to Up next: ") + ep.title);
+	b.title = on ? "Remove from Up next" : "Add to Up next";
+}
+function queueMoveButton(ep, by) {
+	var i = queueAt(ep.id);
+	var b = button(by < 0 ? "↑" : "↓", "btn small", function (e) { if (e) e.preventDefault(); queueMove(ep.id, by); });
+	b.setAttribute("aria-label", (by < 0 ? "Move up: " : "Move down: ") + ep.title);
+	b.disabled = by < 0 ? i <= 0 : i < 0 || i >= queue.length - 1;
+	return b;
+}
+// Up next on an episode's player page: the queue (without the one playing),
+// each to play now, move or remove.
+function renderQueue() {
+	var lp = state.listen, sec = $("lpQueueSec"), ol = $("lpQueue");
+	if (!sec) return;
+	var ep = lp && lp.ep, cur = ep ? ep.id : null;
+	ol.textContent = "";
+	var list = ep ? queueList().filter(function (x) { return x.id !== cur; }) : [];
+	sec.hidden = !list.length;
+	list.forEach(function (x) {
+		var li = h("li"), go = h("button");
+		go.type = "button";
+		go.append(h("span", "qt", x.title), h("span", "qm", [x.feed_title, epStatus(x)].filter(Boolean).join(" · ")));
+		go.setAttribute("aria-label", "Play " + x.title);
+		go.addEventListener("click", function () { queuePlay(x); });
+		var rm = button("×", "btn small ghost", function () { queueDrop(x.id); });
+		rm.setAttribute("aria-label", "Remove from Up next: " + x.title);
+		li.append(go, queueMoveButton(x, -1), queueMoveButton(x, 1), rm);
+		ol.append(li);
+	});
+	if (ep) paintQueue($("lpQueueAdd"), ep);
 }
 
 // The box atop an episode's article.
@@ -13700,7 +14226,7 @@ async function episodeSrc(ep, bar) {
 		}
 	}
 	// The player bar's through /media once it goes through Web Audio, or will (voice boost).
-	if (bar && (voice.level || voice.src)) {
+	if (bar && (webAudioWanted() || voice.src)) {
 		try { return await voiceMedia(ep.media_url); } catch (e) {}
 	}
 	// An https page can't play from http (the browser would upgrade it anyway).
@@ -13791,6 +14317,77 @@ var voice = { level: Number(read("readerVoice")) || 0, ctx: null, chain: null, s
 // so a play from the lock screen or Bluetooth is heard and not just run silently.
 try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) {}
 if (!VOICE_LEVELS[voice.level]) voice.level = 0;
+// Skip silence (podcasts, on the player page): the episode also goes through
+// Web Audio, the same way as voice boost (and through /media when it streams
+// from its own site), to an analyser. When it's been quiet for a third of a
+// second it plays at three times the speed (four at most) until the sound
+// comes back. It only runs while Reader is in front, since a phone slows a
+// page's timers once the screen locks, and a long pause played quickly that
+// it couldn't end would be worse than the pause. Kept on this device.
+var silence = { on: read("readerSkipSilence") === "1", an: null, buf: null, timer: 0, quietSince: 0, fast: false, saved: 0, last: 0 };
+function webAudioWanted() { return voice.level > 0 || silence.on; }
+function silenceWanted() { return silence.on && !!player.ep && !player.ep.book; }
+function silenceSetup() {
+	var c = voiceCtx();
+	if (!c) return;
+	if (!silence.an) {
+		silence.an = c.createAnalyser();
+		silence.an.fftSize = 2048;
+		silence.buf = new Float32Array(silence.an.fftSize);
+		// Connected on to a silent gain, so every browser runs it.
+		var mute = c.createGain();
+		mute.gain.value = 0;
+		silence.an.connect(mute);
+		mute.connect(c.destination);
+	}
+	if (voice.src) voiceRoute();
+	clearInterval(silence.timer);
+	silence.timer = setInterval(silenceTick, 100);
+}
+function silenceTick() {
+	var audio = $("pAudio"), now = performance.now(), dt = silence.last ? (now - silence.last) / 1000 : 0;
+	silence.last = now;
+	if (!silenceWanted() || !voice.src || !silence.an || audio.paused || document.visibilityState !== "visible") { silence.quietSince = 0; return silenceFast(false); }
+	if (silence.fast) silence.saved += dt * (audio.playbackRate / player.rate - 1);
+	silence.an.getFloatTimeDomainData(silence.buf);
+	var sum = 0;
+	for (var i = 0; i < silence.buf.length; i++) sum += silence.buf[i] * silence.buf[i];
+	var db = 20 * Math.log10(Math.sqrt(sum / silence.buf.length) + 1e-9);
+	if (db < -48) {
+		if (!silence.quietSince) silence.quietSince = now;
+		if (now - silence.quietSince > 330) silenceFast(true);
+	} else { silence.quietSince = 0; silenceFast(false); }
+}
+function silenceFast(on) {
+	var audio = $("pAudio");
+	if (silence.fast === on) return;
+	silence.fast = on;
+	audio.playbackRate = on ? Math.min(4, player.rate * 3) : player.rate;
+}
+// The speed changed while skipping: the quick speed follows it.
+function silenceRate() { if (silence.fast) $("pAudio").playbackRate = Math.min(4, player.rate * 3); }
+function silenceToggle() {
+	var audio = $("pAudio");
+	silence.on = !silence.on;
+	store("readerSkipSilence", silence.on ? "1" : null);
+	paintSilence();
+	if (!silence.on) { clearInterval(silence.timer); silence.quietSince = 0; silenceFast(false); return; }
+	var c = voiceCtx();
+	if (!c) { toast("This browser can't skip silence."); return; }
+	c.resume().then(function () {
+		voiceSwap().catch(function () {});
+		if (!audio.paused) voiceWire(audio);
+		silenceSetup();
+	}, function () {});
+}
+function paintSilence() {
+	var b = $("lpSilence");
+	if (!b) return;
+	var mins = Math.floor(silence.saved / 60);
+	b.textContent = silence.on && mins > 0 ? "Skip silence · " + mins + " min saved" : "Skip silence";
+	b.setAttribute("aria-pressed", String(silence.on));
+	b.classList.toggle("on", silence.on);
+}
 function voiceCtx() {
 	var AC = window.AudioContext || window.webkitAudioContext;
 	if (!voice.ctx && AC) {
@@ -13835,6 +14432,8 @@ function voiceRoute() {
 	}
 	voice.src.disconnect();
 	voice.src.connect(v ? n.hp : voice.ctx.destination);
+	// Skip silence listens alongside, whichever way it goes out.
+	if (silence.an) voice.src.connect(silence.an);
 }
 // Playing a file from another site (a podcast streamed from its own).
 function voiceForeign(audio) {
@@ -13845,7 +14444,7 @@ function voiceForeign(audio) {
 // (it isn't before a tap, and then it plays as it is) and the file is this site's.
 function voiceWire(audio) {
 	if (voice.ctx && voice.ctx.state !== "running") voice.ctx.resume().catch(function () {});
-	if (!voice.level || voice.src || !voice.ctx || voice.ctx.state !== "running" || voiceForeign(audio)) return;
+	if (!webAudioWanted() || voice.src || !voice.ctx || voice.ctx.state !== "running" || voiceForeign(audio)) return;
 	try { voice.src = voice.ctx.createMediaElementSource(audio); } catch (e) { return; }
 	voiceRoute();
 }
@@ -13896,16 +14495,27 @@ function paintVoice() {
 	});
 }
 (function () {
-	$("pAudio").addEventListener("play", function () { voiceWire(this); });
+	$("pAudio").addEventListener("play", function () {
+		voiceWire(this);
+		if (silence.on && voice.src) silenceSetup();
+	});
+	["loadstart", "emptied"].forEach(function (k) { $("pAudio").addEventListener(k, function () { silence.fast = false; silence.quietSince = 0; }); });
 	$("lpVoice").addEventListener("click", voiceNext);
+	$("lpSilence").addEventListener("click", silenceToggle);
 	paintVoice();
 	document.addEventListener("click", function (e) {
-		if (voice.level && e.target.closest && e.target.closest("#listenView, #pbar, #aEpisode, [data-play]")) voiceCtx();
+		if (webAudioWanted() && e.target.closest && e.target.closest("#listenView, #pbar, #aEpisode, [data-play]")) voiceCtx();
 	}, true);
 })();
 
 // The player bar
 var player = { ep: null, url: null, savedAt: 0, rate: Number(read("readerRate")) || 1 };
+// Speed per show: an episode plays at its show's speed, kept on this device
+// from the last time it was changed while one of that show's episodes
+// played; a show never set, and audiobooks, at the speed set last for an
+// audiobook (or before shows had their own). player.rate is the speed playing.
+var baseRate = player.rate, showRates = readJSON("readerShowRates") || {};
+function rateFor(ep) { return ep && !ep.book && ep.feed_id != null && showRates[ep.feed_id] ? showRates[ep.feed_id] : baseRate; }
 // The sleep timer, set on an audiobook's player page or a podcast episode's
 // page: pause after some minutes of listening (the last 10 seconds fade out
 // where the browser lets a page set the volume), or at the end of the
@@ -13918,7 +14528,7 @@ var RATES = [0.8, 1, 1.2, 1.5, 1.75, 2];
 // at: where to start (the episode's saved place when left out).
 async function playEpisode(ep, start, at) {
 	var audio = $("pAudio");
-	if (voice.level) voiceCtx();
+	if (webAudioWanted()) voiceCtx();
 	if (ep.book) return playAudiobook(ep, start);
 	if (!isAudio(ep)) { location.hash = "#/item/" + ep.id; return; }
 	if (player.ep && player.ep.id === ep.id && audio.src) {
@@ -13928,6 +14538,7 @@ async function playEpisode(ep, start, at) {
 	if (player.ep) saveEpisodePos(true);
 	player.ep = ep;
 	player.ab = null;
+	player.rate = rateFor(ep);
 	store("readerNowPlaying", JSON.stringify(ep));
 	var src = await episodeSrc(ep, true);
 	if (player.ep !== ep) return;
@@ -14204,7 +14815,8 @@ function smartRewind() {
 		saveEpisodePos(true);
 		if (player.ep) repaintEpisode(player.ep.id);
 		// A podcast has no chapters: its end-of-chapter timer is the episode's end.
-		if (sleep.end != null) sleepNow();
+		if (sleep.end != null) { if (player.ep && queueAt(player.ep.id) >= 0) queueDrop(player.ep.id); sleepNow(); return; }
+		if (player.ep && !player.ep.book) queueEnded(player.ep);
 	});
 	audio.addEventListener("ratechange", renderPlayer);
 	$("pPlay").addEventListener("click", function () {
@@ -14218,7 +14830,16 @@ function smartRewind() {
 	$("pRate").addEventListener("click", function () {
 		player.rate = RATES[(RATES.indexOf(player.rate) + 1) % RATES.length] || 1;
 		audio.playbackRate = player.rate;
-		store("readerRate", String(player.rate));
+		var ep = player.ep;
+		if (ep && !ep.book && ep.feed_id != null) {
+			showRates[ep.feed_id] = player.rate;
+			store("readerShowRates", JSON.stringify(showRates));
+			toast(player.rate + "× for " + (ep.feed_title || "this show") + ". Other shows keep their own speed.");
+		} else {
+			baseRate = player.rate;
+			store("readerRate", String(player.rate));
+		}
+		silenceRate();
 		renderPlayer();
 	});
 	$("pClose").addEventListener("click", function () {
@@ -14282,11 +14903,29 @@ function smartRewind() {
 	$("epMore").addEventListener("click", function () { loadEpisodes(true).catch(fail); });
 	$("epFilter").addEventListener("click", function () {
 		state.epDownloadedOnly = !state.epDownloadedOnly;
+		state.epQueueOnly = false;
 		state.episodes = [];
+		renderEpHead();
+		reloadPodcasts().catch(fail);
+	});
+	$("epQueueBtn").addEventListener("click", function () {
+		state.epQueueOnly = !state.epQueueOnly;
+		state.epDownloadedOnly = false;
+		state.episodes = [];
+		renderEpHead();
+		reloadPodcasts().catch(fail);
+	});
+	$("epOrder").addEventListener("click", function () {
+		state.epOldest = !state.epOldest;
+		store("readerEpOrder", state.epOldest ? "oldest" : null);
+		state.episodes = [];
+		paintEpFilter();
 		reloadPodcasts().catch(fail);
 	});
 	$("epAdd").addEventListener("click", function () { openEpAdd($("epAddBox").hidden); });
-	$("epAddForm").addEventListener("submit", function (e) { epAddSubmit(e).catch(fail); });
+	$("epAddForm").addEventListener("submit", function (e) { $("epGenre").value = ""; epAddSubmit(e).catch(fail); });
+	GENRES.forEach(function (g) { var o = h("option", null, g[1]); o.value = g[0]; $("epGenre").append(o); });
+	$("epGenre").addEventListener("change", function () { epBrowse(this.value).catch(fail); });
 	$("epAddUrl").addEventListener("input", paintEpAddGo);
 	// Clears a show's unread count; the episodes stay unplayed.
 	$("epAllRead").addEventListener("click", async function () {
@@ -14333,7 +14972,7 @@ function smartRewind() {
 	window.addEventListener("pageshow", function (e) { plog("page shown" + (e.persisted ? " (from cache)" : "")); });
 	// Back where you left off: the last episode, paused.
 	var last = readJSON("readerNowPlaying");
-	if (last && (last.book || (last.id && last.media_url))) { player.ep = last; renderPlayer(); }
+	if (last && (last.book || (last.id && last.media_url))) { player.ep = last; player.rate = rateFor(last); renderPlayer(); }
 })();
 
 // ---------- library
@@ -14754,6 +15393,7 @@ async function playAudiobook(ep, start, at) {
 	audio.pause();
 	player.ep = ep;
 	player.ab = null;
+	player.rate = baseRate;
 	store("readerNowPlaying", JSON.stringify(ep));
 	renderPlayer();
 	// Starting: the player page, opening meanwhile, leaves it be.
@@ -15028,7 +15668,8 @@ function readAheadToast(au, ahead) {
 // title, or Player on the episode's notes): the show's artwork, a slider
 // across the episode, back 15 / forward 30, speed, sleep, Voice and car
 // mode. An episode has no chapters or bookmarks, so those stay hidden, and
-// Show notes goes to its article. state.listen is {au} for a book, {ep} for
+// Show notes goes to its article; previous and next step through Up next
+// (see "Up next"), which is listed under the controls. state.listen is {au} for a book, {ep} for
 // an episode.
 function onListen() { return !!(state.route && (state.route.name === "listen" || state.route.name === "episode") && state.listen); }
 // The page is for what's in the bar (an audiobook or an episode).
@@ -15039,9 +15680,21 @@ function listenIs(ep) {
 // The page's parts that are only for audiobooks, shown or hidden; and the
 // sleep timer's last choice says chapter or episode.
 function listenMode(book) {
-	["lpPrev", "lpNext", "lpMark", "lpRecord"].forEach(function (id) { show($(id), book); });
+	show($("lpRecord"), book);
+	show($("lpSilence"), !book);
+	paintSilence();
+	show($("lpTransBtn"), false);
+	$("lpTransSec").hidden = true;
+	$("lpTrans").textContent = "";
+	// Previous and next: chapters for a book, Up next for an episode.
+	$("lpPrev").setAttribute("aria-label", book ? "Previous chapter" : "Previous in Up next, or back to the start");
+	$("lpNext").setAttribute("aria-label", book ? "Next chapter" : "Next in Up next");
+	$("carPrev").setAttribute("aria-label", $("lpPrev").getAttribute("aria-label"));
+	$("carNext").setAttribute("aria-label", $("lpNext").getAttribute("aria-label"));
 	show($("lpNotes"), !book);
-	$("carMode").classList.toggle("ep", !book);
+	show($("lpQueueAdd"), !book);
+	$("lpQueueSec").hidden = true;
+	$("carMode").classList.toggle("ep", !book && !queue.length);
 	$("lpSleepOpts").querySelector("[data-sleep=chapter]").textContent = book ? "End of chapter" : "End of episode";
 	$("lpMarks").textContent = "";
 	$("lpMarkSec").hidden = true;
@@ -15071,6 +15724,10 @@ async function showListenEp(id) {
 	$("lpTitle").textContent = ep.title;
 	$("lpBy").textContent = ep.feed_title || "";
 	$("lpNotes").href = "#/item/" + ep.id;
+	renderQueue();
+	loadEpChapters(state.listen);
+	loadMarks(state.listen);
+	transReset(state.listen);
 	// Nothing in the bar: ready to play from its place.
 	if (!player.ep) playEpisode(ep, false).catch(fail);
 	renderPlayer();
@@ -15106,23 +15763,59 @@ async function showListen(id) {
 	if (state.listen !== lp) return;
 	lp.chapters = d.chapters || [];
 	renderMarks();
-	if (lp.chapters.length > 1) {
-		// The same list twice: under the controls, and in the picker.
-		[$("lpChapters"), $("lpChapPick")].forEach(function (ol) {
-			lp.chapters.forEach(function (c, i) {
-				var li = h("li"), btn = h("button");
-				btn.type = "button";
-				btn.append(h("span", null, c.title || "Chapter " + (i + 1)), h("span", "chtime", clock(c.start)));
-				btn.addEventListener("click", function () {
-					if ($("lpChapDlg").open) $("lpChapDlg").close();
-					listenGo(c.start, true);
-				});
-				li.append(btn);
-				ol.append(li);
+	paintChapterLists(lp);
+	renderListen();
+}
+// The chapters to jump to, the same list twice: under the controls, and in
+// the picker. An audiobook's, or an episode's from its feed.
+function paintChapterLists(lp) {
+	$("lpChapters").textContent = $("lpChapPick").textContent = "";
+	lp.cur = -1;
+	if (lp.chapters.length < 2) { $("lpChapSec").hidden = $("lpChapBtn").hidden = true; return; }
+	[$("lpChapters"), $("lpChapPick")].forEach(function (ol) {
+		lp.chapters.forEach(function (c, i) {
+			var li = h("li"), btn = h("button");
+			btn.type = "button";
+			btn.append(h("span", null, c.title || "Chapter " + (i + 1)), h("span", "chtime", clock(c.start)));
+			btn.addEventListener("click", function () {
+				if ($("lpChapDlg").open) $("lpChapDlg").close();
+				listenGo(c.start, true);
 			});
+			li.append(btn);
+			ol.append(li);
 		});
-		$("lpChapSec").hidden = $("lpChapBtn").hidden = false;
-	}
+	});
+	$("lpChapSec").hidden = $("lpChapBtn").hidden = false;
+}
+// A podcast's chapters (Podcasting 2.0's JSON chapters file, from the feed's
+// <podcast:chapters>): asked of the host from here first, then through the
+// Worker for one that doesn't allow other sites. Kept with a download, so
+// they show offline too. Only those meant for the list (toc isn't false).
+var epChapCache = {};
+async function epChapters(ep) {
+	if (!ep.chapters_url) return [];
+	if (epChapCache[ep.id]) return epChapCache[ep.id];
+	if (downloads[ep.id] && downloads[ep.id].chapters) return (epChapCache[ep.id] = downloads[ep.id].chapters);
+	var text = null;
+	try {
+		var res = await fetch(ep.chapters_url);
+		if (res.ok) text = await res.text();
+	} catch (e) {}
+	if (text == null) text = (await proxyGet(ep.chapters_url)).text;
+	var d = JSON.parse(text), list = ((d && d.chapters) || []).filter(function (c) { return c && c.toc !== false && isFinite(c.startTime); })
+		.map(function (c) { return { start: Number(c.startTime), title: String(c.title || "").slice(0, 200) }; })
+		.sort(function (a, b) { return a.start - b.start; });
+	epChapCache[ep.id] = list;
+	if (downloads[ep.id]) { downloads[ep.id].chapters = list; saveDownloads(); }
+	return list;
+}
+async function loadEpChapters(lp) {
+	var list;
+	try { list = await epChapters(lp.ep); } catch (e) { return; }
+	if (state.listen !== lp || !list.length) return;
+	lp.chapters = list;
+	paintChapterLists(lp);
+	renderMarks();
 	renderListen();
 }
 // Keep a chapter list's current one in view inside the list, not the page.
@@ -15190,9 +15883,12 @@ function renderListen() {
 	$("lpSeek").setAttribute("aria-label", n > 1 ? "Position in chapter" : au ? "Position in book" : "Position in episode");
 	$("lpPlay").innerHTML = playing ? "&#10074;&#10074;" : "&#9654;";
 	$("lpPlay").setAttribute("aria-label", playing ? "Pause" : "Play");
-	$("lpNext").disabled = !(n > 1 && ch.i + 1 < n);
+	$("lpNext").disabled = au ? !(n > 1 && ch.i + 1 < n) : !queueNeighbor(lp.ep, 1);
+	// Car mode has previous and next for an episode only with something up next.
+	$("carMode").classList.toggle("ep", !au && !queue.length);
 	$("lpRate").textContent = player.rate + "×";
 	paintSleep();
+	if (lp.ep) { transFollow(lp, t); paintSilence(); }
 	$("lpBook").textContent = (n > 1 && ch.i >= 0 ? "Chapter " + (ch.i + 1) + " of " + n + " · " : "") + (total || au ? hours(Math.max(0, total - t)) + " left" : "");
 	if (!$("carMode").hidden) {
 		$("carBook").textContent = name + (by ? " · " + by : "");
@@ -15214,6 +15910,7 @@ function renderListen() {
 // just begun. Next: the next chapter's start.
 function chapterStep(by) {
 	var lp = state.listen;
+	if (lp && lp.ep) return queueStep(by);
 	if (!lp || !lp.au) return;
 	var t = audioPos(lp.au), ch = listenChapter(t, Infinity), cs = lp.chapters;
 	if (by < 0) listenGo(t - ch.start > 3 || ch.i <= 0 ? ch.start : cs[ch.i - 1].start);
@@ -15296,6 +15993,10 @@ document.addEventListener("visibilitychange", keepAwake);
 	});
 	$("lpBack").addEventListener("click", function () { if (state.listen) listenGo(listenAt() - 15); });
 	$("lpFwd").addEventListener("click", function () { if (state.listen) listenGo(listenAt() + 30); });
+	$("lpQueueAdd").addEventListener("click", function () {
+		var ep = state.listen && state.listen.ep;
+		if (ep) { if (queueAt(ep.id) >= 0) queueDrop(ep.id); else queueAdd(ep); }
+	});
 	$("lpPrev").addEventListener("click", function () { chapterStep(-1); });
 	$("lpNext").addEventListener("click", function () { chapterStep(1); });
 	$("lpRate").addEventListener("click", function () { $("pRate").click(); });
@@ -15331,6 +16032,140 @@ document.addEventListener("visibilitychange", keepAwake);
 	});
 })();
 
+// ---------- podcast transcripts
+// Transcript on an episode's player page, for a show whose feed has one
+// (<podcast:transcript>): WebVTT, SRT or JSON ones are timed, so the line
+// playing is tinted and kept in view (unless you've just scrolled it), and a
+// tap on a line plays from there; HTML or plain text ones are just the text.
+// Asked of the host from here first, then through the Worker.
+async function fetchText(u) {
+	try {
+		var res = await fetch(u);
+		if (res.ok) return await res.text();
+	} catch (e) {}
+	return (await proxyGet(u)).text;
+}
+function transReset(lp) {
+	show($("lpTransBtn"), !!(lp && lp.ep && lp.ep.transcript_url));
+	$("lpTransBtn").setAttribute("aria-expanded", "false");
+	$("lpTransSec").hidden = true;
+	$("lpTrans").textContent = "";
+	if (lp) lp.trans = null;
+}
+function cueTime(s) {
+	var m = /(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?/.exec(s || "");
+	return m ? Number(m[1] || 0) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number((m[4] || "0").padEnd(3, "0")) / 1000 : NaN;
+}
+// -> {cues: [{start, end, text, spk}]} for a timed one, {paras: [text]} otherwise.
+function parseTranscript(text, type) {
+	text = String(text || "").replace(/^\uFEFF/, "");
+	if (/json/.test(type || "") || /^\s*[\[{]/.test(text)) {
+		try {
+			var d = JSON.parse(text), segs = (d && d.segments) || (Array.isArray(d) ? d : []);
+			var cues = segs.filter(function (x) { return x && isFinite(x.startTime) && x.body; }).map(function (x) {
+				return { start: Number(x.startTime), end: Number(x.endTime) || Number(x.startTime), text: String(x.body), spk: x.speaker ? String(x.speaker) : "" };
+			});
+			if (cues.length) return { cues: cues };
+		} catch (e) {}
+	}
+	if (/vtt|srt|subrip/.test(type || "") || /-->/.test(text)) {
+		var out = [];
+		text.replace(/\r/g, "").split(/\n\s*\n/).forEach(function (block) {
+			var lines = block.split("\n"), i = 0;
+			while (i < lines.length && lines[i].indexOf("-->") < 0) i++;
+			if (i >= lines.length) return;
+			var times = lines[i].split("-->"), body = lines.slice(i + 1).join(" ").trim(), spk = "";
+			var v = /^<v(?:\.[^\s>]*)?\s+([^>]+)>/.exec(body);
+			if (v) spk = v[1].trim();
+			body = body.replace(/<[^>]*>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ").trim();
+			var start = cueTime(times[0]);
+			if (body && isFinite(start)) out.push({ start: start, end: cueTime(times[1]) || start, text: body, spk: spk });
+		});
+		if (out.length) return { cues: out };
+	}
+	if (/html/.test(type || "") || /^\s*</.test(text)) {
+		var doc = new DOMParser().parseFromString(text, "text/html");
+		var ps = [].map.call(doc.querySelectorAll("p, li, h1, h2, h3, h4, blockquote"), function (x) { return x.textContent.replace(/\s+/g, " ").trim(); }).filter(Boolean);
+		if (!ps.length) ps = (doc.body ? doc.body.textContent : "").split(/\n\s*\n/);
+		return { paras: ps.map(function (x) { return x.replace(/\s+/g, " ").trim(); }).filter(Boolean) };
+	}
+	return { paras: text.split(/\n\s*\n/).map(function (x) { return x.replace(/\s+/g, " ").trim(); }).filter(Boolean) };
+}
+async function loadTranscript(lp) {
+	var box = $("lpTrans");
+	box.textContent = "Loading the transcript…";
+	var text;
+	try { text = await fetchText(lp.ep.transcript_url); } catch (e) {
+		if (state.listen === lp) box.textContent = "Couldn't load the transcript: " + e.message;
+		return;
+	}
+	if (state.listen !== lp) return;
+	var tr = parseTranscript(text, lp.ep.transcript_type);
+	box.textContent = "";
+	lp.trans = { cues: tr.cues || null, cur: -1, els: [], userAt: 0 };
+	if (tr.cues) {
+		// A paragraph per speaker, or after a pause, or every eight lines.
+		var p = null, n = 0, lastEnd = -1, lastSpk = null;
+		tr.cues.forEach(function (c, i) {
+			if (!p || (c.spk && c.spk !== lastSpk) || c.start - lastEnd > 1.5 || n >= 8) {
+				p = h("p");
+				if (c.spk && c.spk !== lastSpk) p.append(h("span", "spk", c.spk));
+				box.append(p);
+				n = 0;
+			}
+			var sp = h("span", "cue", c.text);
+			sp.dataset.i = i;
+			p.append(sp, " ");
+			lp.trans.els.push(sp);
+			n++;
+			lastEnd = c.end;
+			if (c.spk) lastSpk = c.spk;
+		});
+		$("lpTransNote").textContent = "Tap a line to play from there.";
+	} else {
+		tr.paras.forEach(function (x) { box.append(h("p", null, x)); });
+		$("lpTransNote").textContent = "This show's transcript has no times, so it doesn't follow along.";
+	}
+	show($("lpTransNote"), true);
+	if (!box.childNodes.length) box.textContent = "The transcript is empty.";
+	renderListen();
+}
+// The line playing, tinted and kept in view inside the box.
+function transFollow(lp, t) {
+	var tr = lp.trans;
+	if (!tr || !tr.cues || $("lpTransSec").hidden) return;
+	var lo = 0, hi = tr.cues.length - 1, i = -1;
+	while (lo <= hi) { var mid = (lo + hi) >> 1; if (tr.cues[mid].start <= t + 0.2) { i = mid; lo = mid + 1; } else hi = mid - 1; }
+	if (i === tr.cur) return;
+	if (tr.els[tr.cur]) tr.els[tr.cur].classList.remove("now");
+	tr.cur = i;
+	var el = tr.els[i];
+	if (!el) return;
+	el.classList.add("now");
+	var box = $("lpTrans");
+	if (Date.now() - tr.userAt > 5000) box.scrollTop = Math.max(0, el.offsetTop - box.clientHeight / 3);
+}
+(function () {
+	var box = $("lpTrans");
+	$("lpTransBtn").addEventListener("click", function () {
+		var lp = state.listen;
+		if (!lp || !lp.ep) return;
+		var open = $("lpTransSec").hidden;
+		$("lpTransSec").hidden = !open;
+		this.setAttribute("aria-expanded", String(open));
+		this.classList.toggle("on", open);
+		if (open && !lp.trans) loadTranscript(lp);
+		if (open) $("lpTransSec").scrollIntoView({ behavior: "smooth", block: "start" });
+	});
+	box.addEventListener("click", function (e) {
+		var lp = state.listen, c = e.target.closest && e.target.closest(".cue");
+		if (!c || !lp || !lp.trans || !lp.trans.cues) return;
+		lp.trans.userAt = 0;
+		listenGo(lp.trans.cues[Number(c.dataset.i)].start, true);
+	});
+	["wheel", "touchstart", "keydown"].forEach(function (k) { box.addEventListener(k, function () { if (state.listen && state.listen.trans) state.listen.trans.userAt = Date.now(); }, { passive: true }); });
+})();
+
 // ---------- audiobook bookmarks and clips
 // Bookmark on the player page marks the place playing at once (a toast
 // offers Add note); the list under the controls plays from one. Its ✎ opens
@@ -15339,9 +16174,12 @@ document.addEventListener("visibilitychange", keepAwake);
 // server (/api/books/:id/marks), so every device has them.
 
 var clipStop = null;
+// An episode's are the same, at /api/items/:id/marks (migration 0027).
+function marksPath(lp) { return lp.au ? "/api/books/" + lp.au.id + "/marks" : "/api/items/" + lp.ep.id + "/marks"; }
+function markPath(lp, id) { return (lp.au ? "/api/marks/" : "/api/itemmarks/") + id; }
 async function loadMarks(lp) {
 	try {
-		var d = await apiJSON("/api/books/" + lp.au.id + "/marks");
+		var d = await apiJSON(marksPath(lp));
 		if (state.listen !== lp) return;
 		lp.marks = d.marks;
 	} catch (e) { if (state.listen === lp) lp.marks = lp.marks || []; }
@@ -15372,14 +16210,14 @@ function playMark(m) {
 	var lp = state.listen;
 	if (!lp) return;
 	listenGo(m.t, true);
-	clipStop = m.end_t != null ? { book: lp.au.id, t: m.t, end: m.end_t } : null;
+	clipStop = m.end_t != null ? { book: lp.au ? lp.au.id : null, ep: lp.ep ? lp.ep.id : null, t: m.t, end: m.end_t } : null;
 }
 async function addMark() {
 	var lp = state.listen;
-	if (!lp || !lp.au) return;
-	var t = Math.floor(audioPos(lp.au) * 10) / 10;
+	if (!lp) return;
+	var t = Math.floor((lp.au ? audioPos(lp.au) : listenAt()) * 10) / 10;
 	try {
-		var d = await apiJSON("/api/books/" + lp.au.id + "/marks", { method: "POST", json: { t: t } });
+		var d = await apiJSON(marksPath(lp), { method: "POST", json: { t: t } });
 		if (state.listen !== lp) return;
 		lp.marks = (lp.marks || []).concat([d.mark]);
 		renderMarks();
@@ -15418,7 +16256,7 @@ function paintMarkDlg() {
 		if (o.clip) { body.t = Math.max(0, Math.round((at - o.clip) * 10) / 10); body.end_t = at; } else { body.t = at; body.end_t = null; }
 		dlg.close();
 		try {
-			var d = await apiJSON("/api/marks/" + o.m.id, { method: "PATCH", json: body });
+			var d = await apiJSON(markPath(lp, o.m.id), { method: "PATCH", json: body });
 			if (state.listen !== lp) return;
 			lp.marks = lp.marks.map(function (x) { return x.id === d.mark.id ? d.mark : x; });
 			renderMarks();
@@ -15430,7 +16268,7 @@ function paintMarkDlg() {
 		if (o.m.note && !confirm("Delete this bookmark and its note?")) return;
 		dlg.close();
 		try {
-			await apiJSON("/api/marks/" + o.m.id, { method: "DELETE" }).catch(function (e) { if (!/No such/.test(e.message)) throw e; });
+			await apiJSON(markPath(lp, o.m.id), { method: "DELETE" }).catch(function (e) { if (!/No such/.test(e.message)) throw e; });
 			if (state.listen !== lp) return;
 			lp.marks = lp.marks.filter(function (x) { return x.id !== o.m.id; });
 			renderMarks();
@@ -15446,8 +16284,10 @@ function paintMarkDlg() {
 	var audio = $("pAudio");
 	audio.addEventListener("timeupdate", function () {
 		var c = clipStop;
-		if (!c || !player.ab || !player.ep || player.ep.book !== c.book || audio.paused) return;
-		var t = abNow();
+		if (!c || !player.ep || audio.paused) return;
+		var t;
+		if (c.ep != null) { if (player.ep.book || player.ep.id !== c.ep) return; t = audio.currentTime; }
+		else { if (!player.ab || player.ep.book !== c.book) return; t = abNow(); }
 		if (t < c.t - 2 || t > c.end + 2) { clipStop = null; return; }
 		if (t >= c.end - 0.2) { clipStop = null; audio.pause(); }
 	});
@@ -20134,6 +20974,8 @@ async function autoWanted() {
 	});
 	if (autoCfg.eps) {
 		if (now && !now.book && isAudio(now) && !isHosted(now) && !epPlayed(now)) add("ep", now, epGuess(now));
+		// The next few in Up next, so the queue keeps playing offline.
+		queueList().slice(0, 3).forEach(function (ep) { if (!isHosted(ep) && !epPlayed(ep)) add("ep", ep, epGuess(ep)); });
 		var data = await apiJSON("/api/items?view=podcasts&limit=50"), per = {};
 		data.items.map(epFields).forEach(function (ep) {
 			if (!isAudio(ep) || isHosted(ep) || epPlayed(ep)) return;
