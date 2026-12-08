@@ -1,0 +1,22 @@
+# The media catalog's agent on Archive (docs/setup.md, Part 10). Build context:
+# the folder holding this file, Dockerfile and agent.py.
+services:
+  catalog-agent:
+    build: .
+    container_name: catalog-agent
+    restart: unless-stopped
+    environment:
+      READER_URL: https://reader.brandonj.ink
+      CATALOG_AGENT_TOKEN: ${CATALOG_AGENT_TOKEN}
+      PLEX_URL: http://192.168.1.137:32400
+      # Leave PLEX_TOKEN out to read it from Plex's Preferences.xml (below).
+      PLEX_TOKEN: ${PLEX_TOKEN:-}
+      SYNC_MINUTES: "30"
+      # Libraries to leave out, comma separated.
+      PLEX_SKIP_LIBRARIES: ""
+      TZ: America/Chicago
+    volumes:
+      # Plex's settings file, read-only, only for its token (the path on Archive;
+      # adjust it if your Plex container keeps its appdata elsewhere).
+      - "/mnt/user/appdata/Plex-Media-Server/Library/Application Support/Plex Media Server/Preferences.xml:/plex/Preferences.xml:ro"
+    mem_limit: 256m
