@@ -6032,7 +6032,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 <meta name="theme-color" content="#faf4ed" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#232136" media="(prefers-color-scheme: dark)">
 <link rel="icon" type="image/svg+xml" href="__ICON__">
-<title>The Back Alley Catalog</title>
+<title>Back Alley Library Catalog</title>
 <style nonce="__NONCE__">
 	@font-face { font-family: "Fraunces"; src: url(/fonts/fraunces-soft.woff2) format("woff2"); font-weight: 300 700; font-display: swap; }
 	@font-face { font-family: "Fraunces"; src: url(/fonts/fraunces-soft-italic.woff2) format("woff2"); font-weight: 300 700; font-style: italic; font-display: swap; }
@@ -6046,6 +6046,9 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	main { max-width: 1000px; margin: 0 auto; padding: max(20px, env(safe-area-inset-top)) 16px max(32px, env(safe-area-inset-bottom)); }
 	h1 { font: 600 30px/1.15 var(--display); margin: 4px 0 8px; letter-spacing: -.01em; }
 	a { color: var(--accent); }
+	/* The library's icon as a logo beside the title. */
+	.brand { display: flex; align-items: center; gap: 12px; }
+	.brand img { flex: none; width: 40px; height: 40px; border-radius: 9px; box-shadow: 0 1px 3px var(--shadow); }
 	button, input, select { font: inherit; color: inherit; }
 	[hidden] { display: none !important; }
 	.muted { color: var(--muted); }
@@ -6106,11 +6109,11 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 <body>
 <main>
 	<div id="signin" hidden>
-		<h1>The Back Alley Catalog</h1>
+		<h1 class="brand"><img src="/library-icon.svg" alt="" width="40" height="40">Back Alley Library Catalog</h1>
 		<p>Open <a href="/">Reader</a> on this device and sign in with your token first. The catalog uses the same sign-in.</p>
 	</div>
 	<div id="list" hidden>
-		<h1>The Back Alley Catalog</h1>
+		<h1 class="brand"><img src="/library-icon.svg" alt="" width="40" height="40">Back Alley Library Catalog</h1>
 		<p class="sub">Everything in the house, from Plex for now. <a href="/">Reader</a></p>
 		<input id="q" type="search" aria-label="Search" placeholder="Title, creator, series, genre or year" autocomplete="off">
 		<div class="filters">
@@ -6239,7 +6242,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		box.append(h("p", "muted", "Opening…"));
 		api("/api/catalog-entries/" + id).then(function (d) {
 			var e = d.entry;
-			document.title = e.title + " · The Back Alley Catalog";
+			document.title = e.title + " · Back Alley Library Catalog";
 			box.textContent = "";
 			var back = h("a", "up", "‹ Back");
 			back.href = "#";
@@ -6295,7 +6298,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	function route() {
 		var m = location.hash.match(/^#entry-(\d+)$/);
 		if (m) return record(m[1]);
-		document.title = "The Back Alley Catalog";
+		document.title = "Back Alley Library Catalog";
 		show("list");
 		load(false);
 	}
