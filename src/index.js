@@ -6007,9 +6007,13 @@ function catalogPage(env) {
 	// Links to Reader go to its own address, so they still work from the catalog's address.
 	const reader = (httpUrl(env.APP_URL) || "/").replace(/"/g, "&quot;");
 	const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+	// The library card request form uses the family page's Turnstile check, from Cloudflare's own address in a frame.
+	const ts = turnstileOn(env) ? " https://challenges.cloudflare.com" : "";
+	const siteKey = turnstileOn(env) ? env.TURNSTILE_SITE_KEY.replace(/[^\w-]/g, "") : "";
 	const csp = [
 		"default-src 'none'",
-		`script-src 'nonce-${nonce}'`,
+		`script-src 'nonce-${nonce}'${ts}`,
+		`frame-src${ts || " 'none'"}`,
 		`style-src 'nonce-${nonce}'`,
 		"img-src 'self' data: blob:",
 		"font-src 'self'",
@@ -6018,7 +6022,7 @@ function catalogPage(env) {
 		"form-action 'none'",
 		"frame-ancestors 'none'",
 	].join("; ");
-	return new Response(CATALOG_PAGE.replaceAll("__NONCE__", nonce).replaceAll("__READER__", reader).replaceAll("__ICON__", FAMILY_ICON_URI), {
+	return new Response(CATALOG_PAGE.replaceAll("__NONCE__", nonce).replaceAll("__READER__", reader).replaceAll("__TURNSTILE__", siteKey).replaceAll("__ICON__", FAMILY_ICON_URI), {
 		headers: { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": csp, "Referrer-Policy": "no-referrer",
 			"X-Content-Type-Options": "nosniff", "X-Robots-Tag": "noindex", "Cache-Control": "no-cache" },
 	});
@@ -6063,6 +6067,24 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	.brand .theme { flex: none; margin-left: auto; align-self: flex-start; appearance: none; width: 40px; height: 40px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--fg); display: grid; place-items: center; cursor: pointer; padding: 0; }
 	.brand .theme:hover { border-color: var(--accent); color: var(--accent); }
 	.brand .theme:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+	/* The library card request (anyone) and the owner's token sign-in, folded away below it. */
+	.card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px 18px 20px; max-width: 520px; margin: 6px 0 18px; }
+	.card h2 { font: 600 21px/1.2 var(--display); margin: 0 0 12px; }
+	.cform { display: grid; gap: 6px; }
+	.cform label { font-weight: 600; font-size: 14px; margin-top: 8px; }
+	.cform input, .cform textarea { width: 100%; border: 1px solid var(--line); background: var(--bg); border-radius: 10px; padding: 9px 12px; font-size: 16px; min-height: 44px; }
+	.cform textarea { resize: vertical; }
+	.cform .hint { margin: 0; font-size: 13px; color: var(--muted); }
+	.cform .check { margin-top: 10px; min-height: 0; }
+	.primary { appearance: none; border: 0; border-radius: 10px; background: var(--accent); color: var(--on-accent); font-weight: 600; padding: 0 18px; min-height: 44px; cursor: pointer; justify-self: start; margin-top: 12px; }
+	.primary:disabled { opacity: .6; cursor: default; }
+	#cAsk { margin-top: 0; }
+	.cmsg { margin: 0 0 12px; }
+	.cmsg.bad { color: light-dark(#b4637a, #eb6f92); }
+	.hp { position: absolute !important; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
+	.owner { max-width: 520px; color: var(--muted); }
+	.owner summary { cursor: pointer; font-size: 14px; }
+	.owner p { margin: 10px 0 0; font-size: 14px; }
 	.signinform { display: flex; gap: 8px; max-width: 460px; margin: 6px 0 0; }
 	.signinform input { flex: 1; border: 1px solid var(--line); background: var(--card); border-radius: 10px; padding: 9px 12px; font-size: 16px; min-height: 44px; }
 	.signinform button { appearance: none; border: 0; border-radius: 10px; background: var(--accent); color: var(--on-accent); font-weight: 600; padding: 0 18px; min-height: 44px; cursor: pointer; }
@@ -6072,7 +6094,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	.logo .ll { fill: light-dark(#f6c177, #f6c177); }
 	.logo .lg { fill: light-dark(#464261, #232136); }
 	@media (max-width: 600px) { .logo { width: 64px; height: 64px; border-radius: 13px; } .brand > div { min-height: 64px; } .brand h1 { font-size: 26px; } }
-	button, input, select { font: inherit; color: inherit; }
+	button, input, select, textarea { font: inherit; color: inherit; }
 	[hidden] { display: none !important; }
 	.muted { color: var(--muted); }
 	.sub { margin: 0 0 14px; font-size: 14px; color: var(--muted); }
@@ -6133,12 +6155,32 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 <main>
 	<div id="signin" hidden>
 		<header class="brand"><svg class="logo" aria-hidden="true" viewBox="0 0 512 512"><rect class="lb" width="512" height="512"/><g class="ls"><path d="M88 212 256 124 424 212z"/><path d="M88 222 424 222 424 244 88 244z"/><path d="M110 256 144 256 144 388 110 388z"/><path d="M176 256 210 256 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M76 388 436 388 436 420 76 420z"/></g><g class="ll"><path d="M344.6 212 374.9 186.3 424 212z"/><path d="M332.8 222 424 222 424 244 306.8 244z"/><path d="M144 381.9 144 388 136.8 388z"/><path d="M176 354.8 210 326 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M136.8 388 436 388 436 420 99 420z"/></g><path class="lg" d="M230 388v-70a26 26 0 0 1 52 0v70z"/><rect class="lg" y="420" width="512" height="92"/></svg><div><h1>Back Alley Library Catalog</h1>
-		<p>Sign in with your Reader token. On reader.brandonj.ink, signing in to <a href="__READER__">Reader</a> signs you in here too.</p></div><button type="button" class="theme" aria-label="Switch theme"></button></header>
-		<form id="signinform" class="signinform" autocomplete="off">
-			<input id="tok" type="password" aria-label="Reader token" placeholder="Reader token" autocomplete="current-password">
-			<button type="submit">Sign in</button>
-		</form>
-		<p id="signinerr" class="muted" hidden>That token didn't work.</p>
+		<p>Every movie, show, album and book in the house, for library card holders.</p></div><button type="button" class="theme" aria-label="Switch theme"></button></header>
+		<section class="card" aria-labelledby="cardHead">
+			<h2 id="cardHead">Request a library card</h2>
+			<p id="cMsg" class="cmsg" role="status" hidden></p>
+			<button id="cAsk" class="primary" type="button">Request a library card</button>
+			<form id="cForm" class="cform" hidden>
+				<label for="cName">Your name</label>
+				<input id="cName" type="text" maxlength="60" autocomplete="name" autocapitalize="words" required>
+				<label for="cEmail">Your email <span class="muted">(optional)</span></label>
+				<input id="cEmail" type="email" maxlength="254" autocomplete="email" autocapitalize="off" spellcheck="false">
+				<p class="hint">Your library card is sent here once it's approved.</p>
+				<label for="cNote">How do I know you? <span class="muted">(optional)</span></label>
+				<textarea id="cNote" maxlength="300" rows="3"></textarea>
+				<div class="hp" aria-hidden="true"><label for="cSite">Website</label><input id="cSite" type="text" tabindex="-1" autocomplete="off"></div>
+				<div id="cCheck" class="check"></div>
+				<button id="cSend" class="primary" type="submit">Send my request</button>
+			</form>
+		</section>
+		<details class="owner"><summary>Owner sign-in</summary>
+			<p class="muted">Sign in with your Reader token. On reader.brandonj.ink, signing in to <a href="__READER__">Reader</a> signs you in here too.</p>
+			<form id="signinform" class="signinform" autocomplete="off">
+				<input id="tok" type="password" aria-label="Reader token" placeholder="Reader token" autocomplete="current-password">
+				<button type="submit">Sign in</button>
+			</form>
+			<p id="signinerr" class="muted" hidden>That token didn't work.</p>
+		</details>
 	</div>
 	<div id="list" hidden>
 		<header class="brand"><svg class="logo" aria-hidden="true" viewBox="0 0 512 512"><rect class="lb" width="512" height="512"/><g class="ls"><path d="M88 212 256 124 424 212z"/><path d="M88 222 424 222 424 244 88 244z"/><path d="M110 256 144 256 144 388 110 388z"/><path d="M176 256 210 256 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M76 388 436 388 436 420 76 420z"/></g><g class="ll"><path d="M344.6 212 374.9 186.3 424 212z"/><path d="M332.8 222 424 222 424 244 306.8 244z"/><path d="M144 381.9 144 388 136.8 388z"/><path d="M176 354.8 210 326 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M136.8 388 436 388 436 420 99 420z"/></g><path class="lg" d="M230 388v-70a26 26 0 0 1 52 0v70z"/><rect class="lg" y="420" width="512" height="92"/></svg><div><h1>Back Alley Library Catalog</h1>
@@ -6196,7 +6238,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	function h(tag, cls, text) { var el = document.createElement(tag); if (cls) el.className = cls; if (text != null) el.textContent = text; return el; }
 	function api(path) {
 		return fetch(path, { headers: { Authorization: "Bearer " + token() } }).then(function (res) {
-			if (res.status === 401) { if (token()) $("signinerr").hidden = false; show("signin"); throw new Error("Unauthorized"); }
+			if (res.status === 401) { if (token()) { $("signinerr").hidden = false; $("signinerr").closest("details").open = true; } show("signin"); throw new Error("Unauthorized"); }
 			return res.json().then(function (d) { if (!res.ok) throw new Error(d.error || "HTTP " + res.status); return d; });
 		});
 	}
@@ -6349,6 +6391,55 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		show("list");
 		load(false);
 	}
+	// A library card request, as on the family page's landing (POST /api/family/request, same guards). It waits on
+	// Reader's Family screen for the owner to approve or decline.
+	var SITE_KEY = "__TURNSTILE__", checkToken = "", checkId = null;
+	function cardRead() { try { return localStorage.getItem("cardRequested"); } catch (e) { return null; } }
+	function cardSay(msg, bad) { $("cMsg").textContent = msg; $("cMsg").className = "cmsg" + (bad ? " bad" : ""); $("cMsg").hidden = !msg; }
+	if (cardRead()) { cardSay("Your request is in. You'll get your library card once it's approved."); $("cAsk").textContent = "Request again"; }
+	function startCheck() {
+		if (!SITE_KEY || checkId != null) return;
+		checkId = "loading";
+		window.onTurnstileLoad = function () {
+			checkId = window.turnstile.render("#cCheck", {
+				sitekey: SITE_KEY, theme: themeNow(), action: "library-card",
+				callback: function (t) { checkToken = t; },
+				"expired-callback": function () { checkToken = ""; },
+				"error-callback": function () { checkToken = ""; }
+			});
+		};
+		var sc = document.createElement("script");
+		sc.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onTurnstileLoad";
+		sc.async = true;
+		sc.nonce = "__NONCE__";
+		sc.onerror = function () { checkId = null; $("cCheck").textContent = "The check couldn't load. Turn off any blocker for this page, then reload."; };
+		document.head.append(sc);
+	}
+	$("cAsk").addEventListener("click", function () { $("cAsk").hidden = true; cardSay(""); $("cForm").hidden = false; startCheck(); $("cName").focus(); });
+	$("cForm").addEventListener("submit", function (ev) {
+		ev.preventDefault();
+		var name = $("cName").value.trim();
+		if (!name) { $("cName").focus(); return; }
+		if (SITE_KEY && !checkToken) { cardSay("One moment: the check below isn't done yet.", true); return; }
+		$("cSend").disabled = true;
+		fetch("/api/family/request", { method: "POST", headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ name: name, email: $("cEmail").value.trim(), note: $("cNote").value.trim(), website: $("cSite").value, check: checkToken }) })
+			.then(function (res) {
+				return res.json().catch(function () { return {}; }).then(function (d) {
+					if (!res.ok) {
+						// A check token works once; a fresh one for the next try.
+						checkToken = "";
+						if (window.turnstile && checkId != null && checkId !== "loading") window.turnstile.reset(checkId);
+						throw new Error(d.error || "That didn't go through. Please try again.");
+					}
+					try { localStorage.setItem("cardRequested", "1"); } catch (e) {}
+					$("cForm").hidden = true;
+					cardSay("Thanks, " + name + ". Your request is in. You'll get your library card once it's approved.");
+				});
+			})
+			.catch(function (err) { cardSay(err.message, true); })
+			.then(function () { $("cSend").disabled = false; });
+	});
 	$("signinform").addEventListener("submit", function (ev) {
 		ev.preventDefault();
 		var t = $("tok").value.trim();
