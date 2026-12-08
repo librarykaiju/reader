@@ -16,7 +16,7 @@ services:
       PLEX_SKIP_LIBRARIES: ""
       TZ: America/Chicago
     volumes:
-      # Plex's settings file, read-only, only for its token. The path is the
-      # linuxserver Plex container's; adjust it to where yours keeps it.
-      - "/mnt/user/appdata/plex/Library/Application Support/Plex Media Server/Preferences.xml:/plex/Preferences.xml:ro"
+      # Plex's settings file, read-only, only for its token (the path on Archive;
+      # adjust it if your Plex container keeps its appdata elsewhere).
+      - "/mnt/user/appdata/Plex-Media-Server/Library/Application Support/Plex Media Server/Preferences.xml:/plex/Preferences.xml:ro"
     mem_limit: 256m
