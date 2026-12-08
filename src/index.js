@@ -5817,7 +5817,8 @@ async function removePerson(env, id) {
 //   entrypoint = "LibraryAdmin"
 // Nothing here is reachable from the internet, so it takes no token. The calling
 // Worker decides who may use it (the start page checks its Access login is the owner).
-//   overview()       -> {people, requests, activity, totals, app_url}
+//   overview()       -> {people, requests, activity: {downloads, reads, listens}, totals, app_url}
+//                    activity is counts for the last ACTIVITY_DAYS days, nothing about which books
 //   approve(id)      a waiting request -> {person, code, link, email}: makes their invite link
 //   newLink(id)      -> {person, code, link, email}: a fresh link; signs out their devices
 //   revoke(id)       signs out every device and cancels any unused link; they stay listed
@@ -5864,35 +5865,28 @@ function cardState(p, now) {
 async function libraryOverview(env) {
 	const now = Date.now(), since = now - ACTIVITY_DAYS * 86400000;
 	const { results: people } = await env.DB.prepare(
-		`SELECT ${PERSON_COLUMNS}, invite_hash IS NOT NULL AS invited,
-		(SELECT COUNT(*) FROM downloads d WHERE d.person_id = people.id AND d.at > ?) AS recent_downloads
+		`SELECT ${PERSON_COLUMNS}, invite_hash IS NOT NULL AS invited
 		FROM people ORDER BY requested_at IS NULL, last_seen_at IS NULL, last_seen_at DESC, name COLLATE NOCASE`,
-	).bind(since).all();
+	).all();
 	for (const p of people) {
 		p.signed_in = !!p.signed_in;
 		p.invited = !!p.invited;
 		p.state = cardState(p, now);
 	}
-	const downloads = env.DB.prepare(
-		`SELECT 'download' AS kind, d.at, d.person_id, p.name AS person, b.id AS book_id, b.title, b.author, NULL AS pct
-		FROM downloads d JOIN people p ON p.id = d.person_id JOIN books b ON b.id = d.book_id
-		WHERE d.at > ? ORDER BY d.at DESC LIMIT 80`,
-	).bind(since).all();
-	// Reading online and listening (the shelf's places): one row per person, book and kind, kept current.
-	const places = env.DB.prepare(
-		`SELECT f.kind, f.updated_at AS at, f.person_id, p.name AS person, b.id AS book_id, b.title, b.author, f.pct
-		FROM family_places f JOIN people p ON p.id = f.person_id JOIN books b ON b.id = f.book_id
-		WHERE f.updated_at > ? ORDER BY f.updated_at DESC LIMIT 80`,
-	).bind(since).all().catch(() => ({ results: [] }));
-	const [{ results: dl }, { results: pl }] = await Promise.all([downloads, places]);
-	const activity = dl.concat(pl).sort((a, b) => b.at - a.at).slice(0, 80);
+	// Counts only, by category: no titles and no progress leave this Worker.
+	const count = (sql) => env.DB.prepare(sql).bind(since).first("n").catch(() => 0);
+	const [downloads, reads, listens] = await Promise.all([
+		count("SELECT COUNT(*) AS n FROM downloads WHERE at > ?"),
+		count("SELECT COUNT(*) AS n FROM family_places WHERE kind = 'read' AND updated_at > ?"),
+		count("SELECT COUNT(*) AS n FROM family_places WHERE kind = 'listen' AND updated_at > ?"),
+	]);
+	const activity = { downloads, reads, listens };
 	const requests = people.filter((p) => p.state === "request").sort((a, b) => b.requested_at - a.requested_at);
 	const totals = {
 		active: people.filter((p) => p.state === "active").length,
 		invited: people.filter((p) => p.state === "invited").length,
 		requests: requests.length,
 		seen_week: people.filter((p) => p.last_seen_at > now - 7 * 86400000).length,
-		downloads: dl.length,
 		days: ACTIVITY_DAYS,
 	};
 	return { people: people.filter((p) => p.state !== "request"), requests, activity, totals, app_url: libraryAppUrl(env) };
