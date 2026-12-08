@@ -280,9 +280,12 @@ export default {
 		const url = new URL(request.url);
 		const from = request.headers.get("Origin");
 		if (url.pathname === "/api/export" && from && from !== url.origin) return exportAcross(request, env, from).catch(errorJSON);
+		// The catalog's own address (CATALOG_HOST, catalog.brandonj.ink) opens the catalog at /.
+		const onCatalogHost = !!env.CATALOG_HOST && url.hostname === env.CATALOG_HOST.trim().toLowerCase();
+		if ((url.pathname === "/" || url.pathname === "/catalog") && onCatalogHost && (request.method === "GET" || request.method === "HEAD")) return catalogPage(env);
 		if (url.pathname === "/" && (request.method === "GET" || request.method === "HEAD")) return page();
 		if (url.pathname === "/library" && (request.method === "GET" || request.method === "HEAD")) return familyPage(env);
-		if (url.pathname === "/catalog" && (request.method === "GET" || request.method === "HEAD")) return catalogPage();
+		if (url.pathname === "/catalog" && (request.method === "GET" || request.method === "HEAD")) return catalogPage(env);
 		// Browsers keep the #invite=... part across a redirect, so old links still sign in.
 		if (url.pathname === "/family" && (request.method === "GET" || request.method === "HEAD")) return Response.redirect(new URL("/library" + url.search, url), 301);
 		if (url.pathname === "/sw.js" && request.method === "GET") return serviceWorker();
@@ -6000,7 +6003,9 @@ async function catalogCover(env, id) {
 
 // The owner's catalog page at /catalog. It reads the token the app keeps on
 // this device, so it opens signed in wherever the app is.
-function catalogPage() {
+function catalogPage(env) {
+	// Links to Reader go to its own address, so they still work from the catalog's address.
+	const reader = (httpUrl(env.APP_URL) || "/").replace(/"/g, "&quot;");
 	const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
 	const csp = [
 		"default-src 'none'",
@@ -6013,13 +6018,14 @@ function catalogPage() {
 		"form-action 'none'",
 		"frame-ancestors 'none'",
 	].join("; ");
-	return new Response(CATALOG_PAGE.replaceAll("__NONCE__", nonce).replaceAll("__ICON__", FAMILY_ICON_URI), {
+	return new Response(CATALOG_PAGE.replaceAll("__NONCE__", nonce).replaceAll("__READER__", reader).replaceAll("__ICON__", FAMILY_ICON_URI), {
 		headers: { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": csp, "Referrer-Policy": "no-referrer",
 			"X-Content-Type-Options": "nosniff", "X-Robots-Tag": "noindex", "Cache-Control": "no-cache" },
 	});
 }
 
-// The /catalog page (catalogPage). Sepia, like the family library, with the
+// The /catalog page (catalogPage). Rosé Pine colors (Dawn when the device is light, Moon when
+// it's dark), with the family library's fonts and record layout and the
 // library's record layout. No template literals inside: it is one String.raw.
 const CATALOG_PAGE = String.raw`<!doctype html>
 <html lang="en">
@@ -6027,20 +6033,45 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<meta name="color-scheme" content="light">
-<meta name="theme-color" content="#f4ecd8">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#faf4ed" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#232136" media="(prefers-color-scheme: dark)">
 <link rel="icon" type="image/svg+xml" href="__ICON__">
-<title>The Back Alley Catalog</title>
+<title>Back Alley Library Catalog</title>
+<script nonce="__NONCE__">try { var t = localStorage.getItem("catalogTheme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch (e) {}</script>
 <style nonce="__NONCE__">
 	@font-face { font-family: "Fraunces"; src: url(/fonts/fraunces-soft.woff2) format("woff2"); font-weight: 300 700; font-display: swap; }
 	@font-face { font-family: "Fraunces"; src: url(/fonts/fraunces-soft-italic.woff2) format("woff2"); font-weight: 300 700; font-style: italic; font-display: swap; }
-	:root { --bg: #f4ecd8; --fg: #3b3024; --muted: #7b6c58; --line: #e2d6bb; --card: #f9f2e2; --sel: #eadfc4; --accent: #8a4b14; --on-accent: #fff;
-		--display: "Fraunces", ui-serif, Georgia, serif; --sans: -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif; color-scheme: light; }
+	/* Rosé Pine Dawn (light) and Moon (dark): base, text, subtle, highlight med, surface, overlay; pine and iris as the accent. */
+	:root { --bg: light-dark(#faf4ed, #232136); --fg: light-dark(#575279, #e0def4); --muted: light-dark(#797593, #908caa); --line: light-dark(#dfdad9, #44415a);
+		--card: light-dark(#fffaf3, #2a273f); --sel: light-dark(#f2e9e1, #393552); --accent: light-dark(#286983, #c4a7e7); --on-accent: light-dark(#fffaf3, #232136);
+		--badge: light-dark(rgba(255,250,243,.94), rgba(35,33,54,.92)); --shadow: light-dark(rgba(87,82,121,.22), rgba(0,0,0,.45));
+		--display: "Fraunces", ui-serif, Georgia, serif; --sans: -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif; color-scheme: light dark; }
 	* { box-sizing: border-box; min-width: 0; }
 	body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.45 var(--sans); overflow-x: hidden; }
 	main { max-width: 1000px; margin: 0 auto; padding: max(20px, env(safe-area-inset-top)) 16px max(32px, env(safe-area-inset-bottom)); }
 	h1 { font: 600 30px/1.15 var(--display); margin: 4px 0 8px; letter-spacing: -.01em; }
 	a { color: var(--accent); }
+	/* The library's icon as a logo, in Rose Pine colors: a night sky (Dawn text / Moon surface), the building in shadow
+	   (Dawn subtle / Moon highlight high), the shaft of light in gold, the ground (Dawn / Moon base, darker). It is as tall
+	   as the title and the line under it, so its bottom edge sits just above the search box. */
+	.brand { display: flex; align-items: flex-end; gap: 14px; margin: 4px 0 14px; }
+	.brand > div { display: flex; flex-direction: column; justify-content: flex-end; min-height: 76px; }
+	.brand h1 { margin: 0 0 4px; }
+	.brand .sub, .brand p { margin: 0; }
+	:root[data-theme=light] { color-scheme: light; } :root[data-theme=dark] { color-scheme: dark; }
+	.brand .theme { flex: none; margin-left: auto; align-self: flex-start; appearance: none; width: 40px; height: 40px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--fg); display: grid; place-items: center; cursor: pointer; padding: 0; }
+	.brand .theme:hover { border-color: var(--accent); color: var(--accent); }
+	.brand .theme:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+	.signinform { display: flex; gap: 8px; max-width: 460px; margin: 6px 0 0; }
+	.signinform input { flex: 1; border: 1px solid var(--line); background: var(--card); border-radius: 10px; padding: 9px 12px; font-size: 16px; min-height: 44px; }
+	.signinform button { appearance: none; border: 0; border-radius: 10px; background: var(--accent); color: var(--on-accent); font-weight: 600; padding: 0 18px; min-height: 44px; cursor: pointer; }
+	.logo { flex: none; width: 76px; height: 76px; border-radius: 15px; box-shadow: 0 1px 4px var(--shadow); display: block; }
+	.logo .lb { fill: light-dark(#575279, #2a273f); }
+	.logo .ls { fill: light-dark(#797593, #56526e); }
+	.logo .ll { fill: light-dark(#f6c177, #f6c177); }
+	.logo .lg { fill: light-dark(#464261, #232136); }
+	@media (max-width: 600px) { .logo { width: 64px; height: 64px; border-radius: 13px; } .brand > div { min-height: 64px; } .brand h1 { font-size: 26px; } }
 	button, input, select { font: inherit; color: inherit; }
 	[hidden] { display: none !important; }
 	.muted { color: var(--muted); }
@@ -6054,15 +6085,15 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	.count { font-size: 14px; margin: 10px 0 0; color: var(--muted); }
 	.covers { list-style: none; margin: 14px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 22px 14px; align-items: start; }
 	.covers a { display: flex; flex-direction: column; gap: 3px; color: inherit; text-decoration: none; }
-	.cover { position: relative; aspect-ratio: 2 / 3; border-radius: 5px; overflow: hidden; background: var(--sel); box-shadow: 0 1px 4px rgba(0,0,0,.22); margin-bottom: 5px; }
+	.cover { position: relative; aspect-ratio: 2 / 3; border-radius: 5px; overflow: hidden; background: var(--sel); box-shadow: 0 1px 4px var(--shadow); margin-bottom: 5px; }
 	.cover.sq { aspect-ratio: 1; }
 	.cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
 	.gencover { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 8px; padding: 14% 11%; text-align: center;
-		color: #fbf7ee; font-family: var(--display); outline: 1px solid rgba(255,255,255,.35); outline-offset: -7px;
+		color: #fffaf3; font-family: var(--display); outline: 1px solid rgba(255,255,255,.35); outline-offset: -7px;
 		background-image: linear-gradient(90deg, rgba(0,0,0,.28), rgba(0,0,0,0) 7%, rgba(255,255,255,.06) 9%, rgba(0,0,0,0) 12%); }
 	.gencover .gt { font-weight: 600; font-size: 15px; line-height: 1.2; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; overflow: hidden; }
 	.gencover .ga { font-size: 12px; font-style: italic; opacity: .85; overflow-wrap: anywhere; }
-	.badge { position: absolute; left: 6px; bottom: 6px; background: rgba(249,242,226,.94); color: var(--fg); border-radius: 4px; font: 600 10.5px/1 var(--sans); padding: 4px 6px; }
+	.badge { position: absolute; left: 6px; bottom: 6px; background: var(--badge); color: var(--fg); border-radius: 4px; font: 600 10.5px/1 var(--sans); padding: 4px 6px; }
 	.ct { font: 600 15px/1.25 var(--display); overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 	.ca { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 	.empty { color: var(--muted); padding: 24px 0; text-align: center; }
@@ -6101,12 +6132,17 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 <body>
 <main>
 	<div id="signin" hidden>
-		<h1>The Back Alley Catalog</h1>
-		<p>Open <a href="/">Reader</a> on this device and sign in with your token first. The catalog uses the same sign-in.</p>
+		<header class="brand"><svg class="logo" aria-hidden="true" viewBox="0 0 512 512"><rect class="lb" width="512" height="512"/><g class="ls"><path d="M88 212 256 124 424 212z"/><path d="M88 222 424 222 424 244 88 244z"/><path d="M110 256 144 256 144 388 110 388z"/><path d="M176 256 210 256 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M76 388 436 388 436 420 76 420z"/></g><g class="ll"><path d="M344.6 212 374.9 186.3 424 212z"/><path d="M332.8 222 424 222 424 244 306.8 244z"/><path d="M144 381.9 144 388 136.8 388z"/><path d="M176 354.8 210 326 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M136.8 388 436 388 436 420 99 420z"/></g><path class="lg" d="M230 388v-70a26 26 0 0 1 52 0v70z"/><rect class="lg" y="420" width="512" height="92"/></svg><div><h1>Back Alley Library Catalog</h1>
+		<p>Sign in with your Reader token. On reader.brandonj.ink, signing in to <a href="__READER__">Reader</a> signs you in here too.</p></div><button type="button" class="theme" aria-label="Switch theme"></button></header>
+		<form id="signinform" class="signinform" autocomplete="off">
+			<input id="tok" type="password" aria-label="Reader token" placeholder="Reader token" autocomplete="current-password">
+			<button type="submit">Sign in</button>
+		</form>
+		<p id="signinerr" class="muted" hidden>That token didn't work.</p>
 	</div>
 	<div id="list" hidden>
-		<h1>The Back Alley Catalog</h1>
-		<p class="sub">Everything in the house, from Plex for now. <a href="/">Reader</a></p>
+		<header class="brand"><svg class="logo" aria-hidden="true" viewBox="0 0 512 512"><rect class="lb" width="512" height="512"/><g class="ls"><path d="M88 212 256 124 424 212z"/><path d="M88 222 424 222 424 244 88 244z"/><path d="M110 256 144 256 144 388 110 388z"/><path d="M176 256 210 256 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M76 388 436 388 436 420 76 420z"/></g><g class="ll"><path d="M344.6 212 374.9 186.3 424 212z"/><path d="M332.8 222 424 222 424 244 306.8 244z"/><path d="M144 381.9 144 388 136.8 388z"/><path d="M176 354.8 210 326 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M136.8 388 436 388 436 420 99 420z"/></g><path class="lg" d="M230 388v-70a26 26 0 0 1 52 0v70z"/><rect class="lg" y="420" width="512" height="92"/></svg><div><h1>Back Alley Library Catalog</h1>
+		<p class="sub">Everything in the house, from Plex for now. <a href="__READER__">Reader</a></p></div><button type="button" class="theme" aria-label="Switch theme"></button></header>
 		<input id="q" type="search" aria-label="Search" placeholder="Title, creator, series, genre or year" autocomplete="off">
 		<div class="filters">
 			<div id="types" class="chips" role="group" aria-label="Format"></div>
@@ -6121,12 +6157,32 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 </main>
 <script nonce="__NONCE__">
 (function () {
+	// Light/dark: follows the device until the button is pressed, then keeps that choice on this device.
+	var THEME_KEY = "catalogTheme", DARK = matchMedia("(prefers-color-scheme: dark)");
+	var SUN = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>';
+	var MOON = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>';
+	function themeNow() { var t = document.documentElement.dataset.theme; return t === "light" || t === "dark" ? t : (DARK.matches ? "dark" : "light"); }
+	function paintTheme() {
+		var dark = themeNow() === "dark", chosen = document.documentElement.dataset.theme;
+		document.querySelectorAll(".theme").forEach(function (b) { b.innerHTML = dark ? SUN : MOON; b.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme"); b.title = dark ? "Light theme" : "Dark theme"; });
+		document.querySelectorAll('meta[name="theme-color"]').forEach(function (m) { var d = chosen ? chosen === "dark" : m.media.indexOf("dark") >= 0; m.content = d ? "#232136" : "#faf4ed"; });
+	}
+	document.addEventListener("click", function (e) {
+		if (!e.target.closest || !e.target.closest(".theme")) return;
+		var t = themeNow() === "dark" ? "light" : "dark";
+		document.documentElement.dataset.theme = t;
+		try { localStorage.setItem(THEME_KEY, t); } catch (x) {}
+		paintTheme();
+	});
+	DARK.addEventListener("change", paintTheme);
+	paintTheme();
 	var TYPES = [["", "All"], ["movie", "Movies"], ["tv", "TV"], ["music", "Music"], ["video", "Videos"], ["book", "Books"], ["audiobook", "Audiobooks"], ["comic", "Comics"]];
 	var KIND = { movie: "Movie", tv: "TV series", music: "Album", video: "Video", book: "Ebook", audiobook: "Audiobook", comic: "Comic series" };
 	var SOURCE = { plex: "Plex", abs: "Audiobookshelf", komga: "Komga" };
 	var OPEN = { plex: "Open in Plex", abs: "Open in Audiobookshelf", komga: "Open in Komga" };
 	var INSIDE = { tv: "Seasons", music: "Tracks", audiobook: "Chapters", comic: "Issues", video: "Parts" };
-	var CLOTH = ["#7a4a1e", "#355247", "#8a6d1f", "#2f4057", "#5a3550", "#8e3b2a", "#2e5c5c", "#4a4a52", "#6b5a2a", "#3d5a2f"];
+	// Drawn covers in Rosé Pine Dawn's colors (love, pine, foam, iris, rose, text, subtle), deep enough for light lettering in both themes.
+	var CLOTH = ["#b4637a", "#286983", "#3e7d87", "#7d6898", "#b86f6b", "#575279", "#6d6890", "#3e8fb0", "#9a5468", "#56949f"];
 	// The library's spine labels (callNumber in the family page), with a format first for what isn't a book.
 	var SPINE = [["fantasy", "FAN"], ["science fiction", "SF"], ["sci-fi", "SF"], ["horror", "HOR"], ["myster", "MYS"], ["thriller", "THR"], ["romance", "ROM"],
 		["western", "WES"], ["comedy", "COM"], ["drama", "DRA"], ["animation", "ANI"], ["documentary", "DOC"], ["family", "FAM"], ["children", "FAM"], ["kids", "FAM"],
@@ -6140,7 +6196,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	function h(tag, cls, text) { var el = document.createElement(tag); if (cls) el.className = cls; if (text != null) el.textContent = text; return el; }
 	function api(path) {
 		return fetch(path, { headers: { Authorization: "Bearer " + token() } }).then(function (res) {
-			if (res.status === 401) { show("signin"); throw new Error("Unauthorized"); }
+			if (res.status === 401) { if (token()) $("signinerr").hidden = false; show("signin"); throw new Error("Unauthorized"); }
 			return res.json().then(function (d) { if (!res.ok) throw new Error(d.error || "HTTP " + res.status); return d; });
 		});
 	}
@@ -6233,7 +6289,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		box.append(h("p", "muted", "Opening…"));
 		api("/api/catalog-entries/" + id).then(function (d) {
 			var e = d.entry;
-			document.title = e.title + " · The Back Alley Catalog";
+			document.title = e.title + " · Back Alley Library Catalog";
 			box.textContent = "";
 			var back = h("a", "up", "‹ Back");
 			back.href = "#";
@@ -6289,10 +6345,17 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	function route() {
 		var m = location.hash.match(/^#entry-(\d+)$/);
 		if (m) return record(m[1]);
-		document.title = "The Back Alley Catalog";
+		document.title = "Back Alley Library Catalog";
 		show("list");
 		load(false);
 	}
+	$("signinform").addEventListener("submit", function (ev) {
+		ev.preventDefault();
+		var t = $("tok").value.trim();
+		if (!t) return;
+		try { localStorage.setItem("readerToken", t); } catch (e) {}
+		location.reload();
+	});
 	if (!token()) { show("signin"); return; }
 	$("q").addEventListener("input", function () { clearTimeout(timer); timer = setTimeout(function () { state.q = $("q").value.trim(); load(false); }, 200); });
 	$("genre").addEventListener("change", function () { state.genre = $("genre").value; load(false); });
@@ -6361,7 +6424,7 @@ function json(data, status = 200) {
 	});
 }
 
-// The page gets a fresh nonce per load for its one inline <script> and
+// The page gets a fresh nonce per load for its inline <script>s and
 // <style>; nothing else inline may run. pdf.js comes from cdnjs (its worker
 // is started from a blob: wrapper that imports the cdnjs file); its CMaps
 // and standard fonts come from jsDelivr because cdnjs doesn't carry them.
