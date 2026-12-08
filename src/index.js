@@ -6033,6 +6033,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 <meta name="theme-color" content="#232136" media="(prefers-color-scheme: dark)">
 <link rel="icon" type="image/svg+xml" href="__ICON__">
 <title>Back Alley Library Catalog</title>
+<script nonce="__NONCE__">try { var t = localStorage.getItem("catalogTheme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch (e) {}</script>
 <style nonce="__NONCE__">
 	@font-face { font-family: "Fraunces"; src: url(/fonts/fraunces-soft.woff2) format("woff2"); font-weight: 300 700; font-display: swap; }
 	@font-face { font-family: "Fraunces"; src: url(/fonts/fraunces-soft-italic.woff2) format("woff2"); font-weight: 300 700; font-style: italic; font-display: swap; }
@@ -6053,6 +6054,10 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	.brand > div { display: flex; flex-direction: column; justify-content: flex-end; min-height: 76px; }
 	.brand h1 { margin: 0 0 4px; }
 	.brand .sub, .brand p { margin: 0; }
+	:root[data-theme=light] { color-scheme: light; } :root[data-theme=dark] { color-scheme: dark; }
+	.brand .theme { flex: none; margin-left: auto; align-self: flex-start; appearance: none; width: 40px; height: 40px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--fg); display: grid; place-items: center; cursor: pointer; padding: 0; }
+	.brand .theme:hover { border-color: var(--accent); color: var(--accent); }
+	.brand .theme:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 	.logo { flex: none; width: 76px; height: 76px; border-radius: 15px; box-shadow: 0 1px 4px var(--shadow); display: block; }
 	.logo .lb { fill: light-dark(#575279, #2a273f); }
 	.logo .ls { fill: light-dark(#797593, #56526e); }
@@ -6120,11 +6125,11 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 <main>
 	<div id="signin" hidden>
 		<header class="brand"><svg class="logo" aria-hidden="true" viewBox="0 0 512 512"><rect class="lb" width="512" height="512"/><g class="ls"><path d="M88 212 256 124 424 212z"/><path d="M88 222 424 222 424 244 88 244z"/><path d="M110 256 144 256 144 388 110 388z"/><path d="M176 256 210 256 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M76 388 436 388 436 420 76 420z"/></g><g class="ll"><path d="M344.6 212 374.9 186.3 424 212z"/><path d="M332.8 222 424 222 424 244 306.8 244z"/><path d="M144 381.9 144 388 136.8 388z"/><path d="M176 354.8 210 326 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M136.8 388 436 388 436 420 99 420z"/></g><path class="lg" d="M230 388v-70a26 26 0 0 1 52 0v70z"/><rect class="lg" y="420" width="512" height="92"/></svg><div><h1>Back Alley Library Catalog</h1>
-		<p>Open <a href="/">Reader</a> on this device and sign in with your token first. The catalog uses the same sign-in.</p></div></header>
+		<p>Open <a href="/">Reader</a> on this device and sign in with your token first. The catalog uses the same sign-in.</p></div><button type="button" class="theme" aria-label="Switch theme"></button></header>
 	</div>
 	<div id="list" hidden>
 		<header class="brand"><svg class="logo" aria-hidden="true" viewBox="0 0 512 512"><rect class="lb" width="512" height="512"/><g class="ls"><path d="M88 212 256 124 424 212z"/><path d="M88 222 424 222 424 244 88 244z"/><path d="M110 256 144 256 144 388 110 388z"/><path d="M176 256 210 256 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M76 388 436 388 436 420 76 420z"/></g><g class="ll"><path d="M344.6 212 374.9 186.3 424 212z"/><path d="M332.8 222 424 222 424 244 306.8 244z"/><path d="M144 381.9 144 388 136.8 388z"/><path d="M176 354.8 210 326 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M136.8 388 436 388 436 420 99 420z"/></g><path class="lg" d="M230 388v-70a26 26 0 0 1 52 0v70z"/><rect class="lg" y="420" width="512" height="92"/></svg><div><h1>Back Alley Library Catalog</h1>
-		<p class="sub">Everything in the house, from Plex for now. <a href="/">Reader</a></p></div></header>
+		<p class="sub">Everything in the house, from Plex for now. <a href="/">Reader</a></p></div><button type="button" class="theme" aria-label="Switch theme"></button></header>
 		<input id="q" type="search" aria-label="Search" placeholder="Title, creator, series, genre or year" autocomplete="off">
 		<div class="filters">
 			<div id="types" class="chips" role="group" aria-label="Format"></div>
@@ -6139,6 +6144,25 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 </main>
 <script nonce="__NONCE__">
 (function () {
+	// Light/dark: follows the device until the button is pressed, then keeps that choice on this device.
+	var THEME_KEY = "catalogTheme", DARK = matchMedia("(prefers-color-scheme: dark)");
+	var SUN = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>';
+	var MOON = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>';
+	function themeNow() { var t = document.documentElement.dataset.theme; return t === "light" || t === "dark" ? t : (DARK.matches ? "dark" : "light"); }
+	function paintTheme() {
+		var dark = themeNow() === "dark", chosen = document.documentElement.dataset.theme;
+		document.querySelectorAll(".theme").forEach(function (b) { b.innerHTML = dark ? SUN : MOON; b.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme"); b.title = dark ? "Light theme" : "Dark theme"; });
+		document.querySelectorAll('meta[name="theme-color"]').forEach(function (m) { var d = chosen ? chosen === "dark" : m.media.indexOf("dark") >= 0; m.content = d ? "#232136" : "#faf4ed"; });
+	}
+	document.addEventListener("click", function (e) {
+		if (!e.target.closest || !e.target.closest(".theme")) return;
+		var t = themeNow() === "dark" ? "light" : "dark";
+		document.documentElement.dataset.theme = t;
+		try { localStorage.setItem(THEME_KEY, t); } catch (x) {}
+		paintTheme();
+	});
+	DARK.addEventListener("change", paintTheme);
+	paintTheme();
 	var TYPES = [["", "All"], ["movie", "Movies"], ["tv", "TV"], ["music", "Music"], ["video", "Videos"], ["book", "Books"], ["audiobook", "Audiobooks"], ["comic", "Comics"]];
 	var KIND = { movie: "Movie", tv: "TV series", music: "Album", video: "Video", book: "Ebook", audiobook: "Audiobook", comic: "Comic series" };
 	var SOURCE = { plex: "Plex", abs: "Audiobookshelf", komga: "Komga" };
@@ -6380,7 +6404,7 @@ function json(data, status = 200) {
 	});
 }
 
-// The page gets a fresh nonce per load for its one inline <script> and
+// The page gets a fresh nonce per load for its inline <script>s and
 // <style>; nothing else inline may run. pdf.js comes from cdnjs (its worker
 // is started from a blob: wrapper that imports the cdnjs file); its CMaps
 // and standard fonts come from jsDelivr because cdnjs doesn't carry them.
