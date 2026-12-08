@@ -479,7 +479,7 @@ MeTube doesn't put the video's address in the file name, so the finder looks it 
 
 ## Part 10: The media catalog (Plex for now)
 
-`/catalog` is one searchable catalog of everything in the house, in Rosé Pine colors (Dawn on a light device, Moon on a dark one) with the family library's fonts and record layout: one entry per movie, TV series, album or video, each with its cover, creators, genres, blurb, seasons or tracks, a call number like the library's (`FILM SF PIK`, `TV COM VAR`, `CD FOLK LAM`) and an **Open in Plex** button. For now only you see it, signed in with Reader's token on the same device. Audiobookshelf, Komga, editing and library cards come later.
+`/catalog` is one searchable catalog of everything in the house, in Rosé Pine colors (Dawn on a light device, Moon on a dark one) with the family library's fonts and record layout: one entry per movie, TV series, album or video, each with its cover, creators, genres, blurb, seasons or tracks, a call number like the library's (`FILM SF PIK`, `TV COM VAR`, `CD FOLK LAM`) and an **Open in Plex** button. It also has its own address, `https://catalog.brandonj.ink`, which opens the same catalog. For now only you see it: sign in there once with Reader's token (each address keeps its own sign-in). It has a light/dark button beside the title that follows the device until you press it. Audiobookshelf, Komga, editing and library cards come later.
 
 The entries come from the catalog agent, a small container on Archive (`catalog-agent/` in this repo). Every 30 minutes it reads Plex over the LAN and sends Reader what's new or changed, with covers. Nothing at home is opened to the internet; the agent only calls out. Something Plex no longer has is hidden at the end of a run, never deleted; a run that fails partway, or sees less than half of what's there, hides nothing.
 
@@ -489,7 +489,8 @@ The entries come from the catalog agent, a small container on Archive (`catalog-
 4. The agent needs Plex's token. By default it reads it from Plex's `Preferences.xml`, mounted read-only; check the path in `compose.yaml` matches your Plex container's appdata. Or put `PLEX_TOKEN=<token>` in the `.env` instead and drop that volume.
 5. Docker tab → **Add New Stack**, name `catalog-agent`, paste `compose.yaml`, set its folder to `/mnt/user/appdata/catalog-agent`, **Compose Up**. (Or: `cd /mnt/user/appdata/catalog-agent && docker compose up -d --build`.)
 6. Check it: `docker logs -f catalog-agent` shows each library's count, then `sent N of M` as it goes, then `run ... done`. The first run fetches every item's details and cover, so it takes a while; later runs only send what changed.
-7. Open `https://reader.brandonj.ink/catalog` on a device where Reader is signed in.
+7. Open `https://reader.brandonj.ink/catalog` on a device where Reader is signed in, or `https://catalog.brandonj.ink` and sign in with Reader's token.
+8. To give it its own address (once): Cloudflare dashboard → **Workers & Pages** → **reader** → **Settings** → **Domains & Routes** → **Add** → **Custom domain**, enter `catalog.brandonj.ink`, **Add domain**. Cloudflare makes the DNS record and certificate; it can take a few minutes. `CATALOG_HOST` in `wrangler.toml` names that address, so `/` there opens the catalog instead of Reader; the catalog's **Reader** link goes to `APP_URL`, so set that too.
 
 Settings (in `compose.yaml`): `SYNC_MINUTES` (30), `PLEX_SKIP_LIBRARIES` (library names to leave out, comma separated), `PLEX_URL`. Plex libraries of other videos (no metadata agent) come in as **Videos**, one entry per video.
 
