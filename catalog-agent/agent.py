@@ -11,6 +11,11 @@ tell Reader which unchanged ones are still there; then say the run is
 finished, which hides entries Plex no longer has. A run that hits an error
 reading Plex doesn't finish, so nothing is hidden on a bad read.
 
+Between runs, every EDIT_POLL_SECONDS it asks Reader for edits made in the
+catalog and writes them back to Plex (title, sort title, year, genres,
+summary, cover), locking those fields so Plex's own refreshes keep them,
+then tells Reader which went through.
+
 Nothing at home is opened to the internet: the agent only calls out to Reader.
 Settings come from the environment (docs/setup.md, Part 10).
 """
@@ -31,6 +36,7 @@ PLEX_TOKEN = os.environ.get("PLEX_TOKEN", "").strip()
 # Plex's Preferences.xml, mounted read-only, for its token when PLEX_TOKEN isn't set.
 PLEX_PREFS = os.environ.get("PLEX_PREFS", "/plex/Preferences.xml")
 SYNC_MINUTES = float(os.environ.get("SYNC_MINUTES", "30"))
+EDIT_POLL_SECONDS = float(os.environ.get("EDIT_POLL_SECONDS", "60"))
 # Library names to leave out, comma separated (e.g. "Home Videos").
 SKIP = {s.strip().lower() for s in os.environ.get("PLEX_SKIP_LIBRARIES", "").split(",") if s.strip()}
 ONCE = os.environ.get("ONCE", "") == "1"
@@ -83,6 +89,14 @@ class Plex:
             if not items or start >= int(mc.get("totalSize", start)):
                 break
 
+    def put(self, path, params):
+        r = self.s.put(PLEX_URL + path, params=params, timeout=60)
+        r.raise_for_status()
+
+    def upload_poster(self, rk, data, ctype):
+        r = self.s.post(f"{PLEX_URL}/library/metadata/{rk}/posters", data=data, headers={"Content-Type": ctype}, timeout=120)
+        r.raise_for_status()
+
     def cover(self, thumb, square):
         w, h = (500, 500) if square else (400, 600)
         r = self.s.get(f"{PLEX_URL}/photo/:/transcode",
@@ -111,6 +125,11 @@ class Reader:
             time.sleep(5 * (attempt + 1))
         raise RuntimeError("Reader kept failing")
 
+    def fetch(self, path, **kw):
+        r = self.s.get(READER_URL + "/api/catalog-agent" + path, timeout=120, **kw)
+        r.raise_for_status()
+        return r.content, (r.headers.get("Content-Type") or "image/jpeg").split(";")[0]
+
 
 def tags(m, key, n=20):
     return [t.get("tag") for t in (m.get(key) or []) if t.get("tag")][:n]
@@ -134,10 +153,31 @@ def link(machine, rk):
     return f"https://app.plex.tv/desktop/#!/server/{machine}/details?key=" + urllib.parse.quote(f"/library/metadata/{rk}", safe="")
 
 
+def first_file(m):
+    for media in m.get("Media") or []:
+        for part in media.get("Part") or []:
+            if part.get("file"):
+                return part["file"]
+    return None
+
+
+def origin(section, path):
+    """The library folder a file or show is in ("Bandcamp", "YouTube Music"...), by the section's own folders."""
+    if not path:
+        return None
+    best = None
+    for loc in section.get("Location") or []:
+        root = (loc.get("path") or "").rstrip("/")
+        if root and (path == root or path.startswith(root + "/")) and (not best or len(root) > len(best)):
+            best = root
+    return best.rsplit("/", 1)[-1] if best else None
+
+
 def entry(plex, machine, section, kind, m):
     """One catalog entry from a Plex item, with its full metadata and children."""
     rk = str(m["ratingKey"])
     full = (plex.get(f"/library/metadata/{rk}").get("Metadata") or [m])[0]
+    where = first_file(full) or ((full.get("Location") or [{}])[0].get("path"))
     e = {"source_id": rk, "library": section["title"], "type": kind, "title": full.get("title") or "Untitled",
          "sort_title": full.get("titleSort"), "year": full.get("year"), "blurb": full.get("summary") or None,
          "genres": tags(full, "Genre") + (tags(full, "Style") if kind == "music" else []),
@@ -174,10 +214,12 @@ def entry(plex, machine, section, kind, m):
         d["Label"] = full.get("studio")
         total = 0
         for t in plex.get(f"/library/metadata/{rk}/children").get("Metadata") or []:
+            where = where or first_file(t)
             total += int(t.get("duration") or 0)
             e["children"].append([str(t.get("index") or ""), t.get("title") or "", ms_clock(t.get("duration"))])
         d["Length"] = hm(total)
     e["details"] = {k: v for k, v in d.items() if v not in (None, "", 0)}
+    e["origin"] = origin(section, where)
     return e
 
 
@@ -207,8 +249,9 @@ def run_once(plex, reader, machine):
             n += 1
             rk = str(m["ratingKey"])
             k = known.get(rk)
-            # Resent when new, changed, back after being hidden, or still missing a cover it has.
-            if k and k[0] == m.get("updatedAt") and (k[1] or not m.get("thumb")):
+            # Resent when new, changed, back after being hidden, still missing a cover it has,
+            # or sent before Reader kept the origin folder.
+            if k and k[0] == m.get("updatedAt") and (k[1] or not m.get("thumb")) and (len(k) < 3 or k[2]):
                 unchanged.append(rk)
             else:
                 todo.append((section, kind, m))
@@ -238,20 +281,94 @@ def run_once(plex, reader, machine):
     log(f"run {run} done: {sent} sent, {covers} covers, {done.get('hidden', 0)} hidden" + (f" ({done['note']})" if done.get("note") else ""))
 
 
+# Plex's metadata types for the edit call.
+PLEX_TYPES = {"movie": 1, "video": 1, "tv": 2, "music": 9}
+
+
+def apply_edit(plex, reader, ed):
+    """Writes one catalog edit to Plex and locks the field. -> None, or why it didn't go through."""
+    rk, field, value = ed["source_id"], ed["field"], ed["value"]
+    ptype = PLEX_TYPES.get(ed["type"])
+    if not ptype:
+        return "Plex doesn't take edits for this kind"
+    full = (plex.get(f"/library/metadata/{rk}").get("Metadata") or [None])[0]
+    if not full:
+        return "Plex no longer has it"
+    section = full.get("librarySectionID")
+    base = {"type": ptype, "id": rk}
+    if field == "cover":
+        img, ctype = reader.fetch("/edit-cover", params={"source": "plex", "id": rk})
+        plex.upload_poster(rk, img, ctype)
+        plex.put(f"/library/sections/{section}/all", {**base, "thumb.locked": 1})
+        return None
+    if field in ("title", "sort_title", "blurb"):
+        key = {"title": "title", "sort_title": "titleSort", "blurb": "summary"}[field]
+        plex.put(f"/library/sections/{section}/all", {**base, f"{key}.value": value or "", f"{key}.locked": 1})
+        after = (plex.get(f"/library/metadata/{rk}").get("Metadata") or [{}])[0]
+        if field == "title" and (after.get("title") or "") != (value or ""):
+            return "Plex kept its own title"
+        return None
+    if field == "year":
+        y = int(value) if value else None
+        if not y:
+            return None
+        params = {**base, "year.value": y, "year.locked": 1}
+        have = str(full.get("originallyAvailableAt") or "")
+        if not have.startswith(str(y)):
+            params.update({"originallyAvailableAt.value": f"{y}-01-01", "originallyAvailableAt.locked": 1})
+        plex.put(f"/library/sections/{section}/all", params)
+        return None
+    if field == "genres":
+        want = [g for g in (value or []) if g]
+        have = tags(full, "Genre", 100)
+        drop = [g for g in have if g not in want]
+        add = [g for g in want if g not in have]
+        if drop:
+            plex.put(f"/library/sections/{section}/all", {**base, "genre[].tag.tag-": ",".join(drop), "genre.locked": 1})
+        if add:
+            plex.put(f"/library/sections/{section}/all", {**base, **{f"genre[{i}].tag.tag": g for i, g in enumerate(add)}, "genre.locked": 1})
+        if not drop and not add:
+            plex.put(f"/library/sections/{section}/all", {**base, "genre.locked": 1})
+        return None
+    return f"Plex doesn't take the {field}"
+
+
+def apply_edits(plex, reader):
+    edits = reader.call("GET", "/edits", params={"source": "plex"}).get("edits") or []
+    if not edits:
+        return
+    results = []
+    for ed in edits:
+        try:
+            why = apply_edit(plex, reader, ed)
+        except Exception as err:  # one bad edit shouldn't stop the rest
+            why = str(err)[:200]
+        results.append({"id": ed["id"], "ok": why is None, **({"error": why} if why else {})})
+        log(f"edit {ed['field']} of {ed['source_id']}: " + ("written to Plex" if why is None else "failed: " + why))
+    reader.call("POST", "/edits", json={"results": results})
+
+
 def main():
     if not AGENT_TOKEN:
         sys.exit("CATALOG_AGENT_TOKEN isn't set")
     plex = Plex(plex_token())
     reader = Reader()
+    next_run = 0
     while True:
+        if time.time() >= next_run:
+            try:
+                machine = plex.get("/identity").get("machineIdentifier")
+                run_once(plex, reader, machine)
+            except Exception as err:
+                log("run stopped, nothing hidden:", err)
+            next_run = time.time() + SYNC_MINUTES * 60
         try:
-            machine = plex.get("/identity").get("machineIdentifier")
-            run_once(plex, reader, machine)
+            apply_edits(plex, reader)
         except Exception as err:
-            log("run stopped, nothing hidden:", err)
+            log("edits not written this time:", err)
         if ONCE:
             break
-        time.sleep(SYNC_MINUTES * 60)
+        time.sleep(EDIT_POLL_SECONDS)
 
 
 if __name__ == "__main__":

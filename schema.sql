@@ -368,6 +368,8 @@ CREATE TABLE IF NOT EXISTS catalog_entries (
 	seen_run TEXT,
 	gone_at INTEGER,
 	added_at INTEGER NOT NULL,
+	edited TEXT,
+	origin TEXT,
 	updated_at INTEGER NOT NULL
 );
 
@@ -390,6 +392,7 @@ CREATE TABLE IF NOT EXISTS catalog_edits (
 );
 
 CREATE INDEX IF NOT EXISTS catalog_edits_waiting ON catalog_edits (status, id);
+CREATE INDEX IF NOT EXISTS catalog_edits_entry ON catalog_edits (entry_id, field, id);
 
 -- A library card holder's access to Plex, and their request for it (status
 -- 'shared', 'requested', 'invited' or 'declined'). Not used yet.
