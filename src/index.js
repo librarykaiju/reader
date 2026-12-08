@@ -6019,7 +6019,8 @@ function catalogPage() {
 	});
 }
 
-// The /catalog page (catalogPage). Sepia, like the family library, with the
+// The /catalog page (catalogPage). Rosé Pine colors (Dawn when the device is light, Moon when
+// it's dark), with the family library's fonts and record layout and the
 // library's record layout. No template literals inside: it is one String.raw.
 const CATALOG_PAGE = String.raw`<!doctype html>
 <html lang="en">
@@ -6027,15 +6028,19 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<meta name="color-scheme" content="light">
-<meta name="theme-color" content="#f4ecd8">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#faf4ed" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#232136" media="(prefers-color-scheme: dark)">
 <link rel="icon" type="image/svg+xml" href="__ICON__">
 <title>The Back Alley Catalog</title>
 <style nonce="__NONCE__">
 	@font-face { font-family: "Fraunces"; src: url(/fonts/fraunces-soft.woff2) format("woff2"); font-weight: 300 700; font-display: swap; }
 	@font-face { font-family: "Fraunces"; src: url(/fonts/fraunces-soft-italic.woff2) format("woff2"); font-weight: 300 700; font-style: italic; font-display: swap; }
-	:root { --bg: #f4ecd8; --fg: #3b3024; --muted: #7b6c58; --line: #e2d6bb; --card: #f9f2e2; --sel: #eadfc4; --accent: #8a4b14; --on-accent: #fff;
-		--display: "Fraunces", ui-serif, Georgia, serif; --sans: -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif; color-scheme: light; }
+	/* Rosé Pine Dawn (light) and Moon (dark): base, text, subtle, highlight med, surface, overlay; pine and iris as the accent. */
+	:root { --bg: light-dark(#faf4ed, #232136); --fg: light-dark(#575279, #e0def4); --muted: light-dark(#797593, #908caa); --line: light-dark(#dfdad9, #44415a);
+		--card: light-dark(#fffaf3, #2a273f); --sel: light-dark(#f2e9e1, #393552); --accent: light-dark(#286983, #c4a7e7); --on-accent: light-dark(#fffaf3, #232136);
+		--badge: light-dark(rgba(255,250,243,.94), rgba(35,33,54,.92)); --shadow: light-dark(rgba(87,82,121,.22), rgba(0,0,0,.45));
+		--display: "Fraunces", ui-serif, Georgia, serif; --sans: -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif; color-scheme: light dark; }
 	* { box-sizing: border-box; min-width: 0; }
 	body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.45 var(--sans); overflow-x: hidden; }
 	main { max-width: 1000px; margin: 0 auto; padding: max(20px, env(safe-area-inset-top)) 16px max(32px, env(safe-area-inset-bottom)); }
@@ -6054,15 +6059,15 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	.count { font-size: 14px; margin: 10px 0 0; color: var(--muted); }
 	.covers { list-style: none; margin: 14px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 22px 14px; align-items: start; }
 	.covers a { display: flex; flex-direction: column; gap: 3px; color: inherit; text-decoration: none; }
-	.cover { position: relative; aspect-ratio: 2 / 3; border-radius: 5px; overflow: hidden; background: var(--sel); box-shadow: 0 1px 4px rgba(0,0,0,.22); margin-bottom: 5px; }
+	.cover { position: relative; aspect-ratio: 2 / 3; border-radius: 5px; overflow: hidden; background: var(--sel); box-shadow: 0 1px 4px var(--shadow); margin-bottom: 5px; }
 	.cover.sq { aspect-ratio: 1; }
 	.cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
 	.gencover { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 8px; padding: 14% 11%; text-align: center;
-		color: #fbf7ee; font-family: var(--display); outline: 1px solid rgba(255,255,255,.35); outline-offset: -7px;
+		color: #fffaf3; font-family: var(--display); outline: 1px solid rgba(255,255,255,.35); outline-offset: -7px;
 		background-image: linear-gradient(90deg, rgba(0,0,0,.28), rgba(0,0,0,0) 7%, rgba(255,255,255,.06) 9%, rgba(0,0,0,0) 12%); }
 	.gencover .gt { font-weight: 600; font-size: 15px; line-height: 1.2; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; overflow: hidden; }
 	.gencover .ga { font-size: 12px; font-style: italic; opacity: .85; overflow-wrap: anywhere; }
-	.badge { position: absolute; left: 6px; bottom: 6px; background: rgba(249,242,226,.94); color: var(--fg); border-radius: 4px; font: 600 10.5px/1 var(--sans); padding: 4px 6px; }
+	.badge { position: absolute; left: 6px; bottom: 6px; background: var(--badge); color: var(--fg); border-radius: 4px; font: 600 10.5px/1 var(--sans); padding: 4px 6px; }
 	.ct { font: 600 15px/1.25 var(--display); overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 	.ca { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 	.empty { color: var(--muted); padding: 24px 0; text-align: center; }
@@ -6126,7 +6131,8 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	var SOURCE = { plex: "Plex", abs: "Audiobookshelf", komga: "Komga" };
 	var OPEN = { plex: "Open in Plex", abs: "Open in Audiobookshelf", komga: "Open in Komga" };
 	var INSIDE = { tv: "Seasons", music: "Tracks", audiobook: "Chapters", comic: "Issues", video: "Parts" };
-	var CLOTH = ["#7a4a1e", "#355247", "#8a6d1f", "#2f4057", "#5a3550", "#8e3b2a", "#2e5c5c", "#4a4a52", "#6b5a2a", "#3d5a2f"];
+	// Drawn covers in Rosé Pine Dawn's colors (love, pine, foam, iris, rose, text, subtle), deep enough for light lettering in both themes.
+	var CLOTH = ["#b4637a", "#286983", "#3e7d87", "#7d6898", "#b86f6b", "#575279", "#6d6890", "#3e8fb0", "#9a5468", "#56949f"];
 	// The library's spine labels (callNumber in the family page), with a format first for what isn't a book.
 	var SPINE = [["fantasy", "FAN"], ["science fiction", "SF"], ["sci-fi", "SF"], ["horror", "HOR"], ["myster", "MYS"], ["thriller", "THR"], ["romance", "ROM"],
 		["western", "WES"], ["comedy", "COM"], ["drama", "DRA"], ["animation", "ANI"], ["documentary", "DOC"], ["family", "FAM"], ["children", "FAM"], ["kids", "FAM"],

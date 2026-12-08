@@ -479,7 +479,7 @@ MeTube doesn't put the video's address in the file name, so the finder looks it 
 
 ## Part 10: The media catalog (Plex for now)
 
-`/catalog` is one searchable catalog of everything in the house, in the family library's Sepia look: one entry per movie, TV series, album or video, each with its cover, creators, genres, blurb, seasons or tracks, a call number like the library's (`FILM SF PIK`, `TV COM VAR`, `CD FOLK LAM`) and an **Open in Plex** button. For now only you see it, signed in with Reader's token on the same device. Audiobookshelf, Komga, editing and library cards come later.
+`/catalog` is one searchable catalog of everything in the house, in Rosé Pine colors (Dawn on a light device, Moon on a dark one) with the family library's fonts and record layout: one entry per movie, TV series, album or video, each with its cover, creators, genres, blurb, seasons or tracks, a call number like the library's (`FILM SF PIK`, `TV COM VAR`, `CD FOLK LAM`) and an **Open in Plex** button. For now only you see it, signed in with Reader's token on the same device. Audiobookshelf, Komga, editing and library cards come later.
 
 The entries come from the catalog agent, a small container on Archive (`catalog-agent/` in this repo). Every 30 minutes it reads Plex over the LAN and sends Reader what's new or changed, with covers. Nothing at home is opened to the internet; the agent only calls out. Something Plex no longer has is hidden at the end of a run, never deleted; a run that fails partway, or sees less than half of what's there, hides nothing.
 
