@@ -6046,9 +6046,19 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	main { max-width: 1000px; margin: 0 auto; padding: max(20px, env(safe-area-inset-top)) 16px max(32px, env(safe-area-inset-bottom)); }
 	h1 { font: 600 30px/1.15 var(--display); margin: 4px 0 8px; letter-spacing: -.01em; }
 	a { color: var(--accent); }
-	/* The library's icon as a logo beside the title. */
-	.brand { display: flex; align-items: center; gap: 12px; }
-	.brand img { flex: none; width: 40px; height: 40px; border-radius: 9px; box-shadow: 0 1px 3px var(--shadow); }
+	/* The library's icon as a logo, in Rose Pine colors: a night sky (Dawn text / Moon surface), the building in shadow
+	   (Dawn subtle / Moon highlight high), the shaft of light in gold, the ground (Dawn / Moon base, darker). It is as tall
+	   as the title and the line under it, so its bottom edge sits just above the search box. */
+	.brand { display: flex; align-items: flex-end; gap: 14px; margin: 4px 0 14px; }
+	.brand > div { display: flex; flex-direction: column; justify-content: flex-end; min-height: 76px; }
+	.brand h1 { margin: 0 0 4px; }
+	.brand .sub, .brand p { margin: 0; }
+	.logo { flex: none; width: 76px; height: 76px; border-radius: 15px; box-shadow: 0 1px 4px var(--shadow); display: block; }
+	.logo .lb { fill: light-dark(#575279, #2a273f); }
+	.logo .ls { fill: light-dark(#797593, #56526e); }
+	.logo .ll { fill: light-dark(#f6c177, #f6c177); }
+	.logo .lg { fill: light-dark(#464261, #232136); }
+	@media (max-width: 600px) { .logo { width: 64px; height: 64px; border-radius: 13px; } .brand > div { min-height: 64px; } .brand h1 { font-size: 26px; } }
 	button, input, select { font: inherit; color: inherit; }
 	[hidden] { display: none !important; }
 	.muted { color: var(--muted); }
@@ -6109,12 +6119,12 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 <body>
 <main>
 	<div id="signin" hidden>
-		<h1 class="brand"><img src="/library-icon.svg" alt="" width="40" height="40">Back Alley Library Catalog</h1>
-		<p>Open <a href="/">Reader</a> on this device and sign in with your token first. The catalog uses the same sign-in.</p>
+		<header class="brand"><svg class="logo" aria-hidden="true" viewBox="0 0 512 512"><rect class="lb" width="512" height="512"/><g class="ls"><path d="M88 212 256 124 424 212z"/><path d="M88 222 424 222 424 244 88 244z"/><path d="M110 256 144 256 144 388 110 388z"/><path d="M176 256 210 256 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M76 388 436 388 436 420 76 420z"/></g><g class="ll"><path d="M344.6 212 374.9 186.3 424 212z"/><path d="M332.8 222 424 222 424 244 306.8 244z"/><path d="M144 381.9 144 388 136.8 388z"/><path d="M176 354.8 210 326 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M136.8 388 436 388 436 420 99 420z"/></g><path class="lg" d="M230 388v-70a26 26 0 0 1 52 0v70z"/><rect class="lg" y="420" width="512" height="92"/></svg><div><h1>Back Alley Library Catalog</h1>
+		<p>Open <a href="/">Reader</a> on this device and sign in with your token first. The catalog uses the same sign-in.</p></div></header>
 	</div>
 	<div id="list" hidden>
-		<h1 class="brand"><img src="/library-icon.svg" alt="" width="40" height="40">Back Alley Library Catalog</h1>
-		<p class="sub">Everything in the house, from Plex for now. <a href="/">Reader</a></p>
+		<header class="brand"><svg class="logo" aria-hidden="true" viewBox="0 0 512 512"><rect class="lb" width="512" height="512"/><g class="ls"><path d="M88 212 256 124 424 212z"/><path d="M88 222 424 222 424 244 88 244z"/><path d="M110 256 144 256 144 388 110 388z"/><path d="M176 256 210 256 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M76 388 436 388 436 420 76 420z"/></g><g class="ll"><path d="M344.6 212 374.9 186.3 424 212z"/><path d="M332.8 222 424 222 424 244 306.8 244z"/><path d="M144 381.9 144 388 136.8 388z"/><path d="M176 354.8 210 326 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M136.8 388 436 388 436 420 99 420z"/></g><path class="lg" d="M230 388v-70a26 26 0 0 1 52 0v70z"/><rect class="lg" y="420" width="512" height="92"/></svg><div><h1>Back Alley Library Catalog</h1>
+		<p class="sub">Everything in the house, from Plex for now. <a href="/">Reader</a></p></div></header>
 		<input id="q" type="search" aria-label="Search" placeholder="Title, creator, series, genre or year" autocomplete="off">
 		<div class="filters">
 			<div id="types" class="chips" role="group" aria-label="Format"></div>
