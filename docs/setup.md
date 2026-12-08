@@ -195,6 +195,7 @@ npx wrangler d1 execute reader --remote --file migrations/0025_feed_dates.sql
 npx wrangler d1 execute reader --remote --file migrations/0026_saved_articles.sql
 npx wrangler d1 execute reader --remote --file migrations/0027_podcast_extras.sql
 npx wrangler d1 execute reader --remote --file migrations/0028_ad_skip.sql
+npx wrangler d1 execute reader --remote --file migrations/0029_media_catalog.sql
 npx wrangler deploy
 ```
 
@@ -475,6 +476,22 @@ The same container also turns videos you pick in MeTube into transcript notes in
 5. In MeTube, add a video with the **Audio** format (smaller, and all Whisper needs) and the **Transcripts** folder. A couple of minutes after it finishes downloading, `docker logs adfinder` shows `video: <channel>: <title>`, then `saved to wr1t3r as ...`.
 
 MeTube doesn't put the video's address in the file name, so the finder looks it up by title and channel. To have it always exact, add `"writeinfojson": true` to MeTube's `YTDL_OPTIONS`; the finder reads the `.info.json` beside the file and deletes it with the video. Settings: `TRANSCRIPT_MODEL` (`small.en`; `medium.en` is better and slower) and `TRANSCRIPTS_FOLDER`.
+
+## Part 10: The media catalog (Plex for now)
+
+`/catalog` is one searchable catalog of everything in the house, in the family library's Sepia look: one entry per movie, TV series, album or video, each with its cover, creators, genres, blurb, seasons or tracks, a call number like the library's (`FILM SF PIK`, `TV COM VAR`, `CD FOLK LAM`) and an **Open in Plex** button. For now only you see it, signed in with Reader's token on the same device. Audiobookshelf, Komga, editing and library cards come later.
+
+The entries come from the catalog agent, a small container on Archive (`catalog-agent/` in this repo). Every 30 minutes it reads Plex over the LAN and sends Reader what's new or changed, with covers. Nothing at home is opened to the internet; the agent only calls out. Something Plex no longer has is hidden at the end of a run, never deleted; a run that fails partway, or sees less than half of what's there, hides nothing.
+
+1. Run migration 0029 (Updating, above) and deploy.
+2. Make the agent's token and give it to the Worker: `openssl rand -hex 32`, then `npx wrangler secret put CATALOG_AGENT_TOKEN` and paste it. It opens `/api/catalog-agent/` and nothing else.
+3. On Archive: copy `catalog-agent/Dockerfile`, `catalog-agent/agent.py` and `catalog-agent/compose.yaml` into `/mnt/user/appdata/catalog-agent/`, and put `CATALOG_AGENT_TOKEN=<the token>` in `/mnt/user/appdata/catalog-agent/.env`.
+4. The agent needs Plex's token. By default it reads it from Plex's `Preferences.xml`, mounted read-only; check the path in `compose.yaml` matches your Plex container's appdata. Or put `PLEX_TOKEN=<token>` in the `.env` instead and drop that volume.
+5. Docker tab → **Add New Stack**, name `catalog-agent`, paste `compose.yaml`, set its folder to `/mnt/user/appdata/catalog-agent`, **Compose Up**. (Or: `cd /mnt/user/appdata/catalog-agent && docker compose up -d --build`.)
+6. Check it: `docker logs -f catalog-agent` shows each library's count, then `sent N of M` as it goes, then `run ... done`. The first run fetches every item's details and cover, so it takes a while; later runs only send what changed.
+7. Open `https://reader.brandonj.ink/catalog` on a device where Reader is signed in.
+
+Settings (in `compose.yaml`): `SYNC_MINUTES` (30), `PLEX_SKIP_LIBRARIES` (library names to leave out, comma separated), `PLEX_URL`. Plex libraries of other videos (no metadata agent) come in as **Videos**, one entry per video.
 
 ## If something goes wrong
 

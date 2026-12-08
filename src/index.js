@@ -35,6 +35,8 @@
 //                        every 30 minutes the Worker looks at each podcast's feed and sends a notification
 //                        there for each new episode (see "New-episode notifications")
 //   APP_URL              optional; Reader's address (https://reader.example.com), so a notification opens the show
+//   CATALOG_AGENT_TOKEN  secret, optional; the media catalog's agent on Archive (catalog-agent/) sends entries
+//                        with it; it opens /api/catalog-agent/ and nothing else (see "Media catalog")
 //   ALLOW_PRIVATE_FETCH  dev only: "1" lets /api/fetch reach localhost and
 //                        private IPs, for local test fixtures. Never in production.
 //
@@ -90,6 +92,14 @@
 //   POST   /api/ads/next           (ADS_TOKEN, the ad finder) -> {"episode"} claimed for it, or 204 when there's none
 //   PUT    /api/ads/:id/copy       (ADS_TOKEN) the copy it made (audio/mpeg, up to 95 MB)
 //   POST   /api/ads/:id            (ADS_TOKEN) {breaks: [[start, end], ...], transcript?, note?} or {error}
+//   GET    /catalog                the media catalog, for the owner for now (see "Media catalog")
+//   GET    /api/catalog-entries    ?q=&type=&genre=&offset= -> {"entries", "total", "genres"}
+//   GET    /api/catalog-entries/:id -> {"entry"}; /api/catalog-entries/:id/cover: its cover image
+//   GET    /api/catalog-agent/known?source=   (CATALOG_AGENT_TOKEN) -> {"items": {source_id: [updated, cover]}}
+//   POST   /api/catalog-agent/entries  (CATALOG_AGENT_TOKEN) {source, run, entries} -> {"saved", "covers"}
+//   POST   /api/catalog-agent/seen     (CATALOG_AGENT_TOKEN) {source, run, ids}: unchanged items still there
+//   PUT    /api/catalog-agent/cover?source=&id=&src=  (CATALOG_AGENT_TOKEN) an entry's cover (JPEG, PNG or WebP)
+//   POST   /api/catalog-agent/finish   (CATALOG_AGENT_TOKEN) {source, run}: hides what the run didn't see
 //   POST   /api/items/mark-read    {feed?, tag?} or {ids: [...]} (ids: those items and their stories,
 //                                  as the list marks rows read on scroll)
 //   GET    /api/items/:id/coverage -> {"sources", "digest", "new_sources", "enabled"}: the article and its best
@@ -272,6 +282,7 @@ export default {
 		if (url.pathname === "/api/export" && from && from !== url.origin) return exportAcross(request, env, from).catch(errorJSON);
 		if (url.pathname === "/" && (request.method === "GET" || request.method === "HEAD")) return page();
 		if (url.pathname === "/library" && (request.method === "GET" || request.method === "HEAD")) return familyPage(env);
+		if (url.pathname === "/catalog" && (request.method === "GET" || request.method === "HEAD")) return catalogPage();
 		// Browsers keep the #invite=... part across a redirect, so old links still sign in.
 		if (url.pathname === "/family" && (request.method === "GET" || request.method === "HEAD")) return Response.redirect(new URL("/library" + url.search, url), 301);
 		if (url.pathname === "/sw.js" && request.method === "GET") return serviceWorker();
@@ -301,6 +312,11 @@ export default {
 			if (url.pathname.startsWith("/api/ads/")) {
 				if (!(await tokenIs(request, env.ADS_TOKEN))) return json({ error: "Unauthorized" }, 401);
 				return await adsApi(request, env, url);
+			}
+			// The media catalog's agent on Archive, with its own token that opens only /api/catalog-agent/.
+			if (url.pathname.startsWith("/api/catalog-agent/")) {
+				if (!(await tokenIs(request, env.CATALOG_AGENT_TOKEN))) return json({ error: "Unauthorized" }, 401);
+				return await catalogAgentApi(request, env, url);
 			}
 			// wr1t3r's Worker pulls highlights and bookmarks with its own read-only token.
 			if (url.pathname === "/api/export" && request.method === "GET" && (await tokenIs(request, env.NOTES_TOKEN))) return await exportNotes(env, url.searchParams.has("all"));
@@ -426,6 +442,12 @@ async function api(request, env, url) {
 		if (m === "GET") return getItem(env, id);
 		if (m === "PATCH") return updateItem(request, env, id);
 	}
+
+	// The media catalog (see "Media catalog").
+	if (p === "/api/catalog-entries" && m === "GET") return catalogList(env, url);
+	if ((id = matchId(p, "/api/catalog-entries/")) && m === "GET") return catalogGet(env, id);
+	const ccover = p.match(/^\/api\/catalog-entries\/(\d+)\/cover$/);
+	if (ccover && m === "GET") return catalogCover(env, toId(ccover[1]));
 
 	if (p === "/api/audiobooks/sync" && m === "POST") {
 		const { coverPaths, mark, ...synced } = await absSync(env);
@@ -5773,6 +5795,514 @@ async function removePerson(env, id) {
 	if (!meta.changes) throw new HttpError(404, "No such person");
 	return json({ ok: true });
 }
+
+// ---------------------------------------------------------------------------
+// Media catalog
+//
+// One searchable catalog of everything in the house: movies, TV, music,
+// books and comics, one entry per thing a person picks off a shelf (a movie,
+// a TV series, an album, a book, a comic series). The catalog agent on
+// Archive (catalog-agent/, docs/setup.md Part 10) reads the apps over the
+// LAN and sends entries here with CATALOG_AGENT_TOKEN, which opens
+// /api/catalog-agent/ and nothing else. Nothing at home is opened to the
+// internet for it: the agent only calls out. Plex comes first; Audiobookshelf
+// and Komga later. The owner browses it at /catalog for now; library cards
+// come later.
+//
+// A run: the agent asks which items it already sent and when each last
+// changed (GET known), sends the new and changed ones in batches (POST
+// entries), uploads the covers the answers ask for (PUT cover), then says
+// it's done (POST finish), which hides entries that run didn't see. Every
+// batch of a run stamps seen_run, unchanged items included (POST seen), so
+// finish knows what's still there.
+
+const CATALOG_SOURCES = new Set(["plex", "abs", "komga"]);
+const CATALOG_TYPES = new Set(["movie", "tv", "music", "video", "book", "audiobook", "comic"]);
+const CATALOG_BATCH = 100, CATALOG_COVER_BYTES = 2 * 1024 * 1024, CATALOG_CHILDREN = 400;
+// A finished run that saw fewer than this share of what's there is taken as
+// a broken read (Plex down mid-run), and hides nothing.
+const CATALOG_FINISH_SHARE = 0.5;
+
+async function catalogAgentApi(request, env, url) {
+	const m = request.method, p = url.pathname.slice("/api/catalog-agent".length);
+	const source = url.searchParams.get("source") || "";
+	if (p === "/known" && m === "GET") return catalogKnown(env, catalogSource(source));
+	if (p === "/entries" && m === "POST") return catalogPutEntries(request, env);
+	if (p === "/seen" && m === "POST") return catalogSeen(request, env);
+	if (p === "/cover" && m === "PUT") return catalogPutCover(request, env, url);
+	if (p === "/finish" && m === "POST") return catalogFinish(request, env);
+	return json({ error: "Not found" }, 404);
+}
+
+function catalogSource(s) {
+	if (!CATALOG_SOURCES.has(s)) throw new HttpError(400, "Unknown source");
+	return s;
+}
+function catalogRun(v) {
+	const run = str(v, 40);
+	if (!run || !/^[\w.-]+$/.test(run)) throw new HttpError(400, "Bad run");
+	return run;
+}
+
+// -> {items: {source_id: [source_updated, cover_src]}} for what's there (gone ones too, so one coming back is resent).
+async function catalogKnown(env, source) {
+	const { results } = await env.DB.prepare("SELECT source_id, source_updated, cover_key, cover_src, gone_at FROM catalog_entries WHERE source = ?").bind(source).all();
+	const items = {};
+	for (const r of results) items[r.source_id] = [r.gone_at ? null : r.source_updated, r.cover_key ? r.cover_src : null];
+	return json({ items });
+}
+
+// Strings in, trimmed and capped; lists of them too.
+function catText(v, max) { return typeof v === "number" ? String(v) : str(v, max); }
+function catList(v, n, max) { return Array.isArray(v) ? v.map((x) => str(x, max)).filter(Boolean).slice(0, n) : []; }
+function catNum(v) { const n = Number(v); return v !== null && v !== "" && Number.isFinite(n) ? n : null; }
+
+// An entry from the agent, cleaned. -> the row's values, or null when it can't be one.
+function catalogEntry(e) {
+	if (!e || typeof e !== "object") return null;
+	const sourceId = catText(e.source_id, 100), title = str(e.title, 500), type = str(e.type, 20);
+	if (!sourceId || !title || !CATALOG_TYPES.has(type)) return null;
+	const creators = Array.isArray(e.creators) ? e.creators.map((c) => c && { role: str(c.role, 40) || "", name: str(c.name, 200) }).filter((c) => c && c.name).slice(0, 20) : [];
+	const genres = catList(e.genres, 20, 60);
+	const details = {};
+	if (e.details && typeof e.details === "object" && !Array.isArray(e.details)) {
+		for (const [k, v] of Object.entries(e.details).slice(0, 20)) { const s = catText(v, 200); if (s) details[str(k, 40) || "?"] = s; }
+	}
+	const children = Array.isArray(e.children) ? e.children.slice(0, CATALOG_CHILDREN).map((r) => (Array.isArray(r) ? r.slice(0, 3).map((x) => catText(x, 200) || "") : null)).filter(Boolean) : [];
+	const link = httpUrl(e.link);
+	const year = catNum(e.year), seriesNo = catNum(e.series_no), updated = catNum(e.updated), added = catNum(e.added);
+	const row = {
+		source_id: sourceId, source_library: str(e.library, 100), type, title, sort_title: str(e.sort_title, 500),
+		creators: JSON.stringify(creators), series: str(e.series, 300), series_no: seriesNo, year: year && year > 0 && year < 3000 ? Math.round(year) : null,
+		genres: JSON.stringify(genres), blurb: str(e.blurb, 6000), details: JSON.stringify(details), children: JSON.stringify(children),
+		link, source_updated: updated, added: added && added > 0 ? Math.round(added) : null, cover: str(e.cover, 500),
+	};
+	row.search = [title, row.sort_title, ...creators.map((c) => c.name), row.series, ...genres, row.year, row.source_library]
+		.filter(Boolean).join(" ").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+	return row;
+}
+
+// POST {source, run, entries: [...]} -> {saved, covers: [source_id, ...]} (the ones whose cover to send).
+async function catalogPutEntries(request, env) {
+	const body = await readJSON(request);
+	const source = catalogSource(body.source), run = catalogRun(body.run);
+	if (!Array.isArray(body.entries) || body.entries.length > CATALOG_BATCH) throw new HttpError(400, `entries: a list of at most ${CATALOG_BATCH}`);
+	const rows = body.entries.map(catalogEntry).filter(Boolean);
+	if (!rows.length) return json({ saved: 0, covers: [] });
+	const now = Date.now();
+	const have = new Map();
+	const ids = rows.map((r) => r.source_id);
+	const { results } = await env.DB.prepare(
+		`SELECT source_id, cover_key, cover_src FROM catalog_entries WHERE source = ? AND source_id IN (SELECT value FROM json_each(?))`,
+	).bind(source, JSON.stringify(ids)).all();
+	for (const r of results) have.set(r.source_id, r);
+	await env.DB.batch(rows.map((r) => env.DB.prepare(
+		`INSERT INTO catalog_entries (source, source_id, source_library, type, title, sort_title, creators, series, series_no, year, genres, blurb,
+			details, children, link, search, source_updated, seen_run, added_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (source, source_id) DO UPDATE SET source_library = excluded.source_library, type = excluded.type, title = excluded.title,
+			sort_title = excluded.sort_title, creators = excluded.creators, series = excluded.series, series_no = excluded.series_no,
+			year = excluded.year, genres = excluded.genres, blurb = excluded.blurb, details = excluded.details, children = excluded.children,
+			link = excluded.link, search = excluded.search, source_updated = excluded.source_updated, seen_run = excluded.seen_run,
+			gone_at = NULL, updated_at = excluded.updated_at`,
+	).bind(source, r.source_id, r.source_library, r.type, r.title, r.sort_title, r.creators, r.series, r.series_no, r.year, r.genres, r.blurb,
+		r.details, r.children, r.link, r.search, r.source_updated, run, r.added || now, now)));
+	// A cover is wanted when there's none kept, or the app's cover address changed (Plex's carries a timestamp).
+	const covers = rows.filter((r) => { const h = have.get(r.source_id); return r.cover && (!h || !h.cover_key || h.cover_src !== r.cover); }).map((r) => r.source_id);
+	return json({ saved: rows.length, covers });
+}
+
+// POST {source, run, ids: [source_id, ...]}: items the run saw unchanged. -> {seen}
+async function catalogSeen(request, env) {
+	const body = await readJSON(request);
+	const source = catalogSource(body.source), run = catalogRun(body.run);
+	const ids = catList(Array.isArray(body.ids) ? body.ids.map(String) : [], 5000, 100);
+	if (!ids.length) return json({ seen: 0 });
+	const { meta } = await env.DB.prepare(
+		"UPDATE catalog_entries SET seen_run = ? WHERE source = ? AND gone_at IS NULL AND source_id IN (SELECT value FROM json_each(?))",
+	).bind(run, source, JSON.stringify(ids)).run();
+	return json({ seen: meta.changes });
+}
+
+// PUT ?source=plex&id=<source_id>&src=<the app's cover address>, body: the image (JPEG, PNG or WebP, up to 2 MB).
+async function catalogPutCover(request, env, url) {
+	const source = catalogSource(url.searchParams.get("source") || ""), sourceId = str(url.searchParams.get("id"), 100), src = str(url.searchParams.get("src"), 500);
+	if (!sourceId || !src) throw new HttpError(400, "id and src are needed");
+	const type = (request.headers.get("Content-Type") || "").split(";")[0].trim();
+	if (!/^image\/(jpeg|png|webp)$/.test(type)) throw new HttpError(415, "A cover is JPEG, PNG or WebP");
+	const bytes = await request.arrayBuffer();
+	if (!bytes.byteLength || bytes.byteLength > CATALOG_COVER_BYTES) throw new HttpError(413, "A cover is at most 2 MB");
+	const row = await env.DB.prepare("SELECT id FROM catalog_entries WHERE source = ? AND source_id = ?").bind(source, sourceId).first();
+	if (!row) throw new HttpError(404, "Send the entry first");
+	const key = `catalog/covers/${row.id}`;
+	await env.BOOKS.put(key, bytes, { httpMetadata: { contentType: type }, customMetadata: { src } });
+	await env.DB.prepare("UPDATE catalog_entries SET cover_key = ?, cover_src = ? WHERE id = ?").bind(key, src, row.id).run();
+	return json({ ok: true });
+}
+
+// POST {source, run, total}: the run is over; total is how many items the app has.
+// Hides what this run didn't see, unless it saw too few to trust. -> {hidden, kept}
+async function catalogFinish(request, env) {
+	const body = await readJSON(request);
+	const source = catalogSource(body.source), run = catalogRun(body.run);
+	const seen = await env.DB.prepare("SELECT COUNT(*) AS n FROM catalog_entries WHERE source = ? AND seen_run = ?").bind(source, run).first("n");
+	const there = await env.DB.prepare("SELECT COUNT(*) AS n FROM catalog_entries WHERE source = ? AND gone_at IS NULL").bind(source).first("n");
+	if (there && seen < there * CATALOG_FINISH_SHARE) return json({ hidden: 0, kept: there, note: `Only ${seen} of ${there} seen; nothing hidden` });
+	const { meta } = await env.DB.prepare("UPDATE catalog_entries SET gone_at = ? WHERE source = ? AND gone_at IS NULL AND (seen_run IS NULL OR seen_run != ?)")
+		.bind(Date.now(), source, run).run();
+	return json({ hidden: meta.changes, kept: seen });
+}
+
+// The owner's side. GET /api/catalog-entries?q=&type=&genre=&offset= -> {entries, total, genres}
+const CATALOG_PAGE_SIZE = 120;
+async function catalogList(env, url) {
+	const q = (url.searchParams.get("q") || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").trim().slice(0, 200);
+	const type = url.searchParams.get("type") || "", genre = str(url.searchParams.get("genre"), 60);
+	const offset = clampInt(url.searchParams.get("offset"), 0, 1e6, 0);
+	const where = ["gone_at IS NULL"], args = [];
+	if (CATALOG_TYPES.has(type)) { where.push("type = ?"); args.push(type); }
+	if (genre) { where.push("EXISTS (SELECT 1 FROM json_each(catalog_entries.genres) WHERE value = ?)"); args.push(genre); }
+	const words = q.split(/\s+/).filter(Boolean).slice(0, 8);
+	for (const w of words) { where.push("search LIKE ? ESCAPE '\\'"); args.push("%" + w.replace(/[\\%_]/g, (c) => "\\" + c) + "%"); }
+	const w = where.join(" AND ");
+	// Title matches first when searching; newest first otherwise.
+	const order = words.length ? "(lower(title) LIKE ? ESCAPE '\\') DESC, sort_title, title" : "added_at DESC, id DESC";
+	const orderArgs = words.length ? ["%" + words[0].replace(/[\\%_]/g, (c) => "\\" + c) + "%"] : [];
+	const [list, total, genres] = await env.DB.batch([
+		env.DB.prepare(`SELECT id, type, title, creators, year, source_library, cover_key IS NOT NULL AS cover FROM catalog_entries WHERE ${w} ORDER BY ${order} LIMIT ? OFFSET ?`)
+			.bind(...args, ...orderArgs, CATALOG_PAGE_SIZE, offset),
+		env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE ${w}`).bind(...args),
+		env.DB.prepare(`SELECT g.value AS name, COUNT(*) AS n FROM catalog_entries, json_each(catalog_entries.genres) g WHERE gone_at IS NULL GROUP BY g.value ORDER BY n DESC LIMIT 40`),
+	]);
+	return json({
+		entries: list.results.map((r) => ({ ...r, creators: JSON.parse(r.creators || "[]"), cover: !!r.cover })),
+		total: total.results[0].n, genres: genres.results,
+	});
+}
+
+// GET /api/catalog-entries/:id -> {entry}
+async function catalogGet(env, id) {
+	const r = await env.DB.prepare("SELECT * FROM catalog_entries WHERE id = ?").bind(id).first();
+	if (!r) throw new HttpError(404, "No such entry");
+	const { search, seen_run, cover_src, ...entry } = r;
+	for (const k of ["creators", "genres", "details", "children"]) entry[k] = JSON.parse(entry[k] || (k === "details" ? "{}" : "[]"));
+	entry.cover = !!entry.cover_key;
+	delete entry.cover_key;
+	return json({ entry });
+}
+
+// GET /api/catalog-entries/:id/cover -> the image. The page fetches it with the token and shows it from a blob.
+async function catalogCover(env, id) {
+	const obj = await env.BOOKS.get(`catalog/covers/${id}`);
+	if (!obj) return json({ error: "No cover" }, 404);
+	return new Response(obj.body, { headers: { "Content-Type": obj.httpMetadata?.contentType || "image/jpeg", "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff" } });
+}
+
+// The owner's catalog page at /catalog. It reads the token the app keeps on
+// this device, so it opens signed in wherever the app is.
+function catalogPage() {
+	const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+	const csp = [
+		"default-src 'none'",
+		`script-src 'nonce-${nonce}'`,
+		`style-src 'nonce-${nonce}'`,
+		"img-src 'self' data: blob:",
+		"font-src 'self'",
+		"connect-src 'self'",
+		"base-uri 'none'",
+		"form-action 'none'",
+		"frame-ancestors 'none'",
+	].join("; ");
+	return new Response(CATALOG_PAGE.replaceAll("__NONCE__", nonce).replaceAll("__ICON__", FAMILY_ICON_URI), {
+		headers: { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": csp, "Referrer-Policy": "no-referrer",
+			"X-Content-Type-Options": "nosniff", "X-Robots-Tag": "noindex", "Cache-Control": "no-cache" },
+	});
+}
+
+// The /catalog page (catalogPage). Sepia, like the family library, with the
+// library's record layout. No template literals inside: it is one String.raw.
+const CATALOG_PAGE = String.raw`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="light">
+<meta name="theme-color" content="#f4ecd8">
+<link rel="icon" type="image/svg+xml" href="__ICON__">
+<title>The Back Alley Catalog</title>
+<style nonce="__NONCE__">
+	@font-face { font-family: "Fraunces"; src: url(/fonts/fraunces-soft.woff2) format("woff2"); font-weight: 300 700; font-display: swap; }
+	@font-face { font-family: "Fraunces"; src: url(/fonts/fraunces-soft-italic.woff2) format("woff2"); font-weight: 300 700; font-style: italic; font-display: swap; }
+	:root { --bg: #f4ecd8; --fg: #3b3024; --muted: #7b6c58; --line: #e2d6bb; --card: #f9f2e2; --sel: #eadfc4; --accent: #8a4b14; --on-accent: #fff;
+		--display: "Fraunces", ui-serif, Georgia, serif; --sans: -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif; color-scheme: light; }
+	* { box-sizing: border-box; min-width: 0; }
+	body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.45 var(--sans); overflow-x: hidden; }
+	main { max-width: 1000px; margin: 0 auto; padding: max(20px, env(safe-area-inset-top)) 16px max(32px, env(safe-area-inset-bottom)); }
+	h1 { font: 600 30px/1.15 var(--display); margin: 4px 0 8px; letter-spacing: -.01em; }
+	a { color: var(--accent); }
+	button, input, select { font: inherit; color: inherit; }
+	[hidden] { display: none !important; }
+	.muted { color: var(--muted); }
+	.sub { margin: 0 0 14px; font-size: 14px; color: var(--muted); }
+	input[type=search] { width: 100%; border: 1px solid var(--line); background: var(--card); border-radius: 10px; padding: 9px 12px; font-size: 16px; min-height: 44px; }
+	.filters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 10px 0 4px; }
+	.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+	.chips button { appearance: none; border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 5px 12px; min-height: 36px; font-size: 14px; cursor: pointer; }
+	.chips button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+	select { border: 1px solid var(--line); background: var(--card); border-radius: 999px; min-height: 36px; padding: 4px 10px; font-size: 14px; max-width: 100%; }
+	.count { font-size: 14px; margin: 10px 0 0; color: var(--muted); }
+	.covers { list-style: none; margin: 14px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 22px 14px; align-items: start; }
+	.covers a { display: flex; flex-direction: column; gap: 3px; color: inherit; text-decoration: none; }
+	.cover { position: relative; aspect-ratio: 2 / 3; border-radius: 5px; overflow: hidden; background: var(--sel); box-shadow: 0 1px 4px rgba(0,0,0,.22); margin-bottom: 5px; }
+	.cover.sq { aspect-ratio: 1; }
+	.cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+	.gencover { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 8px; padding: 14% 11%; text-align: center;
+		color: #fbf7ee; font-family: var(--display); outline: 1px solid rgba(255,255,255,.35); outline-offset: -7px;
+		background-image: linear-gradient(90deg, rgba(0,0,0,.28), rgba(0,0,0,0) 7%, rgba(255,255,255,.06) 9%, rgba(0,0,0,0) 12%); }
+	.gencover .gt { font-weight: 600; font-size: 15px; line-height: 1.2; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; overflow: hidden; }
+	.gencover .ga { font-size: 12px; font-style: italic; opacity: .85; overflow-wrap: anywhere; }
+	.badge { position: absolute; left: 6px; bottom: 6px; background: rgba(249,242,226,.94); color: var(--fg); border-radius: 4px; font: 600 10.5px/1 var(--sans); padding: 4px 6px; }
+	.ct { font: 600 15px/1.25 var(--display); overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+	.ca { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+	.empty { color: var(--muted); padding: 24px 0; text-align: center; }
+	.more { display: block; margin: 22px auto 0; appearance: none; border: 1px solid var(--accent); background: none; color: var(--accent); border-radius: 10px; min-height: 44px; padding: 0 22px; font-weight: 600; cursor: pointer; }
+	.up { display: inline-block; margin: 6px 0 0; font-size: 15px; text-decoration: none; }
+	.record { max-width: 820px; }
+	.rtop { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 28px; align-items: start; margin-top: 14px; }
+	.rtop .gencover .gt { font-size: 21px; }
+	.rtop .gencover .ga { font-size: 15px; }
+	.eyebrow { font: 600 12px/1.2 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--muted); margin: 2px 0 8px; }
+	.record h1 { font-size: 34px; margin: 0 0 6px; overflow-wrap: anywhere; }
+	.rby { font: italic 400 19px/1.35 var(--display); margin: 0 0 4px; }
+	.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; margin: 18px 0 20px; font-size: 15px; }
+	.facts dt { color: var(--muted); font: 600 11px/1.2 var(--sans); letter-spacing: .14em; text-transform: uppercase; padding-top: 4px; }
+	.facts dd { margin: 0; }
+	.spine { font: 600 14px/1 var(--sans); letter-spacing: .06em; background: var(--card); border: 1px solid var(--line); border-radius: 4px; padding: 3px 7px; white-space: nowrap; }
+	.go { display: flex; align-items: center; justify-content: center; max-width: 340px; border-radius: 10px; background: var(--accent); color: var(--on-accent); font-weight: 600; font-size: 17px; min-height: 48px; text-decoration: none; }
+	.rsec { border-top: 1px solid var(--line); margin-top: 30px; padding-top: 18px; }
+	.rsec h2 { font: 600 12px/1.2 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--muted); margin: 0 0 12px; }
+	.blurb p { font: 400 18px/1.6 var(--display); margin: 0 0 14px; max-width: 62ch; }
+	.terms { display: flex; flex-wrap: wrap; gap: 6px; }
+	.term { appearance: none; border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 3px 12px; font-size: 14px; cursor: pointer; }
+	.inside { list-style: none; margin: 0; padding: 0; columns: 2 260px; column-gap: 28px; font-size: 15px; }
+	.inside li { break-inside: avoid; display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+	.inside .n { color: var(--muted); min-width: 2.4em; font-variant-numeric: tabular-nums; }
+	.inside .d { margin-left: auto; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+	@media (max-width: 600px) {
+		.rtop { grid-template-columns: 1fr; gap: 18px; }
+		.rtop .cover { width: 56%; max-width: 230px; justify-self: center; }
+		.record h1 { font-size: 29px; }
+		.go { max-width: none; }
+		.covers { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 20px 12px; }
+	}
+</style>
+</head>
+<body>
+<main>
+	<div id="signin" hidden>
+		<h1>The Back Alley Catalog</h1>
+		<p>Open <a href="/">Reader</a> on this device and sign in with your token first. The catalog uses the same sign-in.</p>
+	</div>
+	<div id="list" hidden>
+		<h1>The Back Alley Catalog</h1>
+		<p class="sub">Everything in the house, from Plex for now. <a href="/">Reader</a></p>
+		<input id="q" type="search" aria-label="Search" placeholder="Title, creator, series, genre or year" autocomplete="off">
+		<div class="filters">
+			<div id="types" class="chips" role="group" aria-label="Format"></div>
+			<select id="genre" aria-label="Genre"></select>
+		</div>
+		<p id="count" class="count"></p>
+		<ul id="covers" class="covers"></ul>
+		<p id="none" class="empty" hidden>Nothing matches.</p>
+		<button id="more" class="more" type="button" hidden>Show more</button>
+	</div>
+	<article id="record" class="record" hidden></article>
+</main>
+<script nonce="__NONCE__">
+(function () {
+	var TYPES = [["", "All"], ["movie", "Movies"], ["tv", "TV"], ["music", "Music"], ["video", "Videos"], ["book", "Books"], ["audiobook", "Audiobooks"], ["comic", "Comics"]];
+	var KIND = { movie: "Movie", tv: "TV series", music: "Album", video: "Video", book: "Ebook", audiobook: "Audiobook", comic: "Comic series" };
+	var SOURCE = { plex: "Plex", abs: "Audiobookshelf", komga: "Komga" };
+	var OPEN = { plex: "Open in Plex", abs: "Open in Audiobookshelf", komga: "Open in Komga" };
+	var INSIDE = { tv: "Seasons", music: "Tracks", audiobook: "Chapters", comic: "Issues", video: "Parts" };
+	var CLOTH = ["#7a4a1e", "#355247", "#8a6d1f", "#2f4057", "#5a3550", "#8e3b2a", "#2e5c5c", "#4a4a52", "#6b5a2a", "#3d5a2f"];
+	// The library's spine labels (callNumber in the family page), with a format first for what isn't a book.
+	var SPINE = [["fantasy", "FAN"], ["science fiction", "SF"], ["sci-fi", "SF"], ["horror", "HOR"], ["myster", "MYS"], ["thriller", "THR"], ["romance", "ROM"],
+		["western", "WES"], ["comedy", "COM"], ["drama", "DRA"], ["animation", "ANI"], ["documentary", "DOC"], ["family", "FAM"], ["children", "FAM"], ["kids", "FAM"],
+		["action", "ACT"], ["adventure", "ADV"], ["crime", "CRI"], ["history", "HIS"], ["music", "MUS"], ["anime", "ANI"],
+		["folk", "FOLK"], ["rock", "ROCK"], ["pop", "POP"], ["jazz", "JAZZ"], ["electronic", "ELEC"], ["hip hop", "HIP"], ["rap", "HIP"], ["classical", "CLAS"],
+		["soundtrack", "OST"], ["country", "CTRY"], ["metal", "METL"], ["blues", "BLUE"], ["r&b", "RNB"], ["soul", "SOUL"]];
+	var FORMAT = { movie: "FILM", tv: "TV", music: "CD", video: "VID" };
+	var state = { q: "", type: "", genre: "", offset: 0, total: 0 }, urls = {}, timer = null, seq = 0;
+	function $(id) { return document.getElementById(id); }
+	function token() { try { return localStorage.getItem("readerToken") || ""; } catch (e) { return ""; } }
+	function h(tag, cls, text) { var el = document.createElement(tag); if (cls) el.className = cls; if (text != null) el.textContent = text; return el; }
+	function api(path) {
+		return fetch(path, { headers: { Authorization: "Bearer " + token() } }).then(function (res) {
+			if (res.status === 401) { show("signin"); throw new Error("Unauthorized"); }
+			return res.json().then(function (d) { if (!res.ok) throw new Error(d.error || "HTTP " + res.status); return d; });
+		});
+	}
+	function fold(s) { return String(s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, ""); }
+	function lead(e) { var c = e.creators || []; return c.length ? c[0].name : ""; }
+	function cutter(e) {
+		var who = lead(e), word = who ? who.split(/\s+/).pop() : String(e.title || "").replace(/^(?:the|a|an)\s+/i, "");
+		return fold(word).replace(/[^a-z]/g, "").slice(0, 3).toUpperCase() || "XXX";
+	}
+	function callNumber(e) {
+		if (e.call_override) return e.call_override;
+		var gs = (e.genres || []).map(fold), g = SPINE.filter(function (s) { return gs.some(function (t) { return t.indexOf(s[0]) >= 0; }); })[0];
+		if (e.type === "comic") return "GN " + cutter(e);
+		return (FORMAT[e.type] ? FORMAT[e.type] + " " : "") + (g ? g[1] : e.type === "book" || e.type === "audiobook" ? "FIC" : "GEN") + " " + cutter(e);
+	}
+	function cloth(e) { var n = 0, s = String(e.title); for (var i = 0; i < s.length; i++) n = (n * 31 + s.charCodeAt(i)) >>> 0; return CLOTH[n % CLOTH.length]; }
+	function coverEl(e, big) {
+		var box = h("div", "cover" + (e.type === "music" ? " sq" : ""));
+		var gen = h("div", "gencover");
+		gen.style.backgroundColor = cloth(e);
+		gen.append(h("span", "gt", e.title));
+		if (lead(e)) gen.append(h("span", "ga", lead(e)));
+		box.append(gen);
+		if (!big) box.append(h("span", "badge", KIND[e.type] || e.type));
+		if (e.cover) loadCover(e.id).then(function (u) {
+			var img = new Image();
+			img.alt = "";
+			img.onload = function () { gen.remove(); };
+			img.src = u;
+			box.insertBefore(img, box.firstChild);
+		}).catch(function () {});
+		return box;
+	}
+	function loadCover(id) {
+		if (!urls[id]) urls[id] = fetch("/api/catalog-entries/" + id + "/cover", { headers: { Authorization: "Bearer " + token() } }).then(function (res) {
+			if (!res.ok) throw new Error();
+			return res.blob();
+		}).then(function (b) { return URL.createObjectURL(b); });
+		return urls[id];
+	}
+	function show(which) { ["signin", "list", "record"].forEach(function (k) { $(k).hidden = k !== which; }); }
+
+	function paintFilters(genres) {
+		var t = $("types");
+		t.textContent = "";
+		TYPES.forEach(function (x) {
+			var b = h("button", null, x[1]);
+			b.type = "button";
+			b.setAttribute("aria-pressed", String(state.type === x[0]));
+			b.onclick = function () { state.type = x[0]; load(false); };
+			t.append(b);
+		});
+		if (!genres) return;
+		var sel = $("genre");
+		sel.textContent = "";
+		var all = h("option", null, "Every genre");
+		all.value = "";
+		sel.append(all);
+		genres.forEach(function (g) { var o = h("option", null, g.name + " (" + g.n + ")"); o.value = g.name; sel.append(o); });
+		sel.value = state.genre;
+	}
+	function load(more) {
+		state.offset = more ? state.offset : 0;
+		var mine = ++seq;
+		var qs = "?q=" + encodeURIComponent(state.q) + "&type=" + encodeURIComponent(state.type) + "&genre=" + encodeURIComponent(state.genre) + "&offset=" + state.offset;
+		paintFilters();
+		return api("/api/catalog-entries" + qs).then(function (d) {
+			if (mine !== seq) return;
+			paintFilters(d.genres);
+			var ul = $("covers");
+			if (!more) ul.textContent = "";
+			d.entries.forEach(function (e) {
+				var li = h("li"), a = h("a");
+				a.href = "#entry-" + e.id;
+				a.append(coverEl(e), h("span", "ct", e.title), h("span", "ca", [lead(e), e.year].filter(Boolean).join(" · ") || (e.source_library || "")));
+				li.append(a);
+				ul.append(li);
+			});
+			state.offset += d.entries.length;
+			state.total = d.total;
+			$("count").textContent = d.total.toLocaleString() + (d.total === 1 ? " item" : " items") + (state.q ? "" : ", newest first");
+			$("none").hidden = d.total > 0;
+			$("more").hidden = state.offset >= d.total;
+		}).catch(function (err) { if (err.message !== "Unauthorized") $("count").textContent = "Couldn't load the catalog: " + err.message; });
+	}
+	function record(id) {
+		show("record");
+		var box = $("record");
+		box.textContent = "";
+		box.append(h("p", "muted", "Opening…"));
+		api("/api/catalog-entries/" + id).then(function (d) {
+			var e = d.entry;
+			document.title = e.title + " · The Back Alley Catalog";
+			box.textContent = "";
+			var back = h("a", "up", "‹ Back");
+			back.href = "#";
+			box.append(back);
+			var top = h("div", "rtop"), info = h("div");
+			top.append(coverEl(e, true), info);
+			info.append(h("p", "eyebrow", "Record"), h("h1", null, e.title));
+			var roles = [];
+			(e.creators || []).forEach(function (c) { var r = roles.filter(function (x) { return x[0] === c.role; })[0]; r ? r[1].push(c.name) : roles.push([c.role, [c.name]]); });
+			if (roles.length) info.append(h("p", "rby", roles.map(function (r, i) {
+				var names = r[1].length > 1 ? r[1].slice(0, -1).join(", ") + " and " + r[1][r[1].length - 1] : r[1][0];
+				return (i === 0 ? (e.type === "movie" ? "directed by " : e.type === "tv" ? "" : "by ") : (r[0] || "with").toLowerCase() + " ") + names;
+			}).join(", ")));
+			var dl = h("dl", "facts");
+			function fact(k, v, node) { if (!v && !node) return; dl.append(h("dt", null, k)); var dd = h("dd", null, node ? null : v); if (node) dd.append(node); dl.append(dd); }
+			fact("Format", (KIND[e.type] || e.type) + (e.source_library ? " · " + e.source_library + " library" : ""));
+			fact("Year", e.year);
+			if (e.series) fact("Series", e.series + (e.series_no != null ? ", " + e.series_no : ""));
+			Object.keys(e.details || {}).forEach(function (k) { fact(k, e.details[k]); });
+			fact("Call number", null, h("span", "spine", callNumber(e)));
+			fact("From", SOURCE[e.source] || e.source);
+			info.append(dl);
+			if (e.link) { var go = h("a", "go", OPEN[e.source] || "Open"); go.href = e.link; go.target = "_blank"; go.rel = "noopener"; info.append(go); }
+			box.append(top);
+			if (e.blurb) {
+				var sec = h("section", "rsec"), bl = h("div", "blurb");
+				sec.append(h("h2", null, e.type === "music" ? "About the album" : "From the jacket"));
+				e.blurb.split(/\n\s*\n/).forEach(function (p) { if (p.trim()) bl.append(h("p", null, p.trim())); });
+				sec.append(bl);
+				box.append(sec);
+			}
+			if ((e.genres || []).length) {
+				var gs = h("section", "rsec"), terms = h("div", "terms");
+				gs.append(h("h2", null, "Shelved under"));
+				e.genres.forEach(function (g) {
+					var b = h("button", "term", g);
+					b.type = "button";
+					b.onclick = function () { state.genre = g; state.type = ""; state.q = ""; $("q").value = ""; location.hash = ""; };
+					terms.append(b);
+				});
+				gs.append(terms);
+				box.append(gs);
+			}
+			if ((e.children || []).length) {
+				var cs = h("section", "rsec"), ul = h("ul", "inside");
+				cs.append(h("h2", null, INSIDE[e.type] || "Inside"));
+				e.children.forEach(function (r) { var li = h("li"); li.append(h("span", "n", r[0]), h("span", null, r[1]), h("span", "d", r[2] || "")); ul.append(li); });
+				cs.append(ul);
+				box.append(cs);
+			}
+		}).catch(function (err) { if (err.message !== "Unauthorized") { box.textContent = ""; box.append(h("p", "empty", "Couldn't open this one: " + err.message)); } });
+	}
+	function route() {
+		var m = location.hash.match(/^#entry-(\d+)$/);
+		if (m) return record(m[1]);
+		document.title = "The Back Alley Catalog";
+		show("list");
+		load(false);
+	}
+	if (!token()) { show("signin"); return; }
+	$("q").addEventListener("input", function () { clearTimeout(timer); timer = setTimeout(function () { state.q = $("q").value.trim(); load(false); }, 200); });
+	$("genre").addEventListener("change", function () { state.genre = $("genre").value; load(false); });
+	$("more").addEventListener("click", function () { load(true); });
+	window.addEventListener("hashchange", function () { route(); window.scrollTo(0, 0); });
+	route();
+})();
+</script>
+</body>
+</html>`;
 
 // ---------------------------------------------------------------------------
 // Helpers
