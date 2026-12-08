@@ -275,6 +275,8 @@ class HttpError extends Error {
 	}
 }
 
+import { WorkerEntrypoint } from "cloudflare:workers";
+
 export default {
 	async fetch(request, env) {
 		const url = new URL(request.url);
@@ -5765,22 +5767,28 @@ async function personRow(env, id) {
 }
 
 async function addPerson(request, env) {
-	const name = str((await readJSON(request)).name, 60);
+	return json(await createPerson(env, (await readJSON(request)).name), 201);
+}
+async function createPerson(env, rawName) {
+	const name = str(rawName, 60);
 	if (!name) throw new HttpError(400, "A name is needed");
 	const code = randomToken(), now = Date.now();
 	const row = await env.DB.prepare("INSERT INTO people (name, invite_hash, invite_expires_at, created_at) VALUES (?, ?, ?, ?) RETURNING id")
 		.bind(name, await hashSecret(code), now + INVITE_DAYS * 86400000, now).first();
-	return json({ person: await personRow(env, row.id), code }, 201);
+	return { person: await personRow(env, row.id), code };
 }
 
 // A fresh code, for a lost phone or a forwarded link: the old code stops
 // working and so does every device they signed in on.
 async function newInvite(env, id) {
+	return json(await makeInvite(env, id));
+}
+async function makeInvite(env, id) {
 	const code = randomToken();
 	const { meta } = await env.DB.prepare("UPDATE people SET token_hash = NULL, invite_hash = ?, invite_expires_at = ?, requested_at = NULL WHERE id = ?")
 		.bind(await hashSecret(code), Date.now() + INVITE_DAYS * 86400000, id).run();
 	if (!meta.changes) throw new HttpError(404, "No such person");
-	return json({ person: await personRow(env, id), code });
+	return { person: await personRow(env, id), code };
 }
 
 // What someone downloaded, newest first (a book since deleted takes its rows with it).
@@ -5797,6 +5805,91 @@ async function removePerson(env, id) {
 	const { meta } = await env.DB.prepare("DELETE FROM people WHERE id = ?").bind(id).run();
 	if (!meta.changes) throw new HttpError(404, "No such person");
 	return json({ ok: true });
+}
+
+// Library admin for the start page (home.brandonj.ink): the same people table as
+// the Family screen, so card requests from /library and from the catalog's sign-in
+// screen both show up there. It's a named entrypoint, not a route: only a Worker
+// on this account with a service binding to it can call it, e.g. in its wrangler.toml
+//   [[services]]
+//   binding = "LIBRARY"
+//   service = "reader"
+//   entrypoint = "LibraryAdmin"
+// Nothing here is reachable from the internet, so it takes no token. The calling
+// Worker decides who may use it (the start page checks its Access login is the owner).
+//   overview()       -> {people, requests, activity: {downloads, reads, listens}, totals, app_url}
+//                    activity is counts for the last ACTIVITY_DAYS days, nothing about which books
+//   approve(id)      a waiting request -> {person, code, link, email}: makes their invite link
+//   newLink(id)      -> {person, code, link, email}: a fresh link; signs out their devices
+//   revoke(id)       signs out every device and cancels any unused link; they stay listed
+//                    with their history, and New link gives the card back
+//   remove(id)       removes them and their history (also declines a request)
+//   addPerson(name)  -> {person, code, link}
+const ACTIVITY_DAYS = 14;
+export class LibraryAdmin extends WorkerEntrypoint {
+	async overview() { return libraryOverview(this.env); }
+	async approve(id) {
+		const p = await personRow(this.env, toId(id));
+		if (!p.requested_at) throw new Error(p.name + " has no request waiting");
+		return withLink(this.env, await makeInvite(this.env, p.id));
+	}
+	async newLink(id) { return withLink(this.env, await makeInvite(this.env, toId(id))); }
+	async revoke(id) {
+		const { meta } = await this.env.DB.prepare("UPDATE people SET token_hash = NULL, invite_hash = NULL, invite_expires_at = NULL, requested_at = NULL WHERE id = ?")
+			.bind(toId(id)).run();
+		if (!meta.changes) throw new Error("No such person");
+		return { person: await personRow(this.env, toId(id)) };
+	}
+	async remove(id) {
+		const { meta } = await this.env.DB.prepare("DELETE FROM people WHERE id = ?").bind(toId(id)).run();
+		if (!meta.changes) throw new Error("No such person");
+		return { ok: true };
+	}
+	async addPerson(name) { return withLink(this.env, await createPerson(this.env, name)); }
+}
+
+function libraryAppUrl(env) { return (env.APP_URL || "https://reader.brandonj.ink").trim().replace(/\/+$/, ""); }
+function withLink(env, r) {
+	return { ...r, link: libraryAppUrl(env) + "/library#invite=" + r.code, email: r.person.request_email || null };
+}
+
+// A person's card, in words the panel shows: request, invited, expired, active or revoked.
+function cardState(p, now) {
+	if (p.requested_at) return "request";
+	if (p.signed_in) return "active";
+	if (p.invited && p.invite_expires_at > now) return "invited";
+	if (p.invited) return "expired";
+	return "revoked";
+}
+
+async function libraryOverview(env) {
+	const now = Date.now(), since = now - ACTIVITY_DAYS * 86400000;
+	const { results: people } = await env.DB.prepare(
+		`SELECT ${PERSON_COLUMNS}, invite_hash IS NOT NULL AS invited
+		FROM people ORDER BY requested_at IS NULL, last_seen_at IS NULL, last_seen_at DESC, name COLLATE NOCASE`,
+	).all();
+	for (const p of people) {
+		p.signed_in = !!p.signed_in;
+		p.invited = !!p.invited;
+		p.state = cardState(p, now);
+	}
+	// Counts only, by category: no titles and no progress leave this Worker.
+	const count = (sql) => env.DB.prepare(sql).bind(since).first("n").catch(() => 0);
+	const [downloads, reads, listens] = await Promise.all([
+		count("SELECT COUNT(*) AS n FROM downloads WHERE at > ?"),
+		count("SELECT COUNT(*) AS n FROM family_places WHERE kind = 'read' AND updated_at > ?"),
+		count("SELECT COUNT(*) AS n FROM family_places WHERE kind = 'listen' AND updated_at > ?"),
+	]);
+	const activity = { downloads, reads, listens };
+	const requests = people.filter((p) => p.state === "request").sort((a, b) => b.requested_at - a.requested_at);
+	const totals = {
+		active: people.filter((p) => p.state === "active").length,
+		invited: people.filter((p) => p.state === "invited").length,
+		requests: requests.length,
+		seen_week: people.filter((p) => p.last_seen_at > now - 7 * 86400000).length,
+		days: ACTIVITY_DAYS,
+	};
+	return { people: people.filter((p) => p.state !== "request"), requests, activity, totals, app_url: libraryAppUrl(env) };
 }
 
 // ---------------------------------------------------------------------------
@@ -13662,6 +13755,7 @@ function personStatus(p) {
 	var bits = [];
 	if (p.signed_in) bits.push(p.last_seen_at ? "Last on " + ago(p.last_seen_at) : "Signed in");
 	else if (p.invite_expires_at > Date.now()) bits.push("Link not used yet, runs out " + new Date(p.invite_expires_at).toLocaleDateString(undefined, { month: "short", day: "numeric" }));
+	else if (!p.invite_expires_at) bits.push("Card revoked (New link gives it back)");
 	else bits.push("Link ran out");
 	return bits.join(" · ");
 }
