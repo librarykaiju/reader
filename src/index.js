@@ -6066,6 +6066,7 @@ async function catalogPutEntries(request, env) {
 		const h = have.get(r.source_id);
 		return r.cover && (!h || ((!h.cover_key || h.cover_src !== r.cover) && !catEdited(h).includes("cover")));
 	}).map((r) => r.source_id);
+	await catFacetsClear(env);
 	return json({ saved: rows.length, covers });
 }
 
@@ -6112,6 +6113,7 @@ async function catalogFinish(request, env) {
 		if (there && ids.length < there * CATALOG_FINISH_SHARE) return json({ hidden: 0, kept: there, note: `Only ${ids.length} of ${there} seen; nothing hidden` });
 		const { meta } = await env.DB.prepare("UPDATE catalog_entries SET gone_at = ? WHERE source = ? AND gone_at IS NULL AND source_id NOT IN (SELECT value FROM json_each(?))")
 			.bind(Date.now(), source, JSON.stringify(ids)).run();
+		if (meta.changes) await catFacetsClear(env);
 		return json({ hidden: meta.changes, kept: ids.length });
 	}
 	const seen = await env.DB.prepare("SELECT COUNT(*) AS n FROM catalog_entries WHERE source = ? AND seen_run = ?").bind(source, run).first("n");
@@ -6119,6 +6121,7 @@ async function catalogFinish(request, env) {
 	if (there && seen < there * CATALOG_FINISH_SHARE) return json({ hidden: 0, kept: there, note: `Only ${seen} of ${there} seen; nothing hidden` });
 	const { meta } = await env.DB.prepare("UPDATE catalog_entries SET gone_at = ? WHERE source = ? AND gone_at IS NULL AND (seen_run IS NULL OR seen_run != ?)")
 		.bind(Date.now(), source, run).run();
+	if (meta.changes) await catFacetsClear(env);
 	return json({ hidden: meta.changes, kept: seen });
 }
 
@@ -6130,7 +6133,7 @@ async function catalogList(env, url) {
 	const offset = clampInt(url.searchParams.get("offset"), 0, 1e6, 0);
 	const where = ["gone_at IS NULL"], args = [];
 	// Needs a look: from the folders without good metadata, and not edited yet.
-	const folders = JSON.stringify(catalogLookFolders(env)), lookWhere = "gone_at IS NULL AND edited IS NULL AND origin IN (SELECT value FROM json_each(?))";
+	const folders = JSON.stringify(catalogLookFolders(env));
 	if (url.searchParams.get("look") === "1") { where.push("edited IS NULL AND origin IN (SELECT value FROM json_each(?))"); args.push(folders); }
 	if (CATALOG_TYPES.has(type)) { where.push("type = ?"); args.push(type); }
 	if (genre) { where.push("EXISTS (SELECT 1 FROM json_each(catalog_entries.genres) WHERE value = ?)"); args.push(genre); }
@@ -6140,21 +6143,82 @@ async function catalogList(env, url) {
 	// Title matches first when searching; newest first otherwise.
 	const order = words.length ? "(lower(title) LIKE ? ESCAPE '\\') DESC, sort_title, title" : "added_at DESC, id DESC";
 	const orderArgs = words.length ? ["%" + words[0].replace(/[\\%_]/g, (c) => "\\" + c) + "%"] : [];
-	// Each of these reads every entry, so only what's asked for: the total on the first page, and the
-	// genre list and Needs a look count (facets=1) once per visit, not on every keystroke.
+	// The total on the first page reads every match, so only then. The genre list and Needs a look count
+	// (facets=1) come from catalogFacets, kept in sync_state: they used to be counted from every entry on
+	// each visit and after each edit, which was half of all D1 reads.
 	const facets = url.searchParams.get("facets") === "1";
+	const lookOnly = url.searchParams.get("look") === "1" && where.length === 2;
+	const fc = facets || (lookOnly && !offset) ? await catalogFacets(env) : null;
 	const stmts = [env.DB.prepare(`SELECT id, type, title, creators, year, source_library, cover_key IS NOT NULL AS cover, updated_at AS v FROM catalog_entries WHERE ${w} ORDER BY ${order} LIMIT ? OFFSET ?`)
 		.bind(...args, ...orderArgs, CATALOG_PAGE_SIZE, offset)];
-	if (!offset) stmts.push(env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE ${w}`).bind(...args));
-	if (facets) stmts.push(
-		env.DB.prepare(`SELECT g.value AS name, COUNT(*) AS n FROM catalog_entries, json_each(catalog_entries.genres) g WHERE gone_at IS NULL GROUP BY g.value ORDER BY n DESC LIMIT 40`),
-		env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE ${lookWhere}`).bind(folders),
-	);
-	const [list, total, genres, look] = await env.DB.batch(stmts);
+	if (!offset && !lookOnly) stmts.push(env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE ${w}`).bind(...args));
+	const [list, total] = await env.DB.batch(stmts);
 	const out = { entries: list.results.map((r) => ({ ...r, creators: JSON.parse(r.creators || "[]"), cover: !!r.cover })) };
 	if (total) out.total = total.results[0].n;
-	if (facets) { out.genres = genres.results; out.look = look.results[0].n; }
+	else if (lookOnly && !offset) out.total = fc.look;
+	if (facets) { out.genres = fc.genres; out.look = fc.look; }
 	return json(out);
+}
+
+// The catalog page's facets: every genre's count and the Needs a look count, kept in sync_state as
+// 'catalog_genres' ({name: n} for every genre) and 'catalog_look:<folders>' (a number). Counting them reads
+// every entry (about 27,000 rows for the genres), so it's done only when one is missing. Edits move the
+// counts up and down by what they change (catFacetsEdit); an agent batch or finished run clears both, and
+// the next visit counts again.
+const CATALOG_GENRES_SHOWN = 40;
+function catLookKey(env) { return "catalog_look:" + JSON.stringify(catalogLookFolders(env)); }
+async function catalogFacets(env) {
+	const lookKey = catLookKey(env), folders = JSON.stringify(catalogLookFolders(env));
+	const { results } = await env.DB.prepare("SELECT k, v FROM sync_state WHERE k IN ('catalog_genres', ?)").bind(lookKey).all();
+	const kept = new Map(results.map((r) => [r.k, r.v]));
+	let counts = null, look = null;
+	try { counts = kept.has("catalog_genres") ? JSON.parse(kept.get("catalog_genres")) : null; } catch { counts = null; }
+	if (kept.has(lookKey) && Number.isFinite(Number(kept.get(lookKey)))) look = Number(kept.get(lookKey));
+	const save = [];
+	if (!counts || typeof counts !== "object") {
+		const { results: g } = await env.DB.prepare(
+			"SELECT g.value AS name, COUNT(*) AS n FROM catalog_entries, json_each(catalog_entries.genres) g WHERE gone_at IS NULL GROUP BY g.value",
+		).all();
+		counts = Object.fromEntries(g.map((r) => [r.name, r.n]));
+		save.push(["catalog_genres", JSON.stringify(counts)]);
+	}
+	if (look === null) {
+		look = await env.DB.prepare("SELECT COUNT(*) AS n FROM catalog_entries WHERE gone_at IS NULL AND edited IS NULL AND origin IN (SELECT value FROM json_each(?))")
+			.bind(folders).first("n");
+		save.push([lookKey, String(look)]);
+	}
+	if (save.length) await env.DB.batch(save.map(([k, v]) => env.DB.prepare("INSERT INTO sync_state (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(k, v)));
+	const genres = Object.entries(counts).filter(([, n]) => n > 0).map(([name, n]) => ({ name, n }))
+		.sort((a, b) => b.n - a.n || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)).slice(0, CATALOG_GENRES_SHOWN);
+	return { genres, look };
+}
+// An agent batch or run changed entries: count again on the next visit.
+function catFacetsClear(env) {
+	return env.DB.prepare("DELETE FROM sync_state WHERE k = 'catalog_genres' OR k LIKE 'catalog_look:%'").run().catch(() => {});
+}
+// One entry changed from before to after ({gone_at, edited, origin, genres}): move the kept counts to match.
+// A count that isn't kept stays missing and is counted on the next visit.
+function catInLook(env, r) { return !r.gone_at && !r.edited && catalogLookFolders(env).includes(r.origin) ? 1 : 0; }
+function catGenresOf(r) {
+	if (r.gone_at) return [];
+	try { const g = Array.isArray(r.genres) ? r.genres : JSON.parse(r.genres || "[]"); return Array.isArray(g) ? [...new Set(g.filter((x) => typeof x === "string"))] : []; } catch { return []; }
+}
+async function catFacetsEdit(env, before, after) {
+	const stmts = [];
+	const d = catInLook(env, after) - catInLook(env, before);
+	if (d) stmts.push(env.DB.prepare("UPDATE sync_state SET v = CAST(CAST(v AS INTEGER) + ? AS TEXT) WHERE k = ?").bind(d, catLookKey(env)));
+	const was = catGenresOf(before), now = catGenresOf(after);
+	const moves = [...was.filter((g) => !now.includes(g)).map((g) => [g, -1]), ...now.filter((g) => !was.includes(g)).map((g) => [g, 1])];
+	if (moves.length) {
+		const raw = await env.DB.prepare("SELECT v FROM sync_state WHERE k = 'catalog_genres'").first("v").catch(() => null);
+		let counts = null;
+		try { counts = raw ? JSON.parse(raw) : null; } catch { counts = null; }
+		if (counts && typeof counts === "object") {
+			for (const [g, n] of moves) { counts[g] = (counts[g] || 0) + n; if (counts[g] <= 0) delete counts[g]; }
+			stmts.push(env.DB.prepare("UPDATE sync_state SET v = ? WHERE k = 'catalog_genres'").bind(JSON.stringify(counts)));
+		}
+	}
+	if (stmts.length) await env.DB.batch(stmts).catch(() => {});
 }
 
 // GET /api/catalog-entries/:id -> {entry}
@@ -6263,6 +6327,7 @@ async function catalogEdit(request, env, id) {
 			.bind(id, c.f, catValText(c.old), catValText(c.value), batch, c.status, now));
 	}
 	await env.DB.batch(stmts);
+	await catFacetsEdit(env, row, { ...row, edited: edited.size ? "x" : null, genres: cur.genres });
 	return catalogGet(env, id);
 }
 
@@ -6272,7 +6337,7 @@ function catCoverHostOk(u) { try { const x = new URL(u); return x.protocol === "
 
 // PUT /api/catalog-entries/:id/cover: the image itself (an upload), or {"url"} of a lookup's cover.
 async function catalogEditCover(request, env, id) {
-	const row = await env.DB.prepare("SELECT id, source, edited FROM catalog_entries WHERE id = ?").bind(id).first();
+	const row = await env.DB.prepare("SELECT id, source, edited, origin, gone_at FROM catalog_entries WHERE id = ?").bind(id).first();
 	if (!row) throw new HttpError(404, "No such entry");
 	let type = (request.headers.get("Content-Type") || "").split(";")[0].trim(), bytes;
 	if (type === "application/json") {
@@ -6297,24 +6362,26 @@ async function catalogEditCover(request, env, id) {
 		env.DB.prepare("INSERT INTO catalog_edits (entry_id, field, new_value, batch_id, status, created_at) VALUES (?, 'cover', ?, ?, ?, ?)")
 			.bind(id, type, crypto.randomUUID(), row.source === "plex" ? "waiting" : "local", now),
 	]);
+	await catFacetsEdit(env, row, { ...row, edited: "x" });
 	return catalogGet(env, id);
 }
 
 // PUT /api/catalog-entries/:id/checked {checked}: Looks fine. Needs a look lists what's in its folders with nothing
 // in edited, so this puts "checked" there (not a field: the agent's runs and write-back ignore it), or takes it out.
 async function catalogChecked(request, env, id) {
-	const row = await env.DB.prepare("SELECT id, edited FROM catalog_entries WHERE id = ?").bind(id).first();
+	const row = await env.DB.prepare("SELECT id, edited, origin, gone_at FROM catalog_entries WHERE id = ?").bind(id).first();
 	if (!row) throw new HttpError(404, "No such entry");
 	const on = !!(await readJSON(request)).checked, edited = catEdited(row).filter((f) => f !== "checked");
 	if (on) edited.push("checked");
 	await env.DB.prepare("UPDATE catalog_entries SET edited = ?, updated_at = ? WHERE id = ?").bind(edited.length ? JSON.stringify(edited) : null, Date.now(), id).run();
+	await catFacetsEdit(env, row, { ...row, edited: edited.length ? "x" : null });
 	return catalogGet(env, id);
 }
 
 // DELETE /api/catalog-entries/:id/cover: back to the app's cover, on the next run.
 // For Plex, the agent unlocks the poster there first (a cover edit with no value).
 async function catalogUnlockCover(env, id) {
-	const row = await env.DB.prepare("SELECT id, source, edited FROM catalog_entries WHERE id = ?").bind(id).first();
+	const row = await env.DB.prepare("SELECT id, source, edited, origin, gone_at FROM catalog_entries WHERE id = ?").bind(id).first();
 	if (!row) throw new HttpError(404, "No such entry");
 	const edited = catEdited(row).filter((f) => f !== "cover"), now = Date.now();
 	await env.DB.batch([
@@ -6324,6 +6391,7 @@ async function catalogUnlockCover(env, id) {
 		env.DB.prepare("INSERT INTO catalog_edits (entry_id, field, old_value, new_value, batch_id, status, created_at) VALUES (?, 'cover', 'edited', NULL, ?, ?, ?)")
 			.bind(id, crypto.randomUUID(), row.source === "plex" ? "waiting" : "local", now),
 	]);
+	await catFacetsEdit(env, row, { ...row, edited: edited.length ? "x" : null });
 	return catalogGet(env, id);
 }
 
