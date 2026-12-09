@@ -99,6 +99,7 @@
 //                                  -> {"entry"}: an edit (see "Media catalog: editing"); an emptied field is unlocked
 //   PUT    /api/catalog-entries/:id/cover  an image (JPEG, PNG or WebP), or {"url"} of a lookup's cover -> {"entry"}
 //   DELETE /api/catalog-entries/:id/cover  unlocks the cover, so the app's comes back on the next run -> {"entry"}
+//   PUT    /api/catalog-entries/:id/checked {checked}: "Looks fine", off Needs a look without an edit (or back on) -> {"entry"}
 //   GET    /api/catalog-lookup?source=musicbrainz|bandcamp|youtube&q=&by= -> {"hits": [{key, title, by, year, thumb}]}
 //   GET    /api/catalog-lookup/match?key= (or ?url= a pasted link) -> {"match": {title, creators, year, genres, blurb, cover, link}}
 //   GET    /api/catalog-agent/edits?source=  (CATALOG_AGENT_TOKEN) -> {"edits": [{id, source_id, type, field, value}]} waiting
@@ -464,6 +465,8 @@ async function api(request, env, url) {
 	const ccover = p.match(/^\/api\/catalog-entries\/(\d+)\/cover$/);
 	if (ccover && m === "GET") return catalogCover(env, toId(ccover[1]));
 	if (ccover && m === "PUT") return catalogEditCover(request, env, toId(ccover[1]));
+	const cchecked = p.match(/^\/api\/catalog-entries\/(\d+)\/checked$/);
+	if (cchecked && m === "PUT") return catalogChecked(request, env, toId(cchecked[1]));
 	if (ccover && m === "DELETE") return catalogUnlockCover(env, toId(ccover[1]));
 	if (p === "/api/catalog-lookup" && m === "GET") return catalogLookup(env, url);
 	if (p === "/api/catalog-lookup/match" && m === "GET") return catalogLookupMatch(env, url);
@@ -6126,7 +6129,11 @@ async function catalogGet(env, id) {
 	entry.cover = !!entry.cover_key;
 	entry.v = entry.updated_at;
 	delete entry.cover_key;
-	entry.edited = catEdited(r);
+	// "checked" in edited is the owner's Looks fine (no field), which also takes it off Needs a look.
+	const ed = catEdited(r);
+	entry.edited = ed.filter((f) => f !== "checked");
+	entry.checked = ed.includes("checked");
+	entry.look = !!r.origin && catalogLookFolders(env).includes(r.origin);
 	// Each edited field's latest write-back: waiting, applied or failed (with why).
 	const { results } = await env.DB.prepare(
 		"SELECT field, status, error, applied_at FROM catalog_edits WHERE entry_id = ? AND status IN ('waiting', 'applied', 'failed', 'local') ORDER BY id DESC LIMIT 60",
@@ -6253,6 +6260,17 @@ async function catalogEditCover(request, env, id) {
 		env.DB.prepare("INSERT INTO catalog_edits (entry_id, field, new_value, batch_id, status, created_at) VALUES (?, 'cover', ?, ?, ?, ?)")
 			.bind(id, type, crypto.randomUUID(), row.source === "plex" ? "waiting" : "local", now),
 	]);
+	return catalogGet(env, id);
+}
+
+// PUT /api/catalog-entries/:id/checked {checked}: Looks fine. Needs a look lists what's in its folders with nothing
+// in edited, so this puts "checked" there (not a field: the agent's runs and write-back ignore it), or takes it out.
+async function catalogChecked(request, env, id) {
+	const row = await env.DB.prepare("SELECT id, edited FROM catalog_entries WHERE id = ?").bind(id).first();
+	if (!row) throw new HttpError(404, "No such entry");
+	const on = !!(await readJSON(request)).checked, edited = catEdited(row).filter((f) => f !== "checked");
+	if (on) edited.push("checked");
+	await env.DB.prepare("UPDATE catalog_entries SET edited = ?, updated_at = ? WHERE id = ?").bind(edited.length ? JSON.stringify(edited) : null, Date.now(), id).run();
 	return catalogGet(env, id);
 }
 
@@ -6836,6 +6854,11 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 			$("more").hidden = state.offset >= d.total;
 		}).catch(function (err) { if (err.message !== "Unauthorized") $("count").textContent = "Couldn't load the catalog: " + err.message; });
 	}
+	function setChecked(id, on) {
+		api("/api/catalog-entries/" + id + "/checked", "PUT", { checked: on })
+			.then(function () { record(id); })
+			.catch(function (err) { if (err.message !== "Unauthorized") $("record").prepend(h("p", "estat bad", "Couldn't save that: " + err.message)); });
+	}
 	function record(id) {
 		show("record");
 		var box = $("record");
@@ -6874,9 +6897,25 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 			eb.style.alignItems = "center";
 			eb.style.textDecoration = "none";
 			btns.append(eb);
+			// Needs a look: Looks fine takes it off the list without an edit.
+			if (e.look && !e.edited.length && !e.checked) {
+				var ok = h("button", "ghost", "Looks fine");
+				ok.type = "button";
+				ok.title = "Take it off Needs a look without changing anything";
+				ok.onclick = function () { ok.disabled = true; setChecked(e.id, true); };
+				btns.append(ok);
+			}
 			info.append(btns);
 			var st = editStatus(e);
 			if (st) info.append(h("p", "estat" + (st.bad ? " bad" : ""), st.text));
+			if (e.checked && !e.edited.length) {
+				var cp = h("p", "estat", "Marked as fine, so it's off Needs a look. ");
+				var undo = h("a", null, "Put it back");
+				undo.href = "#";
+				undo.onclick = function (ev) { ev.preventDefault(); setChecked(e.id, false); };
+				cp.append(undo);
+				info.append(cp);
+			}
 			box.append(top);
 			if (e.blurb) {
 				var sec = h("section", "rsec"), bl = h("div", "blurb");
