@@ -4616,10 +4616,11 @@ async function absFetch(env, path, init = {}) {
 		await res.body?.cancel();
 		throw new HttpError(502, "Audiobookshelf turned down Reader's API key (ABS_TOKEN)");
 	}
-	// 502-504 and 530 are Cloudflare's: the tunnel or the server is down.
+	// 502-504 and 530 are Cloudflare's: the tunnel or the server is down. A plain 500 is ABS failing
+	// at one thing (upstream says which), e.g. a cover it can't read.
 	if (res.status >= 500) {
 		await res.body?.cancel();
-		throw new HttpError(502, ABS_OFFLINE);
+		throw Object.assign(new HttpError(502, ABS_OFFLINE), { upstream: res.status });
 	}
 	return res;
 }
@@ -5045,7 +5046,15 @@ async function absWarmCovers(env, coverPaths = new Map()) {
 			files++;
 			try { await fileCover(env, b, type); } catch (err) { if (err?.spent) break; throw err; }
 		} else {
-			try { await absCover(env, b, path); } catch (err) { if (err?.spent) break; throw err; }
+			try { await absCover(env, b, path); } catch (err) {
+				if (err?.spent) break;
+				// ABS failing on this one cover (a 500) is kept as "no cover", so it isn't asked for on every
+				// sync: that stopped the cron from ever finishing, and an unfinished sync rereads the whole
+				// books table every 30 minutes. It's asked again when ABS changes the item.
+				if (err?.upstream !== 500) throw err;
+				console.warn("abs cover", b.abs_id || b.abs_ebook, err.message);
+				await env.BOOKS.put(coverKey(b.id), new Uint8Array(0), { customMetadata: { src: b.r2_key, type: "", from: "abs", ...(path !== undefined ? { abscover: path } : {}) } });
+			}
 		}
 		n++;
 	}
