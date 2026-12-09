@@ -6729,7 +6729,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		["action", "ACT"], ["adventure", "ADV"], ["crime", "CRI"], ["history", "HIS"], ["music", "MUS"], ["anime", "ANI"],
 		["folk", "FOLK"], ["rock", "ROCK"], ["pop", "POP"], ["jazz", "JAZZ"], ["electronic", "ELEC"], ["hip hop", "HIP"], ["rap", "HIP"], ["classical", "CLAS"],
 		["soundtrack", "OST"], ["country", "CTRY"], ["metal", "METL"], ["blues", "BLUE"], ["r&b", "RNB"], ["soul", "SOUL"]];
-	var FORMAT = { movie: "FILM", tv: "TV", music: "CD", video: "VID" };
+	var FORMAT = { movie: "FILM", tv: "TV", music: "CD", video: "VID", audiobook: "AUD" };
 	var state = { q: "", type: "", genre: "", look: false, offset: 0, total: 0, lookN: 0 }, urls = {}, timer = null, seq = 0;
 	function $(id) { return document.getElementById(id); }
 	function token() { try { return localStorage.getItem("readerToken") || ""; } catch (e) { return ""; } }
@@ -6757,7 +6757,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	}
 	function cloth(e) { var n = 0, s = String(e.title); for (var i = 0; i < s.length; i++) n = (n * 31 + s.charCodeAt(i)) >>> 0; return CLOTH[n % CLOTH.length]; }
 	function coverEl(e, big) {
-		var box = h("div", "cover" + (e.type === "music" ? " sq" : ""));
+		var box = h("div", "cover" + (e.type === "music" || e.type === "audiobook" ? " sq" : ""));
 		var gen = h("div", "gencover");
 		gen.style.backgroundColor = cloth(e);
 		gen.append(h("span", "gt", e.title));
@@ -6941,7 +6941,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		Object.keys(ed).forEach(function (f) { if (ed[f].status === "waiting") waiting.push(FIELD_NAMES[f] || f); if (ed[f].status === "failed") failed.push((FIELD_NAMES[f] || f) + (ed[f].error ? " (" + ed[f].error + ")" : "")); });
 		if (failed.length) return { bad: true, text: "Plex didn't take the " + failed.join(", ") + ". It's kept here; edit again to retry." };
 		if (waiting.length) return { text: "Saved. The " + waiting.join(", ") + " go back to Plex within a minute or two." };
-		if ((e.edited || []).length) return { text: "Edited here: " + e.edited.map(function (f) { return FIELD_NAMES[f] || f; }).join(", ") + ". Plex's next refresh won't change them." };
+		if ((e.edited || []).length) return { text: "Edited here: " + e.edited.map(function (f) { return FIELD_NAMES[f] || f; }).join(", ") + ". " + (SOURCE[e.source] || "The app") + "'s next refresh won't change them." };
 		return null;
 	}
 	function lookupSource(e) {

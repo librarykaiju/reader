@@ -1,15 +1,17 @@
 """The media catalog's agent: runs at home (a container on Archive).
 
-Every SYNC_MINUTES it reads Plex over the LAN and sends Reader one catalog
-entry per movie, TV series, album and video, with its cover (see "Media
-catalog" in src/index.js and docs/setup.md, Part 10). Audiobookshelf and
-Komga come later.
+Every SYNC_MINUTES it reads Plex, Audiobookshelf and Komga over the LAN and
+sends Reader one catalog entry per movie, TV series, album, video,
+audiobook and comic series, with its cover (see "Media catalog" in
+src/index.js and docs/setup.md, Part 10). Audiobookshelf and Komga are read
+only when their keys (ABS_TOKEN, KOMGA_TOKEN) are set.
 
 A run: ask Reader which items it already has and when each last changed;
 send the new and changed ones in batches, and the covers Reader asks for;
 tell Reader which unchanged ones are still there; then say the run is
-finished, which hides entries Plex no longer has. A run that hits an error
-reading Plex doesn't finish, so nothing is hidden on a bad read.
+finished, which hides entries the app no longer has. Each app is its own
+run; one that hits an error reading its app doesn't finish, so nothing is
+hidden on a bad read.
 
 Between runs, every EDIT_POLL_SECONDS it asks Reader for edits made in the
 catalog and writes them back to Plex (title, sort title, year, genres,
@@ -39,6 +41,14 @@ SYNC_MINUTES = float(os.environ.get("SYNC_MINUTES", "30"))
 EDIT_POLL_SECONDS = float(os.environ.get("EDIT_POLL_SECONDS", "60"))
 # Library names to leave out, comma separated (e.g. "Home Videos").
 SKIP = {s.strip().lower() for s in os.environ.get("PLEX_SKIP_LIBRARIES", "").split(",") if s.strip()}
+# Audiobookshelf and Komga: read over the LAN with an API key each; the public
+# addresses are for the catalog's Open buttons.
+ABS_URL = os.environ.get("ABS_URL", "http://192.168.1.137:13378").rstrip("/")
+ABS_TOKEN = os.environ.get("ABS_TOKEN", "").strip()
+ABS_PUBLIC_URL = os.environ.get("ABS_PUBLIC_URL", "https://abs.brandonj.ink").rstrip("/")
+KOMGA_URL = os.environ.get("KOMGA_URL", "http://192.168.1.137:25600").rstrip("/")
+KOMGA_TOKEN = os.environ.get("KOMGA_TOKEN", "").strip()
+KOMGA_PUBLIC_URL = os.environ.get("KOMGA_PUBLIC_URL", "https://comics.brandonj.ink").rstrip("/")
 ONCE = os.environ.get("ONCE", "") == "1"
 BATCH = 50
 PAGE = 200
@@ -259,46 +269,215 @@ def sections(plex):
     return out
 
 
-def run_once(plex, reader, machine):
+class PlexSource:
+    """Plex as a catalog source: list() -> [(id, version, has cover, item)]; entry(item); cover(entry)."""
+    name, label = "plex", "Plex"
+
+    def __init__(self, plex):
+        self.plex = plex
+
+    def list(self):
+        self.machine = self.plex.get("/identity").get("machineIdentifier")
+        for section, kind, ptype in sections(self.plex):
+            items = list(self.plex.all(section["key"], ptype))
+            log(f"{section['title']}: {len(items)} items")
+            for m in items:
+                yield str(m["ratingKey"]), version(m), bool(m.get("thumb")), (section, kind, m)
+
+    def entry(self, item):
+        return entry(self.plex, self.machine, *item)
+
+    def cover(self, e):
+        return self.plex.cover(e["cover"], e["type"] == "music")
+
+
+def run_once(src, reader):
+    """One run for one app: send what's new or changed, mark the rest seen, then finish."""
     run = time.strftime("%Y%m%d%H%M%S")
-    known = reader.call("GET", "/known", params={"source": "plex"})["items"]
+    known = reader.call("GET", "/known", params={"source": src.name})["items"]
     todo, unchanged, total = [], [], 0
-    for section, kind, ptype in sections(plex):
-        n = 0
-        for m in plex.all(section["key"], ptype):
-            n += 1
-            rk = str(m["ratingKey"])
-            k = known.get(rk)
-            # Resent when new, changed, back after being hidden, still missing a cover it has,
-            # or sent before Reader kept the origin folder.
-            if k and k[0] == version(m) and (k[1] or not m.get("thumb")) and (len(k) < 3 or k[2]):
-                unchanged.append(rk)
-            else:
-                todo.append((section, kind, m))
-        log(f"{section['title']}: {n} items")
-        total += n
-    log(f"{total} in Plex, {len(todo)} new or changed")
+    for sid, ver, has_cover, item in src.list():
+        total += 1
+        k = known.get(sid)
+        # Resent when new, changed, back after being hidden, still missing a cover it has,
+        # or sent before Reader kept the origin folder.
+        if k and k[0] == ver and (k[1] or not has_cover) and (len(k) < 3 or k[2]):
+            unchanged.append(sid)
+        else:
+            todo.append(item)
+    log(f"{total} in {src.label}, {len(todo)} new or changed")
     for i in range(0, len(unchanged), 2000):
-        reader.call("POST", "/seen", json={"source": "plex", "run": run, "ids": unchanged[i:i + 2000]})
+        reader.call("POST", "/seen", json={"source": src.name, "run": run, "ids": unchanged[i:i + 2000]})
     sent = covers = 0
     with ThreadPoolExecutor(WORKERS) as pool:
         for i in range(0, len(todo), BATCH):
-            chunk = todo[i:i + BATCH]
-            entries = list(pool.map(lambda x: entry(plex, machine, *x), chunk))
-            res = reader.call("POST", "/entries", json={"source": "plex", "run": run, "entries": entries})
+            entries = list(pool.map(src.entry, todo[i:i + BATCH]))
+            res = reader.call("POST", "/entries", json={"source": src.name, "run": run, "entries": entries})
             sent += res["saved"]
             by_id = {e["source_id"]: e for e in entries}
             for sid in res["covers"]:
                 e = by_id.get(sid)
                 try:
-                    img, ctype = plex.cover(e["cover"], e["type"] == "music")
-                    reader.call("PUT", "/cover", params={"source": "plex", "id": sid, "src": e["cover"]}, data=img, headers={"Content-Type": ctype})
+                    img, ctype = src.cover(e)
+                    reader.call("PUT", "/cover", params={"source": src.name, "id": sid, "src": e["cover"]}, data=img, headers={"Content-Type": ctype})
                     covers += 1
                 except Exception as err:  # one bad cover shouldn't stop the run
                     log("cover failed for", e["title"], err)
-            log(f"sent {min(i + BATCH, len(todo))} of {len(todo)}")
-    done = reader.call("POST", "/finish", json={"source": "plex", "run": run, "total": total})
-    log(f"run {run} done: {sent} sent, {covers} covers, {done.get('hidden', 0)} hidden" + (f" ({done['note']})" if done.get("note") else ""))
+            log(f"{src.label}: sent {min(i + BATCH, len(todo))} of {len(todo)}")
+    done = reader.call("POST", "/finish", json={"source": src.name, "run": run, "total": total})
+    log(f"{src.label} run {run} done: {sent} sent, {covers} covers, {done.get('hidden', 0)} hidden" + (f" ({done['note']})" if done.get("note") else ""))
+
+
+def iso_ms(v):
+    """An ISO time ("2024-05-01T12:00:00Z") -> milliseconds, for a version number."""
+    if not v:
+        return 0
+    try:
+        from datetime import datetime
+        return int(datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp() * 1000)
+    except ValueError:
+        return 0
+
+
+def year_of(v):
+    m = re.search(r"\b(1[5-9]\d\d|20\d\d)\b", str(v or ""))
+    return int(m.group(1)) if m else None
+
+
+def names(people, n=4):
+    return [p.get("name") for p in (people or []) if isinstance(p, dict) and p.get("name")][:n]
+
+
+class AbsSource:
+    """Audiobookshelf: one entry per book (an audiobook, or an ebook when it has no audio)."""
+    name, label = "abs", "Audiobookshelf"
+
+    def __init__(self):
+        self.s = requests.Session()
+        self.s.headers.update({"Authorization": "Bearer " + ABS_TOKEN, "User-Agent": UA})
+
+    def get(self, path, **params):
+        r = self.s.get(ABS_URL + path, params=params, timeout=120)
+        r.raise_for_status()
+        return r.json()
+
+    def list(self):
+        for lib in self.get("/api/libraries").get("libraries") or []:
+            if lib.get("mediaType") != "book":
+                continue  # podcasts aren't cataloged
+            page, n = 0, 0
+            while True:
+                d = self.get(f"/api/libraries/{lib['id']}/items", limit=PAGE, page=page)
+                items = d.get("results") or []
+                for it in items:
+                    if it.get("isMissing") or it.get("isInvalid"):
+                        continue
+                    n += 1
+                    yield it["id"], int(it.get("updatedAt") or 0), bool((it.get("media") or {}).get("coverPath")), (lib, it["id"])
+                page += 1
+                if not items or page * PAGE >= int(d.get("total") or 0):
+                    break
+            log(f"{lib.get('name')}: {n} items")
+
+    def entry(self, item):
+        lib, iid = item
+        it = self.get(f"/api/items/{iid}", expanded=1)
+        media = it.get("media") or {}
+        md = media.get("metadata") or {}
+        audio = bool(media.get("audioFiles") or media.get("numAudioFiles") or media.get("duration"))
+        cr = [{"role": "Author", "name": n} for n in names(md.get("authors"))]
+        if not cr and md.get("authorName"):
+            cr = [{"role": "Author", "name": md["authorName"]}]
+        if audio:
+            cr += [{"role": "Narrator", "name": n} for n in (md.get("narrators") or [])[:3] if n]
+        series = (md.get("series") or [{}])[0] if md.get("series") else {}
+        dur = media.get("duration")
+        d = {"Length": hm(dur * 1000) if dur else None, "Publisher": md.get("publisher"), "Language": md.get("language"),
+             "Chapters": len(media.get("chapters") or []) or None}
+        children = [[str(i + 1), c.get("title") or f"Chapter {i + 1}", ms_clock((c.get("end", 0) - c.get("start", 0)) * 1000)]
+                    for i, c in enumerate(media.get("chapters") or [])] if audio else []
+        return {
+            "source_id": iid, "library": lib.get("name"), "type": "audiobook" if audio else "book",
+            "title": md.get("title") or it.get("relPath") or "Untitled", "sort_title": md.get("titleIgnorePrefix"),
+            "year": year_of(md.get("publishedYear") or md.get("publishedDate")), "blurb": md.get("description") or None,
+            "genres": [g for g in (md.get("genres") or []) if g][:20], "creators": cr,
+            "series": series.get("name"), "series_no": series.get("sequence"),
+            "link": f"{ABS_PUBLIC_URL}/item/{iid}", "cover": f"abs:{iid}:{it.get('updatedAt')}" if media.get("coverPath") else None,
+            "updated": int(it.get("updatedAt") or 0),
+            "added": int(it["addedAt"]) if it.get("addedAt") else None,
+            "details": {k: v for k, v in d.items() if v not in (None, "", 0)}, "children": children, "origin": lib.get("name"),
+        }
+
+    def cover(self, e):
+        r = self.s.get(f"{ABS_URL}/api/items/{e['source_id']}/cover", params={"width": 400, "format": "jpeg"}, timeout=60)
+        r.raise_for_status()
+        return r.content, (r.headers.get("Content-Type") or "image/jpeg").split(";")[0]
+
+
+# Komga's creator roles, in the order the catalog lists them.
+KOMGA_ROLES = [("writer", "Writer"), ("penciller", "Artist"), ("artist", "Artist"), ("inker", "Inker"),
+               ("colorist", "Colorist"), ("cover", "Cover"), ("letterer", "Letterer"), ("editor", "Editor")]
+
+
+class KomgaSource:
+    """Komga: one entry per comic series, its books (issues or volumes) inside."""
+    name, label = "komga", "Komga"
+
+    def __init__(self):
+        self.s = requests.Session()
+        self.s.headers.update({"X-API-Key": KOMGA_TOKEN, "Accept": "application/json", "User-Agent": UA})
+
+    def get(self, path, **params):
+        r = self.s.get(KOMGA_URL + path, params=params, timeout=120)
+        r.raise_for_status()
+        return r.json()
+
+    def list(self):
+        libs = {l["id"]: l.get("name") for l in self.get("/api/v1/libraries")}
+        page = 0
+        while True:
+            d = self.get("/api/v1/series", page=page, size=PAGE)
+            for se in d.get("content") or []:
+                # A new book doesn't always change the series' lastModified: the count goes in too.
+                ver = iso_ms(se.get("lastModified")) * 10000 + int(se.get("booksCount") or 0) % 10000
+                yield se["id"], ver, True, (libs.get(se.get("libraryId")), se)
+            page += 1
+            if d.get("last", True):
+                break
+        log(f"Komga: {d.get('totalElements', 0)} series")
+
+    def entry(self, item):
+        lib, se = item
+        md, bm = se.get("metadata") or {}, se.get("booksMetadata") or {}
+        books = self.get(f"/api/v1/series/{se['id']}/books", size=2000, sort="metadata.numberSort,asc").get("content") or []
+        cr, seen = [], set()
+        for role, label in KOMGA_ROLES:
+            for a in bm.get("authors") or []:
+                if a.get("role") == role and a.get("name") and (label, a["name"]) not in seen and len(cr) < 8:
+                    seen.add((label, a["name"]))
+                    cr.append({"role": label, "name": a["name"]})
+        n = se.get("booksCount") or len(books)
+        d = {"Books": n, "Publisher": md.get("publisher"), "Status": (md.get("status") or "").title() or None,
+             "Age rating": md.get("ageRating"), "Language": md.get("language")}
+        children = [[str((b.get("metadata") or {}).get("number") or b.get("number") or ""),
+                     (b.get("metadata") or {}).get("title") or b.get("name") or "",
+                     str((b.get("metadata") or {}).get("releaseDate") or "")] for b in books]
+        dates = sorted(c[2] for c in children if c[2])
+        return {
+            "source_id": se["id"], "library": lib, "type": "comic", "title": md.get("title") or se.get("name") or "Untitled",
+            "sort_title": md.get("titleSort"), "year": year_of(bm.get("releaseDate") or (dates[0] if dates else None)),
+            "blurb": md.get("summary") or bm.get("summary") or None,
+            "genres": [g.title() if g.islower() else g for g in (md.get("genres") or []) if g][:20], "creators": cr,
+            "link": f"{KOMGA_PUBLIC_URL}/series/{se['id']}", "cover": f"komga:{se['id']}:{se.get('lastModified')}",
+            "updated": iso_ms(se.get("lastModified")) * 10000 + int(se.get("booksCount") or 0) % 10000,
+            "added": iso_ms(se.get("created")) or None,
+            "details": {k: v for k, v in d.items() if v not in (None, "", 0)}, "children": children, "origin": lib,
+        }
+
+    def cover(self, e):
+        r = self.s.get(f"{KOMGA_URL}/api/v1/series/{e['source_id']}/thumbnail", timeout=60)
+        r.raise_for_status()
+        return r.content, (r.headers.get("Content-Type") or "image/jpeg").split(";")[0]
 
 
 # Plex's metadata types for the edit call.
@@ -389,14 +568,16 @@ def main():
         sys.exit("CATALOG_AGENT_TOKEN isn't set")
     plex = Plex(plex_token())
     reader = Reader()
+    sources = [PlexSource(plex)] + ([AbsSource()] if ABS_TOKEN else []) + ([KomgaSource()] if KOMGA_TOKEN else [])
+    log("reading " + ", ".join(s.label for s in sources))
     next_run = 0
     while True:
         if time.time() >= next_run:
-            try:
-                machine = plex.get("/identity").get("machineIdentifier")
-                run_once(plex, reader, machine)
-            except Exception as err:
-                log("run stopped, nothing hidden:", err)
+            for src in sources:
+                try:
+                    run_once(src, reader)
+                except Exception as err:
+                    log(f"{src.label} run stopped, nothing hidden:", err)
             next_run = time.time() + SYNC_MINUTES * 60
         try:
             apply_edits(plex, reader)
