@@ -4616,10 +4616,11 @@ async function absFetch(env, path, init = {}) {
 		await res.body?.cancel();
 		throw new HttpError(502, "Audiobookshelf turned down Reader's API key (ABS_TOKEN)");
 	}
-	// 502-504 and 530 are Cloudflare's: the tunnel or the server is down.
+	// 502-504 and 530 are Cloudflare's: the tunnel or the server is down. A plain 500 is ABS failing
+	// at one thing (upstream says which), e.g. a cover it can't read.
 	if (res.status >= 500) {
 		await res.body?.cancel();
-		throw new HttpError(502, ABS_OFFLINE);
+		throw Object.assign(new HttpError(502, ABS_OFFLINE), { upstream: res.status });
 	}
 	return res;
 }
@@ -5045,7 +5046,15 @@ async function absWarmCovers(env, coverPaths = new Map()) {
 			files++;
 			try { await fileCover(env, b, type); } catch (err) { if (err?.spent) break; throw err; }
 		} else {
-			try { await absCover(env, b, path); } catch (err) { if (err?.spent) break; throw err; }
+			try { await absCover(env, b, path); } catch (err) {
+				if (err?.spent) break;
+				// ABS failing on this one cover (a 500) is kept as "no cover", so it isn't asked for on every
+				// sync: that stopped the cron from ever finishing, and an unfinished sync rereads the whole
+				// books table every 30 minutes. It's asked again when ABS changes the item.
+				if (err?.upstream !== 500) throw err;
+				console.warn("abs cover", b.abs_id || b.abs_ebook, err.message);
+				await env.BOOKS.put(coverKey(b.id), new Uint8Array(0), { customMetadata: { src: b.r2_key, type: "", from: "abs", ...(path !== undefined ? { abscover: path } : {}) } });
+			}
 		}
 		n++;
 	}
@@ -5693,7 +5702,20 @@ async function fillRecord(env, book, refresh) {
 // GET /api/catalog: every book's catalog details, for the book logs on the
 // site (its build matches them to the notes by title and author). Only
 // catalog facts: no files, tags, reading progress or family details.
+// The site asks for this often (hundreds of times a day), and each answer reads the whole books table,
+// so it's kept in the Worker's cache for CATALOG_FEED_SECONDS: the site's book logs can be that far behind.
+// The check for the token comes first (in the caller); the cached copy is never served to the browser as cacheable.
+const CATALOG_FEED_SECONDS = 3600, CATALOG_FEED_KEY = "https://reader.internal/api/catalog?v=1";
 async function catalogFeed(env) {
+	const cache = typeof caches !== "undefined" ? caches.default : null;
+	const hit = cache && (await cache.match(CATALOG_FEED_KEY).catch(() => null));
+	const body = hit ? await hit.text() : await catalogFeedBody(env);
+	if (cache && !hit) {
+		await cache.put(CATALOG_FEED_KEY, new Response(body, { headers: { "Content-Type": "application/json", "Cache-Control": `max-age=${CATALOG_FEED_SECONDS}` } })).catch(() => {});
+	}
+	return new Response(body, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "private, no-store", "X-Cache": hit ? "hit" : "miss" } });
+}
+async function catalogFeedBody(env) {
 	const { results } = await env.DB.prepare(
 		`SELECT id, title, author, series, volume, pages, catalog, record_from FROM books WHERE ${NOT_AUDIOBOOK} ORDER BY id`,
 	).all();
@@ -5704,7 +5726,7 @@ async function catalogFeed(env) {
 			pages: r.pages, pages_estimated: r.from.pages === "estimate", ...r.catalog,
 		};
 	});
-	return json({ books });
+	return JSON.stringify({ books });
 }
 
 // GET /api/family/books/:id: a book's record, looked up the first time.
