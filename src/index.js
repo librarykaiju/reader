@@ -6681,7 +6681,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	</div>
 	<div id="list" hidden>
 		<header class="brand"><svg class="logo" aria-hidden="true" viewBox="0 0 512 512"><rect class="lb" width="512" height="512"/><g class="ls"><path d="M88 212 256 124 424 212z"/><path d="M88 222 424 222 424 244 88 244z"/><path d="M110 256 144 256 144 388 110 388z"/><path d="M176 256 210 256 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M76 388 436 388 436 420 76 420z"/></g><g class="ll"><path d="M344.6 212 374.9 186.3 424 212z"/><path d="M332.8 222 424 222 424 244 306.8 244z"/><path d="M144 381.9 144 388 136.8 388z"/><path d="M176 354.8 210 326 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M136.8 388 436 388 436 420 99 420z"/></g><path class="lg" d="M230 388v-70a26 26 0 0 1 52 0v70z"/><rect class="lg" y="420" width="512" height="92"/></svg><div><h1>Back Alley Library Catalog</h1>
-		<p class="sub">Everything in the house, from Plex for now. <a href="__READER__">Reader</a></p></div><button type="button" class="theme" aria-label="Switch theme"></button></header>
+		<p class="sub">Everything in the house: Plex, Audiobookshelf and Komga. <a href="__READER__">Reader</a></p></div><button type="button" class="theme" aria-label="Switch theme"></button></header>
 		<input id="q" type="search" aria-label="Search" placeholder="Title, creator, series, genre or year" autocomplete="off">
 		<div class="filters">
 			<div id="types" class="chips" role="group" aria-label="Format"></div>

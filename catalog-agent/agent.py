@@ -46,6 +46,8 @@ SKIP = {s.strip().lower() for s in os.environ.get("PLEX_SKIP_LIBRARIES", "").spl
 ABS_URL = os.environ.get("ABS_URL", "http://192.168.1.137:13378").rstrip("/")
 ABS_TOKEN = os.environ.get("ABS_TOKEN", "").strip()
 ABS_PUBLIC_URL = os.environ.get("ABS_PUBLIC_URL", "https://abs.brandonj.ink").rstrip("/")
+# Audiobookshelf libraries to leave out: comics come from Komga, one entry per series.
+ABS_SKIP = {s.strip().lower() for s in os.environ.get("ABS_SKIP_LIBRARIES", "Comics").split(",") if s.strip()}
 KOMGA_URL = os.environ.get("KOMGA_URL", "http://192.168.1.137:25600").rstrip("/")
 KOMGA_TOKEN = os.environ.get("KOMGA_TOKEN", "").strip()
 KOMGA_PUBLIC_URL = os.environ.get("KOMGA_PUBLIC_URL", "https://comics.brandonj.ink").rstrip("/")
@@ -344,6 +346,17 @@ def year_of(v):
     return int(m.group(1)) if m else None
 
 
+def plain(text):
+    """A description that may be HTML (Audiobookshelf keeps the publisher's) -> plain paragraphs."""
+    if not text:
+        return None
+    import html
+    t = re.sub(r"(?i)<br\s*/?>|</?p\b[^>]*>|</div>|</li>", "\n", str(text))
+    t = html.unescape(re.sub(r"<[^>]+>", "", t))
+    t = "\n\n".join(p.strip() for p in t.split("\n") if p.strip())
+    return t or None
+
+
 def names(people, n=4):
     return [p.get("name") for p in (people or []) if isinstance(p, dict) and p.get("name")][:n]
 
@@ -363,8 +376,8 @@ class AbsSource:
 
     def list(self):
         for lib in self.get("/api/libraries").get("libraries") or []:
-            if lib.get("mediaType") != "book":
-                continue  # podcasts aren't cataloged
+            if lib.get("mediaType") != "book" or (lib.get("name") or "").lower() in ABS_SKIP:
+                continue  # podcasts aren't cataloged, nor the libraries left out
             page, n = 0, 0
             while True:
                 d = self.get(f"/api/libraries/{lib['id']}/items", limit=PAGE, page=page)
@@ -399,7 +412,7 @@ class AbsSource:
         return {
             "source_id": iid, "library": lib.get("name"), "type": "audiobook" if audio else "book",
             "title": md.get("title") or it.get("relPath") or "Untitled", "sort_title": md.get("titleIgnorePrefix"),
-            "year": year_of(md.get("publishedYear") or md.get("publishedDate")), "blurb": md.get("description") or None,
+            "year": year_of(md.get("publishedYear") or md.get("publishedDate")), "blurb": plain(md.get("description")),
             "genres": [g for g in (md.get("genres") or []) if g][:20], "creators": cr,
             "series": series.get("name"), "series_no": series.get("sequence"),
             "link": f"{ABS_PUBLIC_URL}/item/{iid}", "cover": f"abs:{iid}:{it.get('updatedAt')}" if media.get("coverPath") else None,
@@ -457,7 +470,8 @@ class KomgaSource:
                     seen.add((label, a["name"]))
                     cr.append({"role": label, "name": a["name"]})
         n = se.get("booksCount") or len(books)
-        d = {"Books": n, "Publisher": md.get("publisher"), "Status": (md.get("status") or "").title() or None,
+        d = {"Books": n, "Publisher": md.get("publisher"), # Komga calls every series Ongoing until told otherwise: only the other statuses say anything.
+             "Status": (md.get("status") or "").title() if (md.get("status") or "ONGOING") != "ONGOING" else None,
              "Age rating": md.get("ageRating"), "Language": md.get("language")}
         children = [[str((b.get("metadata") or {}).get("number") or b.get("number") or ""),
                      (b.get("metadata") or {}).get("title") or b.get("name") or "",
@@ -466,7 +480,7 @@ class KomgaSource:
         return {
             "source_id": se["id"], "library": lib, "type": "comic", "title": md.get("title") or se.get("name") or "Untitled",
             "sort_title": md.get("titleSort"), "year": year_of(bm.get("releaseDate") or (dates[0] if dates else None)),
-            "blurb": md.get("summary") or bm.get("summary") or None,
+            "blurb": plain(md.get("summary") or bm.get("summary")),
             "genres": [g.title() if g.islower() else g for g in (md.get("genres") or []) if g][:20], "creators": cr,
             "link": f"{KOMGA_PUBLIC_URL}/series/{se['id']}", "cover": f"komga:{se['id']}:{se.get('lastModified')}",
             "updated": iso_ms(se.get("lastModified")) * 10000 + int(se.get("booksCount") or 0) % 10000,
@@ -475,7 +489,7 @@ class KomgaSource:
         }
 
     def cover(self, e):
-        r = self.s.get(f"{KOMGA_URL}/api/v1/series/{e['source_id']}/thumbnail", timeout=60)
+        r = self.s.get(f"{KOMGA_URL}/api/v1/series/{e['source_id']}/thumbnail", headers={"Accept": "image/*"}, timeout=60)
         r.raise_for_status()
         return r.content, (r.headers.get("Content-Type") or "image/jpeg").split(";")[0]
 

@@ -21,6 +21,8 @@ services:
       ABS_URL: http://192.168.1.137:13378
       ABS_TOKEN: ${ABS_TOKEN:-}
       ABS_PUBLIC_URL: https://abs.brandonj.ink
+      # Audiobookshelf libraries to leave out (comics come from Komga instead).
+      ABS_SKIP_LIBRARIES: "Comics"
       KOMGA_URL: http://192.168.1.137:25600
       KOMGA_TOKEN: ${KOMGA_TOKEN:-}
       KOMGA_PUBLIC_URL: https://comics.brandonj.ink
