@@ -532,7 +532,14 @@ def apply_edit(plex, reader, ed):
         return None
     if field in ("title", "sort_title", "blurb"):
         key = {"title": "title", "sort_title": "titleSort", "blurb": "summary"}[field]
-        plex.put(f"/library/sections/{section}/all", {**base, f"{key}.value": value or "", f"{key}.locked": 1})
+        params = {f"{key}.value": value or "", f"{key}.locked": 1}
+        try:
+            plex.put(f"/library/sections/{section}/all", {**base, **params})
+        except requests.HTTPError as err:
+            # Plex refuses an album's title through the section (400); the item's own address takes it.
+            if err.response is None or err.response.status_code != 400:
+                raise
+            plex.put(f"/library/metadata/{rk}", params)
         after = (plex.get(f"/library/metadata/{rk}").get("Metadata") or [{}])[0]
         if field == "title" and (after.get("title") or "") != (value or ""):
             return "Plex kept its own title"
