@@ -5928,7 +5928,7 @@ async function libraryOverview(env) {
 
 const CATALOG_SOURCES = new Set(["plex", "abs", "komga"]);
 const CATALOG_TYPES = new Set(["movie", "tv", "music", "video", "book", "audiobook", "comic"]);
-const CATALOG_BATCH = 100, CATALOG_COVER_BYTES = 2 * 1024 * 1024, CATALOG_CHILDREN = 400;
+const CATALOG_BATCH = 100, CATALOG_COVER_BYTES = 2 * 1024 * 1024, CATALOG_CHILDREN = 3000;
 // A finished run that saw fewer than this share of what's there is taken as
 // a broken read (Plex down mid-run), and hides nothing.
 const CATALOG_FINISH_SHARE = 0.5;
@@ -5983,7 +5983,7 @@ function catalogEntry(e) {
 	if (e.details && typeof e.details === "object" && !Array.isArray(e.details)) {
 		for (const [k, v] of Object.entries(e.details).slice(0, 20)) { const s = catText(v, 200); if (s) details[str(k, 40) || "?"] = s; }
 	}
-	const children = Array.isArray(e.children) ? e.children.slice(0, CATALOG_CHILDREN).map((r) => (Array.isArray(r) ? r.slice(0, 3).map((x) => catText(x, 200) || "") : null)).filter(Boolean) : [];
+	const children = Array.isArray(e.children) ? e.children.slice(0, CATALOG_CHILDREN).map((r) => (Array.isArray(r) ? r.slice(0, 5).map((x) => catText(x, 200) || "") : null)).filter(Boolean) : [];
 	const link = httpUrl(e.link);
 	const year = catNum(e.year), seriesNo = catNum(e.series_no), updated = catNum(e.updated), added = catNum(e.added);
 	const row = {
@@ -6627,6 +6627,18 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	.inside li { break-inside: avoid; display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px solid var(--line); }
 	.inside .n { color: var(--muted); min-width: 2.4em; font-variant-numeric: tabular-nums; }
 	.inside .d { margin-left: auto; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+	/* A show's seasons, each opening to its episodes (linked to Plex). */
+	.seasons details { border-bottom: 1px solid var(--line); }
+	.seasons summary { display: flex; gap: 10px; padding: 9px 0; cursor: pointer; font-size: 15px; list-style: none; }
+	.seasons summary::-webkit-details-marker { display: none; }
+	.seasons summary::before { content: "›"; color: var(--muted); width: 1em; transition: transform .15s; }
+	.seasons details[open] summary::before { transform: rotate(90deg); }
+	.seasons summary .st { font-weight: 600; }
+	.seasons summary .d { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+	.seasons .inside { columns: 1; margin: 0 0 10px 1.6em; }
+	.seasons .inside li:last-child { border-bottom: 0; }
+	.seasons .inside a { color: inherit; text-decoration: none; }
+	.seasons .inside a:hover { color: var(--accent); text-decoration: underline; }
 	@media (max-width: 600px) {
 		.rtop { grid-template-columns: 1fr; gap: 18px; }
 		.rtop .cover { width: 56%; max-width: 230px; justify-self: center; }
@@ -6887,11 +6899,39 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 			if ((e.children || []).length) {
 				var cs = h("section", "rsec"), ul = h("ul", "inside");
 				cs.append(h("h2", null, INSIDE[e.type] || "Inside"));
+				if (e.type === "tv" && e.children.some(function (r) { return r[4] === "e"; })) { cs.append(seasonsEl(e)); box.append(cs); return; }
 				e.children.forEach(function (r) { var li = h("li"); li.append(h("span", "n", r[0]), h("span", null, r[1]), h("span", "d", r[2] || "")); ul.append(li); });
 				cs.append(ul);
 				box.append(cs);
 			}
 		}).catch(function (err) { if (err.message !== "Unauthorized") { box.textContent = ""; box.append(h("p", "empty", "Couldn't open this one: " + err.message)); } });
+	}
+	// A show's seasons, each opening to its episodes; an episode opens in Plex.
+	function epLink(e, rk) { return e.link && /^\d+$/.test(rk) ? e.link.replace(/metadata%2F\d+$/, "metadata%2F" + rk) : ""; }
+	function airDate(d) {
+		var m = /^(\d{4})-(\d\d)-(\d\d)/.exec(d || "");
+		return m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" }) : (d || "");
+	}
+	function seasonsEl(e) {
+		var wrap = h("div", "seasons"), list = null, open = e.children.filter(function (r) { return r[4] === "s"; }).length === 1;
+		e.children.forEach(function (r) {
+			if (r[4] === "s") {
+				var det = h("details"), sum = h("summary");
+				det.open = open;
+				sum.append(h("span", "st", r[0]), h("span", null, r[1]), h("span", "d", r[2] || ""));
+				list = h("ul", "inside");
+				det.append(sum, list);
+				wrap.append(det);
+				return;
+			}
+			if (r[4] !== "e" || !list) return;
+			var li = h("li"), u = epLink(e, r[3]), t;
+			if (u) { t = h("a", null, r[1] || "Episode " + r[0]); t.href = u; t.target = "_blank"; t.rel = "noopener"; t.title = "Open in Plex"; }
+			else t = h("span", null, r[1] || "Episode " + r[0]);
+			li.append(h("span", "n", r[0]), t, h("span", "d", airDate(r[2])));
+			list.append(li);
+		});
+		return wrap;
 	}
 	// Editing (the owner's). Fields Plex takes go back to it through the agent on Archive.
 	var FIELD_NAMES = { title: "title", sort_title: "sort title", year: "year", genres: "genres", blurb: "summary", cover: "cover", creators: "creators", series: "series", series_no: "series number", call_override: "call number" };

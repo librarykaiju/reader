@@ -153,6 +153,15 @@ def link(machine, rk):
     return f"https://app.plex.tv/desktop/#!/server/{machine}/details?key=" + urllib.parse.quote(f"/library/metadata/{rk}", safe="")
 
 
+def version(m):
+    """What says an item changed: Plex's updatedAt, and for a show its episode count too
+    (a new episode doesn't change the show's updatedAt)."""
+    u = m.get("updatedAt")
+    if m.get("type") == "show" and u:
+        return int(u) * 10000 + int(m.get("leafCount") or 0) % 10000
+    return u
+
+
 def first_file(m):
     for media in m.get("Media") or []:
         for part in media.get("Part") or []:
@@ -181,7 +190,7 @@ def entry(plex, machine, section, kind, m):
     e = {"source_id": rk, "library": section["title"], "type": kind, "title": full.get("title") or "Untitled",
          "sort_title": full.get("titleSort"), "year": full.get("year"), "blurb": full.get("summary") or None,
          "genres": tags(full, "Genre") + (tags(full, "Style") if kind == "music" else []),
-         "link": link(machine, rk), "cover": full.get("thumb"), "updated": full.get("updatedAt"),
+         "link": link(machine, rk), "cover": full.get("thumb"), "updated": version(full),
          "added": int(full["addedAt"]) * 1000 if full.get("addedAt") else None, "details": {}, "children": [], "creators": []}
     d, cr = e["details"], e["creators"]
     collections = tags(full, "Collection", 1)
@@ -203,10 +212,16 @@ def entry(plex, machine, section, kind, m):
         d["Episodes"] = full.get("leafCount")
         d["Rating"] = full.get("contentRating")
         d["Network"] = full.get("studio")
+        # Each season's row, then its episodes: [number, title, air date, ratingKey, "e"].
+        episodes = {}
+        for ep in plex.get(f"/library/metadata/{rk}/allLeaves").get("Metadata") or []:
+            episodes.setdefault(str(ep.get("parentRatingKey")), []).append(ep)
         for s in plex.get(f"/library/metadata/{rk}/children").get("Metadata") or []:
             if s.get("type") == "season":
                 n = s.get("leafCount") or 0
-                e["children"].append([s.get("title") or f"Season {s.get('index')}", f"{n} episode" + ("" if n == 1 else "s"), str(s.get("year") or s.get("parentYear") or "")])
+                e["children"].append([s.get("title") or f"Season {s.get('index')}", f"{n} episode" + ("" if n == 1 else "s"), str(s.get("year") or s.get("parentYear") or ""), str(s.get("ratingKey") or ""), "s"])
+                for ep in sorted(episodes.get(str(s.get("ratingKey")), []), key=lambda x: int(x.get("index") or 0)):
+                    e["children"].append([str(ep.get("index") or ""), ep.get("title") or "", ep.get("originallyAvailableAt") or "", str(ep.get("ratingKey")), "e"])
     elif kind == "music":
         if full.get("parentTitle"):
             cr.append({"role": "Artist", "name": full["parentTitle"]})
@@ -251,7 +266,7 @@ def run_once(plex, reader, machine):
             k = known.get(rk)
             # Resent when new, changed, back after being hidden, still missing a cover it has,
             # or sent before Reader kept the origin folder.
-            if k and k[0] == m.get("updatedAt") and (k[1] or not m.get("thumb")) and (len(k) < 3 or k[2]):
+            if k and k[0] == version(m) and (k[1] or not m.get("thumb")) and (len(k) < 3 or k[2]):
                 unchanged.append(rk)
             else:
                 todo.append((section, kind, m))
