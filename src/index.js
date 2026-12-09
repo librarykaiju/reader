@@ -5958,11 +5958,12 @@ function catalogRun(v) {
 }
 
 // -> {items: {source_id: [source_updated, cover_src, has origin]}} for what's there (gone ones too, so one coming back is resent).
-// An entry without its origin folder yet (sent before migration 0030) is resent once to get it.
+// An entry sent before migration 0030 (origin NULL) is resent once to get its folder; one outside any folder gets ''
+// so it isn't resent on every run.
 async function catalogKnown(env, source) {
 	const { results } = await env.DB.prepare("SELECT source_id, source_updated, cover_key, cover_src, gone_at, origin FROM catalog_entries WHERE source = ?").bind(source).all();
 	const items = {};
-	for (const r of results) items[r.source_id] = [r.gone_at ? null : r.source_updated, r.cover_key ? r.cover_src : null, r.origin ? 1 : 0];
+	for (const r of results) items[r.source_id] = [r.gone_at ? null : r.source_updated, r.cover_key ? r.cover_src : null, r.origin != null ? 1 : 0];
 	return json({ items });
 }
 
@@ -6031,9 +6032,9 @@ async function catalogPutEntries(request, env) {
 			sort_title = excluded.sort_title, creators = excluded.creators, series = excluded.series, series_no = excluded.series_no,
 			year = excluded.year, genres = excluded.genres, blurb = excluded.blurb, details = excluded.details, children = excluded.children,
 			link = excluded.link, search = excluded.search, source_updated = excluded.source_updated, seen_run = excluded.seen_run,
-			origin = COALESCE(excluded.origin, catalog_entries.origin), gone_at = NULL, updated_at = excluded.updated_at`,
+			origin = COALESCE(NULLIF(excluded.origin, ''), catalog_entries.origin, ''), gone_at = NULL, updated_at = excluded.updated_at`,
 	).bind(source, r.source_id, r.source_library, r.type, r.title, r.sort_title, r.creators, r.series, r.series_no, r.year, r.genres, r.blurb,
-		r.details, r.children, r.link, r.search, r.source_updated, run, r.origin, r.added || now, now)));
+		r.details, r.children, r.link, r.search, r.source_updated, run, r.origin || "", r.added || now, now)));
 	// A cover is wanted when there's none kept, or the app's cover address changed (Plex's carries a timestamp),
 	// unless it was edited in the catalog.
 	const covers = rows.filter((r) => {
@@ -6194,7 +6195,9 @@ async function catalogEdit(request, env, id) {
 		if (catNorm(v) === null) {
 			// Emptied: unlocked, and the app fills it in again on the next run.
 			cur[f] = Array.isArray(cur[f]) ? [] : null;
-			if (edited.delete(f)) unlocked = true;
+			// Resent either way, so a field emptied without ever being edited gets the app's value back too.
+			edited.delete(f);
+			unlocked = true;
 			changes.push({ f, old: row[f], value: null, status: row.source === "plex" && CATALOG_PLEX_FIELDS.has(f) ? "waiting" : "local" });
 			continue;
 		}
