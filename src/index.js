@@ -6894,7 +6894,9 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	}
 	function setChecked(id, on) {
 		api("/api/catalog-entries/" + id + "/checked", "PUT", { checked: on })
-			.then(function () { record(id); })
+			// Looks fine goes back to the list (Needs a look, if that's where it came from), with the count fetched again;
+			// Put it back stays on the record.
+			.then(function () { state.facets = false; if (on) location.hash = ""; else record(id); })
 			.catch(function (err) { if (err.message !== "Unauthorized") $("record").prepend(h("p", "estat bad", "Couldn't save that: " + err.message)); });
 	}
 	function record(id) {
