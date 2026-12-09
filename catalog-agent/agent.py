@@ -219,8 +219,13 @@ def entry(plex, machine, section, kind, m):
         for s in plex.get(f"/library/metadata/{rk}/children").get("Metadata") or []:
             if s.get("type") == "season":
                 n = s.get("leafCount") or 0
-                e["children"].append([s.get("title") or f"Season {s.get('index')}", f"{n} episode" + ("" if n == 1 else "s"), str(s.get("year") or s.get("parentYear") or ""), str(s.get("ratingKey") or ""), "s"])
-                for ep in sorted(episodes.get(str(s.get("ratingKey")), []), key=lambda x: int(x.get("index") or 0)):
+                eps = sorted(episodes.get(str(s.get("ratingKey")), []), key=lambda x: int(x.get("index") or 0))
+                # The season's year is when it first aired: its earliest episode's air date
+                # (Plex gives most seasons only the show's year).
+                aired = sorted(str(ep.get("originallyAvailableAt"))[:4] for ep in eps if ep.get("originallyAvailableAt"))
+                year = aired[0] if aired else str(s.get("year") or s.get("parentYear") or "")
+                e["children"].append([s.get("title") or f"Season {s.get('index')}", f"{n} episode" + ("" if n == 1 else "s"), year, str(s.get("ratingKey") or ""), "s"])
+                for ep in eps:
                     e["children"].append([str(ep.get("index") or ""), ep.get("title") or "", ep.get("originallyAvailableAt") or "", str(ep.get("ratingKey")), "e"])
     elif kind == "music":
         if full.get("parentTitle"):
