@@ -285,8 +285,17 @@ def run_once(plex, reader, machine):
 PLEX_TYPES = {"movie": 1, "video": 1, "tv": 2, "music": 9}
 
 
+# The lock flags behind each catalog field, for handing a field back to Plex.
+PLEX_LOCKS = {
+    "title": ["title"], "sort_title": ["titleSort"], "blurb": ["summary"],
+    "year": ["year", "originallyAvailableAt"], "genres": ["genre"], "cover": ["thumb"],
+}
+
+
 def apply_edit(plex, reader, ed):
-    """Writes one catalog edit to Plex and locks the field. -> None, or why it didn't go through."""
+    """Writes one catalog edit to Plex and locks the field. -> None, or why it didn't go through.
+    An edit with no value is a field emptied in the catalog: unlocked in Plex, and the item refreshed,
+    so Plex's own value comes back (the catalog picks it up on the next run)."""
     rk, field, value = ed["source_id"], ed["field"], ed["value"]
     ptype = PLEX_TYPES.get(ed["type"])
     if not ptype:
@@ -296,6 +305,13 @@ def apply_edit(plex, reader, ed):
         return "Plex no longer has it"
     section = full.get("librarySectionID")
     base = {"type": ptype, "id": rk}
+    if value is None or value == "" or value == []:
+        locks = PLEX_LOCKS.get(field)
+        if not locks:
+            return f"Plex doesn't take the {field}"
+        plex.put(f"/library/sections/{section}/all", {**base, **{f"{k}.locked": 0 for k in locks}})
+        plex.put(f"/library/metadata/{rk}/refresh", {})
+        return None
     if field == "cover":
         img, ctype = reader.fetch("/edit-cover", params={"source": "plex", "id": rk})
         plex.upload_poster(rk, img, ctype)

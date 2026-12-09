@@ -6153,8 +6153,10 @@ async function catalogCover(env, id) {
 // agent's runs leave them alone. Each change is a catalog_edits row: the
 // ones Plex takes (CATALOG_PLEX_FIELDS) wait for the agent, which writes
 // them back to Plex and locks them there, then marks them applied or failed;
-// the rest stay in the catalog ('local'). An emptied field is unlocked, and
-// the entry is resent on the next run, which fills it from Plex again.
+// the rest stay in the catalog ('local'). An emptied field is unlocked: in
+// the catalog at once, and for the fields Plex takes, the agent unlocks it in
+// Plex too (an edit with no value) and has Plex refresh the item, so the
+// entry, resent on the next run, comes back with Plex's own value.
 
 const CATALOG_EDIT_FIELDS = ["title", "sort_title", "creators", "series", "series_no", "year", "genres", "blurb", "call_override"];
 const CATALOG_PLEX_FIELDS = new Set(["title", "sort_title", "year", "genres", "blurb", "cover"]);
@@ -6193,7 +6195,7 @@ async function catalogEdit(request, env, id) {
 			// Emptied: unlocked, and the app fills it in again on the next run.
 			cur[f] = Array.isArray(cur[f]) ? [] : null;
 			if (edited.delete(f)) unlocked = true;
-			changes.push({ f, old: row[f], value: null, status: "local" });
+			changes.push({ f, old: row[f], value: null, status: row.source === "plex" && CATALOG_PLEX_FIELDS.has(f) ? "waiting" : "local" });
 			continue;
 		}
 		const old = cur[f];
@@ -6252,13 +6254,17 @@ async function catalogEditCover(request, env, id) {
 }
 
 // DELETE /api/catalog-entries/:id/cover: back to the app's cover, on the next run.
+// For Plex, the agent unlocks the poster there first (a cover edit with no value).
 async function catalogUnlockCover(env, id) {
-	const row = await env.DB.prepare("SELECT id, edited FROM catalog_entries WHERE id = ?").bind(id).first();
+	const row = await env.DB.prepare("SELECT id, source, edited FROM catalog_entries WHERE id = ?").bind(id).first();
 	if (!row) throw new HttpError(404, "No such entry");
-	const edited = catEdited(row).filter((f) => f !== "cover");
+	const edited = catEdited(row).filter((f) => f !== "cover"), now = Date.now();
 	await env.DB.batch([
-		env.DB.prepare("UPDATE catalog_entries SET edited = ?, cover_src = NULL, updated_at = ? WHERE id = ?").bind(edited.length ? JSON.stringify(edited) : null, Date.now(), id),
+		env.DB.prepare("UPDATE catalog_entries SET edited = ?, cover_src = NULL, source_updated = NULL, updated_at = ? WHERE id = ?")
+			.bind(edited.length ? JSON.stringify(edited) : null, now, id),
 		env.DB.prepare("UPDATE catalog_edits SET status = 'replaced' WHERE entry_id = ? AND field = 'cover' AND status IN ('waiting', 'failed')").bind(id),
+		env.DB.prepare("INSERT INTO catalog_edits (entry_id, field, old_value, new_value, batch_id, status, created_at) VALUES (?, 'cover', 'edited', NULL, ?, ?, ?)")
+			.bind(id, crypto.randomUUID(), row.source === "plex" ? "waiting" : "local", now),
 	]);
 	return catalogGet(env, id);
 }
