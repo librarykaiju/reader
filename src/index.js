@@ -6081,6 +6081,17 @@ async function catalogPutCover(request, env, url) {
 async function catalogFinish(request, env) {
 	const body = await readJSON(request);
 	const source = catalogSource(body.source), run = catalogRun(body.run);
+	// The agent sends every id the app has (ids): what isn't among them is hidden. Two passes over the
+	// source's rows, and writes only for what's gone, instead of marking every unchanged row each run
+	// (D1's free tier counts every row read and written).
+	if (Array.isArray(body.ids)) {
+		const ids = catList(body.ids.map(String), 50000, 100);
+		const there = await env.DB.prepare("SELECT COUNT(*) AS n FROM catalog_entries WHERE source = ? AND gone_at IS NULL").bind(source).first("n");
+		if (there && ids.length < there * CATALOG_FINISH_SHARE) return json({ hidden: 0, kept: there, note: `Only ${ids.length} of ${there} seen; nothing hidden` });
+		const { meta } = await env.DB.prepare("UPDATE catalog_entries SET gone_at = ? WHERE source = ? AND gone_at IS NULL AND source_id NOT IN (SELECT value FROM json_each(?))")
+			.bind(Date.now(), source, JSON.stringify(ids)).run();
+		return json({ hidden: meta.changes, kept: ids.length });
+	}
 	const seen = await env.DB.prepare("SELECT COUNT(*) AS n FROM catalog_entries WHERE source = ? AND seen_run = ?").bind(source, run).first("n");
 	const there = await env.DB.prepare("SELECT COUNT(*) AS n FROM catalog_entries WHERE source = ? AND gone_at IS NULL").bind(source).first("n");
 	if (there && seen < there * CATALOG_FINISH_SHARE) return json({ hidden: 0, kept: there, note: `Only ${seen} of ${there} seen; nothing hidden` });
@@ -6107,17 +6118,21 @@ async function catalogList(env, url) {
 	// Title matches first when searching; newest first otherwise.
 	const order = words.length ? "(lower(title) LIKE ? ESCAPE '\\') DESC, sort_title, title" : "added_at DESC, id DESC";
 	const orderArgs = words.length ? ["%" + words[0].replace(/[\\%_]/g, (c) => "\\" + c) + "%"] : [];
-	const [list, total, genres, look] = await env.DB.batch([
-		env.DB.prepare(`SELECT id, type, title, creators, year, source_library, cover_key IS NOT NULL AS cover, updated_at AS v FROM catalog_entries WHERE ${w} ORDER BY ${order} LIMIT ? OFFSET ?`)
-			.bind(...args, ...orderArgs, CATALOG_PAGE_SIZE, offset),
-		env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE ${w}`).bind(...args),
+	// Each of these reads every entry, so only what's asked for: the total on the first page, and the
+	// genre list and Needs a look count (facets=1) once per visit, not on every keystroke.
+	const facets = url.searchParams.get("facets") === "1";
+	const stmts = [env.DB.prepare(`SELECT id, type, title, creators, year, source_library, cover_key IS NOT NULL AS cover, updated_at AS v FROM catalog_entries WHERE ${w} ORDER BY ${order} LIMIT ? OFFSET ?`)
+		.bind(...args, ...orderArgs, CATALOG_PAGE_SIZE, offset)];
+	if (!offset) stmts.push(env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE ${w}`).bind(...args));
+	if (facets) stmts.push(
 		env.DB.prepare(`SELECT g.value AS name, COUNT(*) AS n FROM catalog_entries, json_each(catalog_entries.genres) g WHERE gone_at IS NULL GROUP BY g.value ORDER BY n DESC LIMIT 40`),
 		env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE ${lookWhere}`).bind(folders),
-	]);
-	return json({
-		entries: list.results.map((r) => ({ ...r, creators: JSON.parse(r.creators || "[]"), cover: !!r.cover })),
-		total: total.results[0].n, genres: genres.results, look: look.results[0].n,
-	});
+	);
+	const [list, total, genres, look] = await env.DB.batch(stmts);
+	const out = { entries: list.results.map((r) => ({ ...r, creators: JSON.parse(r.creators || "[]"), cover: !!r.cover })) };
+	if (total) out.total = total.results[0].n;
+	if (facets) { out.genres = genres.results; out.look = look.results[0].n; }
+	return json(out);
 }
 
 // GET /api/catalog-entries/:id -> {entry}
@@ -6832,11 +6847,12 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	function load(more) {
 		state.offset = more ? state.offset : 0;
 		var mine = ++seq;
-		var qs = "?q=" + encodeURIComponent(state.q) + "&type=" + encodeURIComponent(state.type) + "&genre=" + encodeURIComponent(state.genre) + "&offset=" + state.offset + (state.look ? "&look=1" : "");
+		// The genre list and the Needs a look count cost a pass over every entry: asked for once per visit (or after an edit).
+		var qs = "?q=" + encodeURIComponent(state.q) + "&type=" + encodeURIComponent(state.type) + "&genre=" + encodeURIComponent(state.genre) + "&offset=" + state.offset + (state.look ? "&look=1" : "") + (state.facets ? "" : "&facets=1");
 		paintFilters();
 		return api("/api/catalog-entries" + qs).then(function (d) {
 			if (mine !== seq) return;
-			state.lookN = d.look || 0;
+			if (d.genres) { state.facets = true; state.lookN = d.look || 0; }
 			paintFilters(d.genres);
 			var ul = $("covers");
 			if (!more) ul.textContent = "";
@@ -6848,10 +6864,10 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 				ul.append(li);
 			});
 			state.offset += d.entries.length;
-			state.total = d.total;
-			$("count").textContent = d.total.toLocaleString() + (d.total === 1 ? " item" : " items") + (state.q ? "" : ", newest first");
-			$("none").hidden = d.total > 0;
-			$("more").hidden = state.offset >= d.total;
+			if (d.total != null) state.total = d.total;
+			$("count").textContent = state.total.toLocaleString() + (state.total === 1 ? " item" : " items") + (state.q ? "" : ", newest first");
+			$("none").hidden = state.total > 0;
+			$("more").hidden = state.offset >= state.total;
 		}).catch(function (err) { if (err.message !== "Unauthorized") $("count").textContent = "Couldn't load the catalog: " + err.message; });
 	}
 	function setChecked(id, on) {
@@ -7180,7 +7196,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 			p.then(function () {
 				if (picked.file) return api("/api/catalog-entries/" + e.id + "/cover", "PUT", picked.file, picked.file.type || "image/jpeg");
 				if (picked.cover) return api("/api/catalog-entries/" + e.id + "/cover", "PUT", { url: picked.cover });
-			}).then(function () { location.hash = "#entry-" + e.id; })
+			}).then(function () { state.facets = false; location.hash = "#entry-" + e.id; })
 				.catch(function (err) { say("Couldn't save: " + err.message, true); save.disabled = false; });
 		};
 	}

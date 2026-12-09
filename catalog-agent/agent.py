@@ -37,7 +37,7 @@ PLEX_URL = os.environ.get("PLEX_URL", "http://192.168.1.137:32400").rstrip("/")
 PLEX_TOKEN = os.environ.get("PLEX_TOKEN", "").strip()
 # Plex's Preferences.xml, mounted read-only, for its token when PLEX_TOKEN isn't set.
 PLEX_PREFS = os.environ.get("PLEX_PREFS", "/plex/Preferences.xml")
-SYNC_MINUTES = float(os.environ.get("SYNC_MINUTES", "30"))
+SYNC_MINUTES = float(os.environ.get("SYNC_MINUTES", "120"))
 EDIT_POLL_SECONDS = float(os.environ.get("EDIT_POLL_SECONDS", "60"))
 # Library names to leave out, comma separated (e.g. "Home Videos").
 SKIP = {s.strip().lower() for s in os.environ.get("PLEX_SKIP_LIBRARIES", "").split(",") if s.strip()}
@@ -297,9 +297,10 @@ def run_once(src, reader):
     """One run for one app: send what's new or changed, mark the rest seen, then finish."""
     run = time.strftime("%Y%m%d%H%M%S")
     known = reader.call("GET", "/known", params={"source": src.name})["items"]
-    todo, unchanged, total = [], [], 0
+    todo, unchanged, everything, total = [], [], [], 0
     for sid, ver, has_cover, item in src.list():
         total += 1
+        everything.append(sid)
         k = known.get(sid)
         # Resent when new, changed, back after being hidden, still missing a cover it has,
         # or sent before Reader kept the origin folder.
@@ -308,8 +309,6 @@ def run_once(src, reader):
         else:
             todo.append(item)
     log(f"{total} in {src.label}, {len(todo)} new or changed")
-    for i in range(0, len(unchanged), 2000):
-        reader.call("POST", "/seen", json={"source": src.name, "run": run, "ids": unchanged[i:i + 2000]})
     sent = covers = 0
     with ThreadPoolExecutor(WORKERS) as pool:
         for i in range(0, len(todo), BATCH):
@@ -326,7 +325,8 @@ def run_once(src, reader):
                 except Exception as err:  # one bad cover shouldn't stop the run
                     log("cover failed for", e["title"], err)
             log(f"{src.label}: sent {min(i + BATCH, len(todo))} of {len(todo)}")
-    done = reader.call("POST", "/finish", json={"source": src.name, "run": run, "total": total})
+    # Every id the app has: Reader hides what isn't among them (cheaper than marking each unchanged one).
+    done = reader.call("POST", "/finish", json={"source": src.name, "run": run, "total": total, "ids": everything})
     log(f"{src.label} run {run} done: {sent} sent, {covers} covers, {done.get('hidden', 0)} hidden" + (f" ({done['note']})" if done.get("note") else ""))
 
 
