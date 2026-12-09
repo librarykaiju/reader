@@ -12,6 +12,8 @@ services:
       # Leave PLEX_TOKEN out to read it from Plex's Preferences.xml (below).
       PLEX_TOKEN: ${PLEX_TOKEN:-}
       SYNC_MINUTES: "30"
+      # How often to check for edits made in the catalog, to write back to Plex.
+      EDIT_POLL_SECONDS: "60"
       # Libraries to leave out, comma separated.
       PLEX_SKIP_LIBRARIES: ""
       TZ: America/Chicago

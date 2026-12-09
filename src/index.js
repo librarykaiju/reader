@@ -93,8 +93,17 @@
 //   PUT    /api/ads/:id/copy       (ADS_TOKEN) the copy it made (audio/mpeg, up to 95 MB)
 //   POST   /api/ads/:id            (ADS_TOKEN) {breaks: [[start, end], ...], transcript?, note?} or {error}
 //   GET    /catalog                the media catalog, for the owner for now (see "Media catalog")
-//   GET    /api/catalog-entries    ?q=&type=&genre=&offset= -> {"entries", "total", "genres"}
+//   GET    /api/catalog-entries    ?q=&type=&genre=&offset=&look=1 -> {"entries", "total", "genres", "look"} (look=1: Needs a look)
 //   GET    /api/catalog-entries/:id -> {"entry"}; /api/catalog-entries/:id/cover: its cover image
+//   PATCH  /api/catalog-entries/:id {title?, sort_title?, creators?, series?, series_no?, year?, genres?, blurb?, call_override?}
+//                                  -> {"entry"}: an edit (see "Media catalog: editing"); an emptied field is unlocked
+//   PUT    /api/catalog-entries/:id/cover  an image (JPEG, PNG or WebP), or {"url"} of a lookup's cover -> {"entry"}
+//   DELETE /api/catalog-entries/:id/cover  unlocks the cover, so the app's comes back on the next run -> {"entry"}
+//   GET    /api/catalog-lookup?source=musicbrainz|bandcamp|youtube&q=&by= -> {"hits": [{key, title, by, year, thumb}]}
+//   GET    /api/catalog-lookup/match?key= (or ?url= a pasted link) -> {"match": {title, creators, year, genres, blurb, cover, link}}
+//   GET    /api/catalog-agent/edits?source=  (CATALOG_AGENT_TOKEN) -> {"edits": [{id, source_id, type, field, value}]} waiting
+//   POST   /api/catalog-agent/edits    (CATALOG_AGENT_TOKEN) {results: [{id, ok, error?}]}: written back to the app, or not
+//   GET    /api/catalog-agent/edit-cover?source=&id=  (CATALOG_AGENT_TOKEN) an edited cover, to upload to the app
 //   GET    /api/catalog-agent/known?source=   (CATALOG_AGENT_TOKEN) -> {"items": {source_id: [updated, cover]}}
 //   POST   /api/catalog-agent/entries  (CATALOG_AGENT_TOKEN) {source, run, entries} -> {"saved", "covers"}
 //   POST   /api/catalog-agent/seen     (CATALOG_AGENT_TOKEN) {source, run, ids}: unchanged items still there
@@ -451,8 +460,13 @@ async function api(request, env, url) {
 	// The media catalog (see "Media catalog").
 	if (p === "/api/catalog-entries" && m === "GET") return catalogList(env, url);
 	if ((id = matchId(p, "/api/catalog-entries/")) && m === "GET") return catalogGet(env, id);
+	if ((id = matchId(p, "/api/catalog-entries/")) && m === "PATCH") return catalogEdit(request, env, id);
 	const ccover = p.match(/^\/api\/catalog-entries\/(\d+)\/cover$/);
 	if (ccover && m === "GET") return catalogCover(env, toId(ccover[1]));
+	if (ccover && m === "PUT") return catalogEditCover(request, env, toId(ccover[1]));
+	if (ccover && m === "DELETE") return catalogUnlockCover(env, toId(ccover[1]));
+	if (p === "/api/catalog-lookup" && m === "GET") return catalogLookup(env, url);
+	if (p === "/api/catalog-lookup/match" && m === "GET") return catalogLookupMatch(env, url);
 
 	if (p === "/api/audiobooks/sync" && m === "POST") {
 		const { coverPaths, mark, ...synced } = await absSync(env);
@@ -5927,6 +5941,9 @@ async function catalogAgentApi(request, env, url) {
 	if (p === "/seen" && m === "POST") return catalogSeen(request, env);
 	if (p === "/cover" && m === "PUT") return catalogPutCover(request, env, url);
 	if (p === "/finish" && m === "POST") return catalogFinish(request, env);
+	if (p === "/edits" && m === "GET") return catalogAgentEdits(env, catalogSource(source));
+	if (p === "/edits" && m === "POST") return catalogAgentEditsDone(request, env);
+	if (p === "/edit-cover" && m === "GET") return catalogAgentEditCover(env, catalogSource(source), url);
 	return json({ error: "Not found" }, 404);
 }
 
@@ -5940,11 +5957,13 @@ function catalogRun(v) {
 	return run;
 }
 
-// -> {items: {source_id: [source_updated, cover_src]}} for what's there (gone ones too, so one coming back is resent).
+// -> {items: {source_id: [source_updated, cover_src, has origin]}} for what's there (gone ones too, so one coming back is resent).
+// An entry sent before migration 0030 (origin NULL) is resent once to get its folder; one outside any folder gets ''
+// so it isn't resent on every run.
 async function catalogKnown(env, source) {
-	const { results } = await env.DB.prepare("SELECT source_id, source_updated, cover_key, cover_src, gone_at FROM catalog_entries WHERE source = ?").bind(source).all();
+	const { results } = await env.DB.prepare("SELECT source_id, source_updated, cover_key, cover_src, gone_at, origin FROM catalog_entries WHERE source = ?").bind(source).all();
 	const items = {};
-	for (const r of results) items[r.source_id] = [r.gone_at ? null : r.source_updated, r.cover_key ? r.cover_src : null];
+	for (const r of results) items[r.source_id] = [r.gone_at ? null : r.source_updated, r.cover_key ? r.cover_src : null, r.origin != null ? 1 : 0];
 	return json({ items });
 }
 
@@ -5972,10 +5991,15 @@ function catalogEntry(e) {
 		creators: JSON.stringify(creators), series: str(e.series, 300), series_no: seriesNo, year: year && year > 0 && year < 3000 ? Math.round(year) : null,
 		genres: JSON.stringify(genres), blurb: str(e.blurb, 6000), details: JSON.stringify(details), children: JSON.stringify(children),
 		link, source_updated: updated, added: added && added > 0 ? Math.round(added) : null, cover: str(e.cover, 500),
+		origin: str(e.origin, 100),
 	};
-	row.search = [title, row.sort_title, ...creators.map((c) => c.name), row.series, ...genres, row.year, row.source_library]
-		.filter(Boolean).join(" ").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+	row.search = catSearch({ ...row, creators, genres });
 	return row;
+}
+// The text the search box matches: lowercased, accents folded.
+function catSearch(r) {
+	return [r.title, r.sort_title, ...(r.creators || []).map((c) => c.name), r.series, ...(r.genres || []), r.year, r.source_library]
+		.filter(Boolean).join(" ").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
 }
 
 // POST {source, run, entries: [...]} -> {saved, covers: [source_id, ...]} (the ones whose cover to send).
@@ -5989,22 +6013,34 @@ async function catalogPutEntries(request, env) {
 	const have = new Map();
 	const ids = rows.map((r) => r.source_id);
 	const { results } = await env.DB.prepare(
-		`SELECT source_id, cover_key, cover_src FROM catalog_entries WHERE source = ? AND source_id IN (SELECT value FROM json_each(?))`,
+		`SELECT source_id, cover_key, cover_src, edited, title, sort_title, creators, series, series_no, year, genres, blurb
+		FROM catalog_entries WHERE source = ? AND source_id IN (SELECT value FROM json_each(?))`,
 	).bind(source, JSON.stringify(ids)).all();
 	for (const r of results) have.set(r.source_id, r);
+	// Fields edited in the catalog stay as edited: the app's values don't go over them.
+	for (const r of rows) {
+		const h = have.get(r.source_id), edited = h ? catEdited(h) : [];
+		if (!edited.length) continue;
+		for (const f of edited) if (f in r && f !== "cover") r[f] = h[f];
+		r.search = catSearch({ ...r, creators: JSON.parse(r.creators || "[]"), genres: JSON.parse(r.genres || "[]") });
+	}
 	await env.DB.batch(rows.map((r) => env.DB.prepare(
 		`INSERT INTO catalog_entries (source, source_id, source_library, type, title, sort_title, creators, series, series_no, year, genres, blurb,
-			details, children, link, search, source_updated, seen_run, added_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			details, children, link, search, source_updated, seen_run, origin, added_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (source, source_id) DO UPDATE SET source_library = excluded.source_library, type = excluded.type, title = excluded.title,
 			sort_title = excluded.sort_title, creators = excluded.creators, series = excluded.series, series_no = excluded.series_no,
 			year = excluded.year, genres = excluded.genres, blurb = excluded.blurb, details = excluded.details, children = excluded.children,
 			link = excluded.link, search = excluded.search, source_updated = excluded.source_updated, seen_run = excluded.seen_run,
-			gone_at = NULL, updated_at = excluded.updated_at`,
+			origin = COALESCE(NULLIF(excluded.origin, ''), catalog_entries.origin, ''), gone_at = NULL, updated_at = excluded.updated_at`,
 	).bind(source, r.source_id, r.source_library, r.type, r.title, r.sort_title, r.creators, r.series, r.series_no, r.year, r.genres, r.blurb,
-		r.details, r.children, r.link, r.search, r.source_updated, run, r.added || now, now)));
-	// A cover is wanted when there's none kept, or the app's cover address changed (Plex's carries a timestamp).
-	const covers = rows.filter((r) => { const h = have.get(r.source_id); return r.cover && (!h || !h.cover_key || h.cover_src !== r.cover); }).map((r) => r.source_id);
+		r.details, r.children, r.link, r.search, r.source_updated, run, r.origin || "", r.added || now, now)));
+	// A cover is wanted when there's none kept, or the app's cover address changed (Plex's carries a timestamp),
+	// unless it was edited in the catalog.
+	const covers = rows.filter((r) => {
+		const h = have.get(r.source_id);
+		return r.cover && (!h || ((!h.cover_key || h.cover_src !== r.cover) && !catEdited(h).includes("cover")));
+	}).map((r) => r.source_id);
 	return json({ saved: rows.length, covers });
 }
 
@@ -6028,11 +6064,12 @@ async function catalogPutCover(request, env, url) {
 	if (!/^image\/(jpeg|png|webp)$/.test(type)) throw new HttpError(415, "A cover is JPEG, PNG or WebP");
 	const bytes = await request.arrayBuffer();
 	if (!bytes.byteLength || bytes.byteLength > CATALOG_COVER_BYTES) throw new HttpError(413, "A cover is at most 2 MB");
-	const row = await env.DB.prepare("SELECT id FROM catalog_entries WHERE source = ? AND source_id = ?").bind(source, sourceId).first();
+	const row = await env.DB.prepare("SELECT id, edited FROM catalog_entries WHERE source = ? AND source_id = ?").bind(source, sourceId).first();
 	if (!row) throw new HttpError(404, "Send the entry first");
+	if (catEdited(row).includes("cover")) return json({ ok: true, kept: "edited" });
 	const key = `catalog/covers/${row.id}`;
 	await env.BOOKS.put(key, bytes, { httpMetadata: { contentType: type }, customMetadata: { src } });
-	await env.DB.prepare("UPDATE catalog_entries SET cover_key = ?, cover_src = ? WHERE id = ?").bind(key, src, row.id).run();
+	await env.DB.prepare("UPDATE catalog_entries SET cover_key = ?, cover_src = ?, updated_at = ? WHERE id = ?").bind(key, src, Date.now(), row.id).run();
 	return json({ ok: true });
 }
 
@@ -6056,6 +6093,9 @@ async function catalogList(env, url) {
 	const type = url.searchParams.get("type") || "", genre = str(url.searchParams.get("genre"), 60);
 	const offset = clampInt(url.searchParams.get("offset"), 0, 1e6, 0);
 	const where = ["gone_at IS NULL"], args = [];
+	// Needs a look: from the folders without good metadata, and not edited yet.
+	const folders = JSON.stringify(catalogLookFolders(env)), lookWhere = "gone_at IS NULL AND edited IS NULL AND origin IN (SELECT value FROM json_each(?))";
+	if (url.searchParams.get("look") === "1") { where.push("edited IS NULL AND origin IN (SELECT value FROM json_each(?))"); args.push(folders); }
 	if (CATALOG_TYPES.has(type)) { where.push("type = ?"); args.push(type); }
 	if (genre) { where.push("EXISTS (SELECT 1 FROM json_each(catalog_entries.genres) WHERE value = ?)"); args.push(genre); }
 	const words = q.split(/\s+/).filter(Boolean).slice(0, 8);
@@ -6064,15 +6104,16 @@ async function catalogList(env, url) {
 	// Title matches first when searching; newest first otherwise.
 	const order = words.length ? "(lower(title) LIKE ? ESCAPE '\\') DESC, sort_title, title" : "added_at DESC, id DESC";
 	const orderArgs = words.length ? ["%" + words[0].replace(/[\\%_]/g, (c) => "\\" + c) + "%"] : [];
-	const [list, total, genres] = await env.DB.batch([
-		env.DB.prepare(`SELECT id, type, title, creators, year, source_library, cover_key IS NOT NULL AS cover FROM catalog_entries WHERE ${w} ORDER BY ${order} LIMIT ? OFFSET ?`)
+	const [list, total, genres, look] = await env.DB.batch([
+		env.DB.prepare(`SELECT id, type, title, creators, year, source_library, cover_key IS NOT NULL AS cover, updated_at AS v FROM catalog_entries WHERE ${w} ORDER BY ${order} LIMIT ? OFFSET ?`)
 			.bind(...args, ...orderArgs, CATALOG_PAGE_SIZE, offset),
 		env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE ${w}`).bind(...args),
 		env.DB.prepare(`SELECT g.value AS name, COUNT(*) AS n FROM catalog_entries, json_each(catalog_entries.genres) g WHERE gone_at IS NULL GROUP BY g.value ORDER BY n DESC LIMIT 40`),
+		env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE ${lookWhere}`).bind(folders),
 	]);
 	return json({
 		entries: list.results.map((r) => ({ ...r, creators: JSON.parse(r.creators || "[]"), cover: !!r.cover })),
-		total: total.results[0].n, genres: genres.results,
+		total: total.results[0].n, genres: genres.results, look: look.results[0].n,
 	});
 }
 
@@ -6083,7 +6124,15 @@ async function catalogGet(env, id) {
 	const { search, seen_run, cover_src, ...entry } = r;
 	for (const k of ["creators", "genres", "details", "children"]) entry[k] = JSON.parse(entry[k] || (k === "details" ? "{}" : "[]"));
 	entry.cover = !!entry.cover_key;
+	entry.v = entry.updated_at;
 	delete entry.cover_key;
+	entry.edited = catEdited(r);
+	// Each edited field's latest write-back: waiting, applied or failed (with why).
+	const { results } = await env.DB.prepare(
+		"SELECT field, status, error, applied_at FROM catalog_edits WHERE entry_id = ? AND status IN ('waiting', 'applied', 'failed', 'local') ORDER BY id DESC LIMIT 60",
+	).bind(id).all();
+	entry.edits = {};
+	for (const x of results) if (!entry.edits[x.field]) entry.edits[x.field] = { status: x.status, error: x.error || null };
 	return json({ entry });
 }
 
@@ -6092,6 +6141,312 @@ async function catalogCover(env, id) {
 	const obj = await env.BOOKS.get(`catalog/covers/${id}`);
 	if (!obj) return json({ error: "No cover" }, 404);
 	return new Response(obj.body, { headers: { "Content-Type": obj.httpMetadata?.contentType || "image/jpeg", "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff" } });
+}
+
+// ---------------------------------------------------------------------------
+// Media catalog: editing
+//
+// The owner fixes an entry on its record page (Edit), often from a lookup:
+// MusicBrainz and the album's Bandcamp page for music, YouTube for videos.
+// That's for what comes in without good metadata (MeTube's YouTube and
+// YouTube Music downloads, Bandcamp purchases); Plex's own agents do the rest.
+// A save changes the entry at once and marks the fields edited, so the
+// agent's runs leave them alone. Each change is a catalog_edits row: the
+// ones Plex takes (CATALOG_PLEX_FIELDS) wait for the agent, which writes
+// them back to Plex and locks them there, then marks them applied or failed;
+// the rest stay in the catalog ('local'). An emptied field is unlocked: in
+// the catalog at once, and for the fields Plex takes, the agent unlocks it in
+// Plex too (an edit with no value) and has Plex refresh the item, so the
+// entry, resent on the next run, comes back with Plex's own value.
+
+const CATALOG_EDIT_FIELDS = ["title", "sort_title", "creators", "series", "series_no", "year", "genres", "blurb", "call_override"];
+const CATALOG_PLEX_FIELDS = new Set(["title", "sort_title", "year", "genres", "blurb", "cover"]);
+const CATALOG_UA = "reader-catalog/1.0 (https://github.com/librarykaiju/reader)";
+// The folders whose items come without good metadata: the "Needs a look" filter (CATALOG_LOOK_FOLDERS, comma separated).
+function catalogLookFolders(env) {
+	return (env.CATALOG_LOOK_FOLDERS || "Bandcamp,YouTube Music,YouTube,Vocaloid").split(",").map((x) => x.trim()).filter(Boolean).slice(0, 20);
+}
+function catEdited(row) {
+	try { const v = JSON.parse(row.edited || "[]"); return Array.isArray(v) ? v.filter((x) => typeof x === "string") : []; } catch { return []; }
+}
+function catEditValue(field, v) {
+	if (field === "year") { const n = catNum(v); return n && n > 0 && n < 3000 ? Math.round(n) : null; }
+	if (field === "series_no") return catNum(v);
+	if (field === "genres") return [...new Set(catList(v, 20, 60))];
+	if (field === "creators") return Array.isArray(v) ? v.map((c) => c && { role: str(c.role, 40) || "", name: str(c.name, 200) }).filter((c) => c && c.name).slice(0, 20) : [];
+	return str(v, { title: 500, sort_title: 500, series: 300, blurb: 6000, call_override: 40 }[field]);
+}
+function catNorm(v) { return v == null || v === "" || (Array.isArray(v) && !v.length) ? null : JSON.stringify(v); }
+function catValText(v) { return v == null ? null : typeof v === "object" ? JSON.stringify(v) : String(v); }
+
+// PATCH /api/catalog-entries/:id
+async function catalogEdit(request, env, id) {
+	const body = await readJSON(request);
+	const row = await env.DB.prepare("SELECT * FROM catalog_entries WHERE id = ?").bind(id).first();
+	if (!row) throw new HttpError(404, "No such entry");
+	const cur = { ...row, creators: JSON.parse(row.creators || "[]"), genres: JSON.parse(row.genres || "[]") };
+	const edited = new Set(catEdited(row)), changes = [];
+	let unlocked = false;
+	for (const f of CATALOG_EDIT_FIELDS) {
+		if (body[f] === undefined) continue;
+		const v = catEditValue(f, body[f]);
+		if (f === "title" && catNorm(v) === null) throw new HttpError(400, "A title is needed");
+		if (catNorm(v) === catNorm(cur[f])) continue;
+		if (catNorm(v) === null) {
+			// Emptied: unlocked, and the app fills it in again on the next run.
+			cur[f] = Array.isArray(cur[f]) ? [] : null;
+			// Resent either way, so a field emptied without ever being edited gets the app's value back too.
+			edited.delete(f);
+			unlocked = true;
+			changes.push({ f, old: row[f], value: null, status: row.source === "plex" && CATALOG_PLEX_FIELDS.has(f) ? "waiting" : "local" });
+			continue;
+		}
+		const old = cur[f];
+		cur[f] = v;
+		edited.add(f);
+		changes.push({ f, old, value: v, status: row.source === "plex" && CATALOG_PLEX_FIELDS.has(f) ? "waiting" : "local" });
+	}
+	if (!changes.length) return catalogGet(env, id);
+	const now = Date.now(), batch = crypto.randomUUID();
+	const stmts = [env.DB.prepare(
+		`UPDATE catalog_entries SET title = ?, sort_title = ?, creators = ?, series = ?, series_no = ?, year = ?, genres = ?, blurb = ?, call_override = ?,
+			search = ?, edited = ?, source_updated = CASE WHEN ? THEN NULL ELSE source_updated END, updated_at = ? WHERE id = ?`,
+	).bind(cur.title, cur.sort_title, JSON.stringify(cur.creators), cur.series, cur.series_no, cur.year, JSON.stringify(cur.genres), cur.blurb,
+		cur.call_override, catSearch(cur), edited.size ? JSON.stringify([...edited]) : null, unlocked ? 1 : 0, now, id)];
+	for (const c of changes) {
+		stmts.push(env.DB.prepare("UPDATE catalog_edits SET status = 'replaced' WHERE entry_id = ? AND field = ? AND status IN ('waiting', 'failed')").bind(id, c.f));
+		stmts.push(env.DB.prepare("INSERT INTO catalog_edits (entry_id, field, old_value, new_value, batch_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+			.bind(id, c.f, catValText(c.old), catValText(c.value), batch, c.status, now));
+	}
+	await env.DB.batch(stmts);
+	return catalogGet(env, id);
+}
+
+// Covers a lookup may offer: the Cover Art Archive (and archive.org, where it redirects), Bandcamp's image host, YouTube's.
+const CATALOG_COVER_HOSTS = /^(?:coverartarchive\.org|(?:[\w-]+\.)*archive\.org|(?:[\w-]+\.)*bcbits\.com|i\d?\.ytimg\.com)$/i;
+function catCoverHostOk(u) { try { const x = new URL(u); return x.protocol === "https:" && CATALOG_COVER_HOSTS.test(x.hostname); } catch { return false; } }
+
+// PUT /api/catalog-entries/:id/cover: the image itself (an upload), or {"url"} of a lookup's cover.
+async function catalogEditCover(request, env, id) {
+	const row = await env.DB.prepare("SELECT id, source, edited FROM catalog_entries WHERE id = ?").bind(id).first();
+	if (!row) throw new HttpError(404, "No such entry");
+	let type = (request.headers.get("Content-Type") || "").split(";")[0].trim(), bytes;
+	if (type === "application/json") {
+		const u = httpUrl((await readJSON(request)).url);
+		if (!u || !catCoverHostOk(u)) throw new HttpError(400, "That cover's address isn't one the catalog takes");
+		const res = await fetch(u, { headers: { "User-Agent": CATALOG_UA } });
+		if (!res.ok || !catCoverHostOk(res.url || u)) throw new HttpError(502, "Couldn't fetch that cover");
+		type = (res.headers.get("Content-Type") || "").split(";")[0].trim();
+		bytes = await res.arrayBuffer();
+	} else {
+		bytes = await request.arrayBuffer();
+	}
+	if (!/^image\/(jpeg|png|webp)$/.test(type)) throw new HttpError(415, "A cover is JPEG, PNG or WebP");
+	if (!bytes.byteLength || bytes.byteLength > CATALOG_COVER_BYTES) throw new HttpError(413, "A cover is at most 2 MB");
+	await env.BOOKS.put(`catalog/covers/${id}`, bytes, { httpMetadata: { contentType: type }, customMetadata: { src: "edited" } });
+	const edited = new Set(catEdited(row));
+	edited.add("cover");
+	const now = Date.now();
+	await env.DB.batch([
+		env.DB.prepare("UPDATE catalog_entries SET cover_key = ?, cover_src = 'edited', edited = ?, updated_at = ? WHERE id = ?").bind(`catalog/covers/${id}`, JSON.stringify([...edited]), now, id),
+		env.DB.prepare("UPDATE catalog_edits SET status = 'replaced' WHERE entry_id = ? AND field = 'cover' AND status IN ('waiting', 'failed')").bind(id),
+		env.DB.prepare("INSERT INTO catalog_edits (entry_id, field, new_value, batch_id, status, created_at) VALUES (?, 'cover', ?, ?, ?, ?)")
+			.bind(id, type, crypto.randomUUID(), row.source === "plex" ? "waiting" : "local", now),
+	]);
+	return catalogGet(env, id);
+}
+
+// DELETE /api/catalog-entries/:id/cover: back to the app's cover, on the next run.
+// For Plex, the agent unlocks the poster there first (a cover edit with no value).
+async function catalogUnlockCover(env, id) {
+	const row = await env.DB.prepare("SELECT id, source, edited FROM catalog_entries WHERE id = ?").bind(id).first();
+	if (!row) throw new HttpError(404, "No such entry");
+	const edited = catEdited(row).filter((f) => f !== "cover"), now = Date.now();
+	await env.DB.batch([
+		env.DB.prepare("UPDATE catalog_entries SET edited = ?, cover_src = NULL, source_updated = NULL, updated_at = ? WHERE id = ?")
+			.bind(edited.length ? JSON.stringify(edited) : null, now, id),
+		env.DB.prepare("UPDATE catalog_edits SET status = 'replaced' WHERE entry_id = ? AND field = 'cover' AND status IN ('waiting', 'failed')").bind(id),
+		env.DB.prepare("INSERT INTO catalog_edits (entry_id, field, old_value, new_value, batch_id, status, created_at) VALUES (?, 'cover', 'edited', NULL, ?, ?, ?)")
+			.bind(id, crypto.randomUUID(), row.source === "plex" ? "waiting" : "local", now),
+	]);
+	return catalogGet(env, id);
+}
+
+// The agent's side of editing. GET edits?source= -> the waiting ones, oldest first.
+async function catalogAgentEdits(env, source) {
+	const { results } = await env.DB.prepare(
+		`SELECT e.id, e.field, e.new_value, c.source_id, c.type FROM catalog_edits e JOIN catalog_entries c ON c.id = e.entry_id
+		WHERE e.status = 'waiting' AND c.source = ? ORDER BY e.id LIMIT 100`,
+	).bind(source).all();
+	return json({
+		edits: results.map((r) => {
+			let value = r.new_value;
+			if (r.field === "genres") { try { value = JSON.parse(value || "[]"); } catch { value = []; } }
+			if (r.field === "year") value = catNum(value);
+			return { id: r.id, source_id: r.source_id, type: r.type, field: r.field, value };
+		}),
+	});
+}
+// POST edits {results: [{id, ok, error?}]}
+async function catalogAgentEditsDone(request, env) {
+	const body = await readJSON(request);
+	const results = Array.isArray(body.results) ? body.results.slice(0, 200) : [];
+	const now = Date.now();
+	const stmts = results.map((r) => toId(r && r.id)).map((eid, i) => eid && env.DB.prepare(
+		"UPDATE catalog_edits SET status = ?, error = ?, applied_at = ? WHERE id = ? AND status = 'waiting'",
+	).bind(results[i].ok ? "applied" : "failed", results[i].ok ? null : str(results[i].error, 300) || "Failed", now, eid)).filter(Boolean);
+	if (stmts.length) await env.DB.batch(stmts);
+	return json({ done: stmts.length });
+}
+// GET edit-cover?source=&id=<source_id> -> the edited cover, for the agent to upload to the app.
+async function catalogAgentEditCover(env, source, url) {
+	const row = await env.DB.prepare("SELECT id FROM catalog_entries WHERE source = ? AND source_id = ?").bind(source, str(url.searchParams.get("id"), 100) || "").first();
+	if (!row) throw new HttpError(404, "No such entry");
+	const obj = await env.BOOKS.get(`catalog/covers/${row.id}`);
+	if (!obj) throw new HttpError(404, "No cover");
+	return new Response(obj.body, { headers: { "Content-Type": obj.httpMetadata?.contentType || "image/jpeg" } });
+}
+
+// Lookups. GET /api/catalog-lookup?source=&q=&by= -> {hits}; GET /api/catalog-lookup/match?key= or ?url= -> {match}.
+// Keys: mb:<release group id>, bc:<Bandcamp album address>, yt:<YouTube video id>.
+async function catJSON(u, init) {
+	const go = () => fetch(u, { ...init, headers: { "User-Agent": CATALOG_UA, Accept: "application/json", ...(init && init.headers) } })
+		.catch(() => { throw new HttpError(502, `${new URL(u).hostname} couldn't be reached. Try again.`); });
+	let res = await go();
+	// MusicBrainz answers 503 past one request a second: once more, a moment later.
+	if (res.status === 503) { await new Promise((r) => setTimeout(r, 1500)); res = await go(); }
+	if (res.status === 503) throw new HttpError(503, `${new URL(u).hostname} is busy. Try again in a few seconds.`);
+	if (!res.ok) throw new HttpError(502, `${new URL(u).hostname} answered ${res.status}`);
+	return res.json();
+}
+function catYear(v) { const m = String(v || "").match(/\b(1[89]\d\d|20\d\d)\b/); return m ? Number(m[1]) : null; }
+function catTitleCase(g) { return String(g).replace(/(^|[\s/-])(\p{L})/gu, (_, a, b) => a + b.toUpperCase()); }
+function catLucene(v) { return String(v).replace(/[+\-&|!(){}[\]^"~*?:\\/]/g, " ").replace(/\s+/g, " ").trim(); }
+
+async function catalogLookup(env, url) {
+	const source = url.searchParams.get("source") || "";
+	const q = str(url.searchParams.get("q"), 300), by = str(url.searchParams.get("by"), 200);
+	if (!q) throw new HttpError(400, "Type what to look for");
+	if (source === "musicbrainz") {
+		const query = `releasegroup:(${catLucene(q)})` + (by ? ` AND artist:(${catLucene(by)})` : "");
+		const d = await catJSON("https://musicbrainz.org/ws/2/release-group/?" + new URLSearchParams({ query, limit: "10", fmt: "json" }));
+		return json({ hits: (d["release-groups"] || []).map((g) => ({
+			key: "mb:" + g.id, title: g.title, by: (g["artist-credit"] || []).map((a) => a.name + (a.joinphrase || "")).join("").trim(),
+			year: catYear(g["first-release-date"]), note: [g["primary-type"], ...(g["secondary-types"] || [])].filter(Boolean).join(", "),
+			thumb: `https://coverartarchive.org/release-group/${g.id}/front-250`,
+		})) });
+	}
+	if (source === "bandcamp") {
+		const d = await catJSON("https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic", {
+			method: "POST", headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ search_text: [q, by].filter(Boolean).join(" "), search_filter: "a", full_page: false, fan_id: null }),
+		});
+		return json({ hits: (((d.auto || {}).results) || []).filter((r) => r.type === "a" && httpUrl(r.item_url_path)).slice(0, 10).map((r) => ({
+			key: "bc:" + r.item_url_path, title: r.name, by: r.band_name || "", year: null, note: "Bandcamp", thumb: catCoverHostOk(r.img) ? r.img : null,
+		})) });
+	}
+	if (source === "youtube") {
+		const key = (env.YOUTUBE_API_KEY || "").trim();
+		if (!key) throw new HttpError(400, "Searching YouTube needs a YOUTUBE_API_KEY secret. Paste the video's link instead.");
+		const d = await catJSON("https://www.googleapis.com/youtube/v3/search?" + new URLSearchParams({ part: "snippet", type: "video", maxResults: "10", q: [q, by].filter(Boolean).join(" "), key }));
+		return json({ hits: (d.items || []).filter((i) => i.id && i.id.videoId).map((i) => ({
+			key: "yt:" + i.id.videoId, title: htmlEntities(i.snippet.title || ""), by: htmlEntities(i.snippet.channelTitle || ""), year: catYear(i.snippet.publishedAt),
+			note: "YouTube", thumb: `https://i.ytimg.com/vi/${i.id.videoId}/mqdefault.jpg`,
+		})) });
+	}
+	throw new HttpError(400, "Unknown lookup");
+}
+
+// A pasted link -> a key.
+async function catKeyFromUrl(u) {
+	let x;
+	try { x = new URL(u); } catch { throw new HttpError(400, "That isn't a link"); }
+	const host = x.hostname.replace(/^(www|m|music)\./, "");
+	if (host === "youtube.com" && x.searchParams.get("v")) return "yt:" + x.searchParams.get("v");
+	if (host === "youtu.be" && x.pathname.length > 1) return "yt:" + x.pathname.slice(1).split("/")[0];
+	if (host === "youtube.com" && /^\/(shorts|live)\//.test(x.pathname)) return "yt:" + x.pathname.split("/")[2];
+	if (/(^|\.)bandcamp\.com$/.test(host) && /^\/(album|track)\//.test(x.pathname)) return "bc:" + x.origin + x.pathname;
+	const mb = x.pathname.match(/^\/(release-group|release)\/([0-9a-f-]{36})/);
+	if (host === "musicbrainz.org" && mb) {
+		if (mb[1] === "release-group") return "mb:" + mb[2];
+		const r = await catJSON(`https://musicbrainz.org/ws/2/release/${mb[2]}?inc=release-groups&fmt=json`);
+		if (r["release-group"]) return "mb:" + r["release-group"].id;
+	}
+	throw new HttpError(400, "The catalog can use a YouTube, Bandcamp or MusicBrainz link");
+}
+
+async function catHeadOk(u) {
+	try { const r = await fetch(u, { method: "HEAD", headers: { "User-Agent": CATALOG_UA } }); return r.ok; } catch { return false; }
+}
+
+async function catalogLookupMatch(env, url) {
+	let key = str(url.searchParams.get("key"), 1000);
+	const pasted = str(url.searchParams.get("url"), 1000);
+	if (!key && pasted) key = await catKeyFromUrl(pasted);
+	if (!key) throw new HttpError(400, "key or url is needed");
+	const [kind, ...rest] = key.split(":"), ref = rest.join(":");
+	if (kind === "mb" && /^[0-9a-f-]{36}$/.test(ref)) {
+		const g = await catJSON(`https://musicbrainz.org/ws/2/release-group/${ref}?inc=artist-credits+genres&fmt=json`);
+		const cover = `https://coverartarchive.org/release-group/${ref}/front-500`;
+		const genres = (g.genres || []).sort((a, b) => (b.count || 0) - (a.count || 0)).slice(0, 8).map((x) => catTitleCase(x.name));
+		return json({ match: {
+			title: g.title, year: catYear(g["first-release-date"]), genres,
+			creators: (g["artist-credit"] || []).map((a) => ({ role: "Artist", name: a.name })),
+			cover: (await catHeadOk(cover)) ? cover : null, link: `https://musicbrainz.org/release-group/${ref}`, from: "MusicBrainz",
+		} });
+	}
+	if (kind === "bc") {
+		const page = httpUrl(ref);
+		if (!page || !page.startsWith("https://")) throw new HttpError(400, "Bad Bandcamp link");
+		const res = await fetch(page, { headers: { "User-Agent": CATALOG_UA, Accept: "text/html" } });
+		if (!res.ok) throw new HttpError(502, `Bandcamp answered ${res.status}`);
+		const html = await res.text();
+		let album = null;
+		for (const m of html.matchAll(/<script[^>]+type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/g)) {
+			try { const d = JSON.parse(m[1]); const t = [].concat(d["@type"] || []); if (t.includes("MusicAlbum") || t.includes("MusicRecording")) { album = d; break; } } catch {}
+		}
+		if (!album) throw new HttpError(502, "That Bandcamp page has no album details");
+		const by = album.byArtist && (album.byArtist.name || (Array.isArray(album.byArtist) && album.byArtist[0] && album.byArtist[0].name));
+		const kw = Array.isArray(album.keywords) ? album.keywords : String(album.keywords || "").split(",");
+		let image = [].concat(album.image || [])[0] || null;
+		if (image) image = String(image).replace(/_\d+\.(jpg|png)$/, "_16.$1");
+		return json({ match: {
+			title: htmlEntities(album.name || ""), year: catYear(album.datePublished), creators: by ? [{ role: "Artist", name: htmlEntities(by) }] : [],
+			genres: [...new Set(kw.map((k) => String(k).trim()).filter(Boolean))].slice(0, 8).map(catTitleCase),
+			blurb: album.description ? htmlEntities(String(album.description)).trim().slice(0, 6000) : null,
+			cover: image && catCoverHostOk(image) ? image : null, link: page, from: "Bandcamp",
+		} });
+	}
+	if (kind === "yt" && /^[\w-]{6,20}$/.test(ref)) {
+		const key = (env.YOUTUBE_API_KEY || "").trim();
+		const hq = `https://i.ytimg.com/vi/${ref}/hqdefault.jpg`, max = `https://i.ytimg.com/vi/${ref}/maxresdefault.jpg`;
+		const link = `https://www.youtube.com/watch?v=${ref}`;
+		if (key) {
+			const d = await catJSON("https://www.googleapis.com/youtube/v3/videos?" + new URLSearchParams({ part: "snippet", id: ref, key }));
+			const sn = d.items && d.items[0] && d.items[0].snippet;
+			if (!sn) throw new HttpError(404, "YouTube has no such video");
+			const th = sn.thumbnails || {}, best = (th.maxres || th.standard || th.high || {}).url;
+			return json({ match: {
+				title: sn.title, year: catYear(sn.publishedAt), creators: sn.channelTitle ? [{ role: "Channel", name: sn.channelTitle }] : [],
+				// A video's tags are search keywords, not genres: left out.
+				genres: [], blurb: sn.description || null, cover: best && catCoverHostOk(best) ? best : hq, link, from: "YouTube",
+			} });
+		}
+		// No key: YouTube's oEmbed for the title and channel, and the watch page for the date and description.
+		const o = await catJSON("https://www.youtube.com/oembed?" + new URLSearchParams({ url: link, format: "json" }));
+		let year = null, blurb = null;
+		try {
+			const page = await (await fetch(link, { headers: { "User-Agent": "Mozilla/5.0 (compatible; " + CATALOG_UA + ")", "Accept-Language": "en" } })).text();
+			year = catYear((page.match(/"uploadDate":"([^"]+)"/) || page.match(/itemprop="(?:uploadDate|datePublished)" content="([^"]+)"/) || [])[1]);
+			const sd = page.match(/"shortDescription":("(?:[^"\\]|\\.)*")/);
+			if (sd) blurb = JSON.parse(sd[1]) || null;
+		} catch {}
+		return json({ match: {
+			title: o.title, year, creators: o.author_name ? [{ role: "Channel", name: o.author_name }] : [], genres: [], blurb: blurb ? blurb.slice(0, 6000) : null,
+			cover: (await catHeadOk(max)) ? max : hq, link, from: "YouTube",
+		} });
+	}
+	throw new HttpError(400, "Unknown match");
 }
 
 // The owner's catalog page at /catalog. It reads the token the app keeps on
@@ -6108,7 +6463,8 @@ function catalogPage(env) {
 		`script-src 'nonce-${nonce}'${ts}`,
 		`frame-src${ts || " 'none'"}`,
 		`style-src 'nonce-${nonce}'`,
-		"img-src 'self' data: blob:",
+		// Lookup results show their covers straight from the Cover Art Archive, Bandcamp and YouTube.
+		"img-src 'self' data: blob: https://coverartarchive.org https://archive.org https://*.archive.org https://*.bcbits.com https://i.ytimg.com",
 		"font-src 'self'",
 		"connect-src 'self'",
 		"base-uri 'none'",
@@ -6226,6 +6582,42 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	.facts dd { margin: 0; }
 	.spine { font: 600 14px/1 var(--sans); letter-spacing: .06em; background: var(--card); border: 1px solid var(--line); border-radius: 4px; padding: 3px 7px; white-space: nowrap; }
 	.go { display: flex; align-items: center; justify-content: center; max-width: 340px; border-radius: 10px; background: var(--accent); color: var(--on-accent); font-weight: 600; font-size: 17px; min-height: 48px; text-decoration: none; }
+	/* Editing a record (the owner's): a lookup, then the fields. */
+	.rbtns { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+	.rbtns .go { flex: 1 1 220px; }
+	.ghost { appearance: none; border: 1px solid var(--line); background: var(--card); color: var(--fg); border-radius: 10px; min-height: 48px; padding: 0 18px; font-weight: 600; font-size: 16px; cursor: pointer; }
+	.ghost.small { min-height: 36px; font-size: 14px; padding: 0 12px; }
+	.estat { font-size: 14px; color: var(--muted); margin: 12px 0 0; }
+	.estat.bad { color: light-dark(#b4637a, #eb6f92); }
+	.edit { max-width: 820px; }
+	.edit h1 { font-size: 30px; margin: 6px 0 4px; }
+	.lookup { border: 1px solid var(--line); background: var(--card); border-radius: 14px; padding: 14px 16px; margin: 16px 0 22px; }
+	.lookup h2 { font: 600 12px/1.2 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--muted); margin: 0 0 10px; }
+	.lrow { display: flex; flex-wrap: wrap; gap: 8px; }
+	.lrow input, .lrow select, .efield input, .efield textarea { border: 1px solid var(--line); background: var(--bg); border-radius: 10px; padding: 8px 11px; font-size: 16px; min-height: 42px; }
+	.lrow input { flex: 1 1 180px; }
+	.lrow .ghost { min-height: 42px; }
+	.lhint { font-size: 13px; color: var(--muted); margin: 8px 0 0; }
+	.hits { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 8px; }
+	.hits button { appearance: none; width: 100%; display: flex; gap: 12px; align-items: center; text-align: left; border: 1px solid var(--line); background: var(--bg); border-radius: 10px; padding: 8px; cursor: pointer; }
+	.hits button:hover { border-color: var(--accent); }
+	.hits img, .hits .noimg { flex: none; width: 52px; height: 52px; object-fit: cover; border-radius: 6px; background: var(--sel); }
+	.hits .ht { font-weight: 600; }
+	.hits .hb { font-size: 13px; color: var(--muted); }
+	.efields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
+	.efield { display: grid; gap: 4px; }
+	.efield.wide { grid-column: 1 / -1; }
+	.efield label { font-size: 13px; font-weight: 600; display: flex; gap: 8px; align-items: baseline; }
+	.efield label .tag { font-weight: 400; font-size: 12px; color: var(--muted); }
+	.efield textarea { resize: vertical; font: inherit; }
+	.efield .filled { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+	.ecover { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; margin: 4px 0 6px; }
+	.ecover .cover { width: 120px; }
+	.ecover .opts { display: grid; gap: 8px; font-size: 14px; }
+	.ecover img.pick { width: 120px; border-radius: 5px; box-shadow: 0 1px 4px var(--shadow); }
+	.eact { display: flex; gap: 10px; margin-top: 18px; align-items: center; flex-wrap: wrap; }
+	.eact .primary { margin-top: 0; }
+	@media (max-width: 600px) { .efields { grid-template-columns: 1fr; } }
 	.rsec { border-top: 1px solid var(--line); margin-top: 30px; padding-top: 18px; }
 	.rsec h2 { font: 600 12px/1.2 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--muted); margin: 0 0 12px; }
 	.blurb p { font: 400 18px/1.6 var(--display); margin: 0 0 14px; max-width: 62ch; }
@@ -6289,6 +6681,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		<button id="more" class="more" type="button" hidden>Show more</button>
 	</div>
 	<article id="record" class="record" hidden></article>
+	<article id="edit" class="edit" hidden></article>
 </main>
 <script nonce="__NONCE__">
 (function () {
@@ -6325,12 +6718,14 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		["folk", "FOLK"], ["rock", "ROCK"], ["pop", "POP"], ["jazz", "JAZZ"], ["electronic", "ELEC"], ["hip hop", "HIP"], ["rap", "HIP"], ["classical", "CLAS"],
 		["soundtrack", "OST"], ["country", "CTRY"], ["metal", "METL"], ["blues", "BLUE"], ["r&b", "RNB"], ["soul", "SOUL"]];
 	var FORMAT = { movie: "FILM", tv: "TV", music: "CD", video: "VID" };
-	var state = { q: "", type: "", genre: "", offset: 0, total: 0 }, urls = {}, timer = null, seq = 0;
+	var state = { q: "", type: "", genre: "", look: false, offset: 0, total: 0, lookN: 0 }, urls = {}, timer = null, seq = 0;
 	function $(id) { return document.getElementById(id); }
 	function token() { try { return localStorage.getItem("readerToken") || ""; } catch (e) { return ""; } }
 	function h(tag, cls, text) { var el = document.createElement(tag); if (cls) el.className = cls; if (text != null) el.textContent = text; return el; }
-	function api(path) {
-		return fetch(path, { headers: { Authorization: "Bearer " + token() } }).then(function (res) {
+	function api(path, method, body, type) {
+		var headers = { Authorization: "Bearer " + token() };
+		if (body != null) headers["Content-Type"] = type || "application/json";
+		return fetch(path, { method: method || "GET", headers: headers, body: body == null ? undefined : (type ? body : JSON.stringify(body)) }).then(function (res) {
 			if (res.status === 401) { if (token()) { $("signinerr").hidden = false; $("signinerr").closest("details").open = true; } show("signin"); throw new Error("Unauthorized"); }
 			return res.json().then(function (d) { if (!res.ok) throw new Error(d.error || "HTTP " + res.status); return d; });
 		});
@@ -6356,7 +6751,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		if (lead(e)) gen.append(h("span", "ga", lead(e)));
 		box.append(gen);
 		if (!big) box.append(h("span", "badge", KIND[e.type] || e.type));
-		if (e.cover) loadCover(e.id).then(function (u) {
+		if (e.cover) loadCover(e.id, e.v).then(function (u) {
 			var img = new Image();
 			img.alt = "";
 			img.onload = function () { gen.remove(); };
@@ -6365,14 +6760,15 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		}).catch(function () {});
 		return box;
 	}
-	function loadCover(id) {
-		if (!urls[id]) urls[id] = fetch("/api/catalog-entries/" + id + "/cover", { headers: { Authorization: "Bearer " + token() } }).then(function (res) {
+	function loadCover(id, v) {
+		var k = id + ":" + (v || "");
+		if (!urls[k]) urls[k] = fetch("/api/catalog-entries/" + id + "/cover?v=" + encodeURIComponent(v || ""), { headers: { Authorization: "Bearer " + token() } }).then(function (res) {
 			if (!res.ok) throw new Error();
 			return res.blob();
 		}).then(function (b) { return URL.createObjectURL(b); });
-		return urls[id];
+		return urls[k];
 	}
-	function show(which) { ["signin", "list", "record"].forEach(function (k) { $(k).hidden = k !== which; }); }
+	function show(which) { ["signin", "list", "record", "edit"].forEach(function (k) { $(k).hidden = k !== which; }); }
 
 	function paintFilters(genres) {
 		var t = $("types");
@@ -6384,6 +6780,15 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 			b.onclick = function () { state.type = x[0]; load(false); };
 			t.append(b);
 		});
+		// What came in from MeTube and Bandcamp and hasn't been looked at yet.
+		if (state.lookN || state.look) {
+			var lb = h("button", null, "Needs a look" + (state.lookN ? " (" + state.lookN.toLocaleString() + ")" : ""));
+			lb.type = "button";
+			lb.title = "From the Bandcamp, YouTube and YouTube Music folders, not edited yet";
+			lb.setAttribute("aria-pressed", String(state.look));
+			lb.onclick = function () { state.look = !state.look; load(false); };
+			t.append(lb);
+		}
 		if (!genres) return;
 		var sel = $("genre");
 		sel.textContent = "";
@@ -6396,10 +6801,11 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	function load(more) {
 		state.offset = more ? state.offset : 0;
 		var mine = ++seq;
-		var qs = "?q=" + encodeURIComponent(state.q) + "&type=" + encodeURIComponent(state.type) + "&genre=" + encodeURIComponent(state.genre) + "&offset=" + state.offset;
+		var qs = "?q=" + encodeURIComponent(state.q) + "&type=" + encodeURIComponent(state.type) + "&genre=" + encodeURIComponent(state.genre) + "&offset=" + state.offset + (state.look ? "&look=1" : "");
 		paintFilters();
 		return api("/api/catalog-entries" + qs).then(function (d) {
 			if (mine !== seq) return;
+			state.lookN = d.look || 0;
 			paintFilters(d.genres);
 			var ul = $("covers");
 			if (!more) ul.textContent = "";
@@ -6447,7 +6853,17 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 			fact("Call number", null, h("span", "spine", callNumber(e)));
 			fact("From", SOURCE[e.source] || e.source);
 			info.append(dl);
-			if (e.link) { var go = h("a", "go", OPEN[e.source] || "Open"); go.href = e.link; go.target = "_blank"; go.rel = "noopener"; info.append(go); }
+			var btns = h("div", "rbtns");
+			if (e.link) { var go = h("a", "go", OPEN[e.source] || "Open"); go.href = e.link; go.target = "_blank"; go.rel = "noopener"; btns.append(go); }
+			var eb = h("a", "ghost", "Edit");
+			eb.href = "#edit-" + e.id;
+			eb.style.display = "inline-flex";
+			eb.style.alignItems = "center";
+			eb.style.textDecoration = "none";
+			btns.append(eb);
+			info.append(btns);
+			var st = editStatus(e);
+			if (st) info.append(h("p", "estat" + (st.bad ? " bad" : ""), st.text));
 			box.append(top);
 			if (e.blurb) {
 				var sec = h("section", "rsec"), bl = h("div", "blurb");
@@ -6477,7 +6893,220 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 			}
 		}).catch(function (err) { if (err.message !== "Unauthorized") { box.textContent = ""; box.append(h("p", "empty", "Couldn't open this one: " + err.message)); } });
 	}
+	// Editing (the owner's). Fields Plex takes go back to it through the agent on Archive.
+	var FIELD_NAMES = { title: "title", sort_title: "sort title", year: "year", genres: "genres", blurb: "summary", cover: "cover", creators: "creators", series: "series", series_no: "series number", call_override: "call number" };
+	function editStatus(e) {
+		var ed = e.edits || {}, waiting = [], failed = [];
+		Object.keys(ed).forEach(function (f) { if (ed[f].status === "waiting") waiting.push(FIELD_NAMES[f] || f); if (ed[f].status === "failed") failed.push((FIELD_NAMES[f] || f) + (ed[f].error ? " (" + ed[f].error + ")" : "")); });
+		if (failed.length) return { bad: true, text: "Plex didn't take the " + failed.join(", ") + ". It's kept here; edit again to retry." };
+		if (waiting.length) return { text: "Saved. The " + waiting.join(", ") + " go back to Plex within a minute or two." };
+		if ((e.edited || []).length) return { text: "Edited here: " + e.edited.map(function (f) { return FIELD_NAMES[f] || f; }).join(", ") + ". Plex's next refresh won't change them." };
+		return null;
+	}
+	function lookupSource(e) {
+		if (e.origin === "Bandcamp") return "bandcamp";
+		if (e.origin === "YouTube" || e.type === "video") return "youtube";
+		if (e.type === "music") return "musicbrainz";
+		return "";
+	}
+	function creatorsText(cs) { return (cs || []).map(function (c) { return (c.role ? c.role + ": " : "") + c.name; }).join("\n"); }
+	function creatorsParse(t) {
+		return String(t || "").split(/\n+/).map(function (l) {
+			l = l.trim();
+			if (!l) return null;
+			var m = l.match(/^([^:]{1,40}):\s+(.+)$/);
+			return m ? { role: m[1].trim(), name: m[2].trim() } : { role: "", name: l };
+		}).filter(Boolean);
+	}
+	function genresParse(t) { return String(t || "").split(",").map(function (g) { return g.trim(); }).filter(Boolean); }
+	function editRecord(id) {
+		show("edit");
+		var box = $("edit");
+		box.textContent = "";
+		box.append(h("p", "muted", "Opening…"));
+		api("/api/catalog-entries/" + id).then(function (d) { paintEdit(d.entry); })
+			.catch(function (err) { if (err.message !== "Unauthorized") { box.textContent = ""; box.append(h("p", "empty", "Couldn't open this one: " + err.message)); } });
+	}
+	function paintEdit(e) {
+		var box = $("edit"), picked = { cover: null, file: null };
+		document.title = "Edit " + e.title + " · Back Alley Library Catalog";
+		box.textContent = "";
+		var back = h("a", "up", "‹ Back to the record");
+		back.href = "#entry-" + e.id;
+		box.append(back, h("p", "eyebrow", "Edit record"), h("h1", null, e.title));
+		box.append(h("p", "sub", (KIND[e.type] || e.type) + (e.source_library ? " · " + e.source_library + " library" : "") + (e.origin ? " · " + e.origin + " folder" : "")));
+
+		// The fields.
+		var locked = e.edited || [], inputs = {};
+		function field(key, label, value, opts) {
+			opts = opts || {};
+			var wrap = h("div", "efield" + (opts.wide ? " wide" : "")), lab = h("label");
+			var inp = opts.area ? h("textarea") : h("input");
+			inp.id = "ef-" + key;
+			lab.htmlFor = inp.id;
+			lab.append(document.createTextNode(label));
+			if (locked.indexOf(key) >= 0) lab.append(h("span", "tag", "edited"));
+			if (opts.plex === false && e.source === "plex") lab.append(h("span", "tag", "catalog only"));
+			if (opts.area) inp.rows = opts.rows || 4; else inp.type = opts.type || "text";
+			if (opts.placeholder) inp.placeholder = opts.placeholder;
+			inp.value = value == null ? "" : value;
+			inp.addEventListener("input", function () { inp.classList.remove("filled"); });
+			inputs[key] = inp;
+			wrap.append(lab, inp);
+			return wrap;
+		}
+		var grid = h("div", "efields");
+		grid.append(
+			field("title", "Title", e.title, { wide: true }),
+			field("sort_title", "Sort title", e.sort_title, { placeholder: "As the title" }),
+			field("year", "Year", e.year, { type: "number" }),
+			field("creators", "Creators, one a line (Role: Name)", creatorsText(e.creators), { area: true, rows: 3, wide: true, plex: false }),
+			field("genres", "Genres, comma separated", (e.genres || []).join(", "), { wide: true }),
+			field("series", "Series", e.series, { plex: false }),
+			field("series_no", "Number in series", e.series_no, { type: "number", plex: false }),
+			field("call_override", "Call number", e.call_override, { placeholder: callNumber({ type: e.type, title: e.title, creators: e.creators, genres: e.genres }), plex: false }),
+			field("blurb", "Summary", e.blurb, { area: true, rows: 6, wide: true })
+		);
+
+		// The cover: as it is, a lookup's, or an upload.
+		var cov = h("div", "ecover"), opts = h("div", "opts"), pickBox = h("div");
+		cov.append(coverEl(e, true), pickBox, opts);
+		var up = h("input");
+		up.type = "file";
+		up.accept = "image/jpeg,image/png,image/webp";
+		up.addEventListener("change", function () {
+			picked.file = up.files && up.files[0] || null;
+			if (picked.file) { picked.cover = null; showPick(URL.createObjectURL(picked.file), "This upload"); }
+		});
+		var upl = h("label", null, "Upload a cover: ");
+		upl.append(up);
+		opts.append(upl);
+		if (locked.indexOf("cover") >= 0 && e.source === "plex") {
+			var back2 = h("button", "ghost small", "Use Plex's cover again");
+			back2.type = "button";
+			back2.onclick = function () { back2.disabled = true; api("/api/catalog-entries/" + e.id + "/cover", "DELETE").then(function (d) { paintEdit(d.entry); }).catch(function (err) { say(err.message, true); back2.disabled = false; }); };
+			opts.append(back2);
+		}
+		function showPick(src, label) {
+			pickBox.textContent = "";
+			var img = new Image();
+			img.className = "pick";
+			img.alt = "";
+			img.src = src;
+			var keep = h("label");
+			var cb = h("input");
+			cb.type = "checkbox";
+			cb.checked = true;
+			cb.onchange = function () { if (!cb.checked) { picked.cover = null; picked.file = null; up.value = ""; pickBox.textContent = ""; } };
+			keep.append(cb, document.createTextNode(" " + label));
+			pickBox.append(img, keep);
+		}
+
+		// The lookup: for what Plex can't match well (MeTube's and Bandcamp's).
+		var src = lookupSource(e), look = h("section", "lookup");
+		look.append(h("h2", null, "Look up"));
+		var row1 = h("div", "lrow"), sel = h("select");
+		[["musicbrainz", "MusicBrainz"], ["bandcamp", "Bandcamp"], ["youtube", "YouTube"]].forEach(function (o) { var op = h("option", null, o[1]); op.value = o[0]; sel.append(op); });
+		sel.value = src || "musicbrainz";
+		sel.setAttribute("aria-label", "Where to look");
+		var qIn = h("input"), byIn = h("input");
+		qIn.value = e.title || "";
+		qIn.placeholder = "Title";
+		qIn.setAttribute("aria-label", "Title to look for");
+		byIn.value = lead(e) || "";
+		byIn.placeholder = e.type === "video" ? "Channel" : "Artist";
+		byIn.setAttribute("aria-label", "Artist or channel");
+		var go = h("button", "ghost", "Search");
+		go.type = "button";
+		row1.append(sel, qIn, byIn, go);
+		var row2 = h("div", "lrow"), linkIn = h("input"), useLink = h("button", "ghost", "Use link");
+		linkIn.type = "url";
+		linkIn.placeholder = "Or paste a YouTube, Bandcamp or MusicBrainz link";
+		linkIn.setAttribute("aria-label", "A YouTube, Bandcamp or MusicBrainz link");
+		useLink.type = "button";
+		row2.style.marginTop = "8px";
+		row2.append(linkIn, useLink);
+		var hint = h("p", "lhint", ""), hits = h("ul", "hits");
+		look.append(row1, row2, hint, hits);
+		function lsay(t) { hint.textContent = t || ""; }
+		function search() {
+			if (!qIn.value.trim()) { qIn.focus(); return; }
+			lsay("Looking…");
+			hits.textContent = "";
+			api("/api/catalog-lookup?source=" + sel.value + "&q=" + encodeURIComponent(qIn.value.trim()) + "&by=" + encodeURIComponent(byIn.value.trim())).then(function (d) {
+				lsay(d.hits.length ? "Pick the right one; its details fill the fields below for you to check." : "Nothing found. Try fewer words, or paste a link.");
+				d.hits.forEach(function (x) {
+					var li = h("li"), b = h("button");
+					b.type = "button";
+					if (x.thumb) { var im = new Image(); im.alt = ""; im.loading = "lazy"; im.src = x.thumb; im.onerror = function () { im.replaceWith(h("span", "noimg")); }; b.append(im); } else b.append(h("span", "noimg"));
+					var t = h("span");
+					t.append(h("div", "ht", x.title), h("div", "hb", [x.by, x.year, x.note].filter(Boolean).join(" · ")));
+					b.append(t);
+					b.onclick = function () { match("key=" + encodeURIComponent(x.key)); };
+					li.append(b);
+					hits.append(li);
+				});
+			}).catch(function (err) { lsay(err.message); });
+		}
+		function match(qs) {
+			lsay("Getting the details…");
+			api("/api/catalog-lookup/match?" + qs).then(function (d) {
+				var m = d.match;
+				function fill(k, v) { if (v == null || v === "" || (Array.isArray(v) && !v.length)) return; inputs[k].value = v; inputs[k].classList.add("filled"); }
+				fill("title", m.title);
+				fill("year", m.year);
+				fill("creators", m.creators && m.creators.length ? creatorsText(m.creators) : null);
+				fill("genres", (m.genres || []).join(", "));
+				fill("blurb", m.blurb);
+				if (m.cover) { picked.cover = m.cover; picked.file = null; up.value = ""; showPick(m.cover, "Use this cover from " + m.from); }
+				lsay("Filled from " + m.from + ". Check the highlighted fields, then Save.");
+				hits.textContent = "";
+			}).catch(function (err) { lsay(err.message); });
+		}
+		go.onclick = search;
+		[qIn, byIn].forEach(function (i) { i.addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); search(); } }); });
+		useLink.onclick = function () { if (linkIn.value.trim()) match("url=" + encodeURIComponent(linkIn.value.trim())); else linkIn.focus(); };
+		linkIn.addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); useLink.click(); } });
+
+		var msg = h("p", "estat", "");
+		function say(t, bad) { msg.textContent = t || ""; msg.className = "estat" + (bad ? " bad" : ""); }
+		var act = h("div", "eact"), save = h("button", "primary", "Save"), cancel = h("a", "ghost", "Cancel");
+		save.type = "button";
+		cancel.href = "#entry-" + e.id;
+		cancel.style.display = "inline-flex";
+		cancel.style.alignItems = "center";
+		cancel.style.textDecoration = "none";
+		act.append(save, cancel);
+		var note = h("p", "lhint", e.source === "plex" ? "Title, sort title, year, genres, summary and cover go back to Plex and are locked there. The rest stays in the catalog. Empty a field to let Plex fill it in again." : "");
+
+		if (src || e.type === "music" || e.type === "video") box.append(look);
+		var hd = h("h2", null, "Details");
+		hd.className = "eyebrow";
+		box.append(hd, grid, h("p", "eyebrow", "Cover"), cov, act, msg, note);
+
+		save.onclick = function () {
+			var body = {}, now = {
+				title: inputs.title.value.trim(), sort_title: inputs.sort_title.value.trim(), year: inputs.year.value.trim() ? Number(inputs.year.value) : null,
+				creators: creatorsParse(inputs.creators.value), genres: genresParse(inputs.genres.value), series: inputs.series.value.trim(),
+				series_no: inputs.series_no.value.trim() ? Number(inputs.series_no.value) : null, call_override: inputs.call_override.value.trim(), blurb: inputs.blurb.value.trim()
+			};
+			function norm(v) { return v == null || v === "" || (Array.isArray(v) && !v.length) ? "" : JSON.stringify(v); }
+			Object.keys(now).forEach(function (k) { if (norm(now[k]) !== norm(e[k])) body[k] = now[k] == null ? "" : now[k]; });
+			if (!now.title) { say("A title is needed.", true); inputs.title.focus(); return; }
+			if (!Object.keys(body).length && !picked.cover && !picked.file) { say("Nothing changed."); return; }
+			save.disabled = true;
+			say("Saving…");
+			var p = Object.keys(body).length ? api("/api/catalog-entries/" + e.id, "PATCH", body) : Promise.resolve(null);
+			p.then(function () {
+				if (picked.file) return api("/api/catalog-entries/" + e.id + "/cover", "PUT", picked.file, picked.file.type || "image/jpeg");
+				if (picked.cover) return api("/api/catalog-entries/" + e.id + "/cover", "PUT", { url: picked.cover });
+			}).then(function () { location.hash = "#entry-" + e.id; })
+				.catch(function (err) { say("Couldn't save: " + err.message, true); save.disabled = false; });
+		};
+	}
 	function route() {
+		var ed = location.hash.match(/^#edit-(\d+)$/);
+		if (ed) return editRecord(ed[1]);
 		var m = location.hash.match(/^#entry-(\d+)$/);
 		if (m) return record(m[1]);
 		document.title = "Back Alley Library Catalog";
