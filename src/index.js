@@ -6699,7 +6699,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	</div>
 	<div id="list" hidden>
 		<header class="brand"><svg class="logo" aria-hidden="true" viewBox="0 0 512 512"><rect class="lb" width="512" height="512"/><g class="ls"><path d="M88 212 256 124 424 212z"/><path d="M88 222 424 222 424 244 88 244z"/><path d="M110 256 144 256 144 388 110 388z"/><path d="M176 256 210 256 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M76 388 436 388 436 420 76 420z"/></g><g class="ll"><path d="M344.6 212 374.9 186.3 424 212z"/><path d="M332.8 222 424 222 424 244 306.8 244z"/><path d="M144 381.9 144 388 136.8 388z"/><path d="M176 354.8 210 326 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M136.8 388 436 388 436 420 99 420z"/></g><path class="lg" d="M230 388v-70a26 26 0 0 1 52 0v70z"/><rect class="lg" y="420" width="512" height="92"/></svg><div><h1>Back Alley Library Catalog</h1>
-		<p class="sub">Everything in the house, from Plex for now. <a href="__READER__">Reader</a></p></div><button type="button" class="theme" aria-label="Switch theme"></button></header>
+		<p class="sub">Everything in the house: Plex, Audiobookshelf and Komga. <a href="__READER__">Reader</a></p></div><button type="button" class="theme" aria-label="Switch theme"></button></header>
 		<input id="q" type="search" aria-label="Search" placeholder="Title, creator, series, genre or year" autocomplete="off">
 		<div class="filters">
 			<div id="types" class="chips" role="group" aria-label="Format"></div>
@@ -6747,7 +6747,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		["action", "ACT"], ["adventure", "ADV"], ["crime", "CRI"], ["history", "HIS"], ["music", "MUS"], ["anime", "ANI"],
 		["folk", "FOLK"], ["rock", "ROCK"], ["pop", "POP"], ["jazz", "JAZZ"], ["electronic", "ELEC"], ["hip hop", "HIP"], ["rap", "HIP"], ["classical", "CLAS"],
 		["soundtrack", "OST"], ["country", "CTRY"], ["metal", "METL"], ["blues", "BLUE"], ["r&b", "RNB"], ["soul", "SOUL"]];
-	var FORMAT = { movie: "FILM", tv: "TV", music: "CD", video: "VID" };
+	var FORMAT = { movie: "FILM", tv: "TV", music: "CD", video: "VID", audiobook: "AUD" };
 	var state = { q: "", type: "", genre: "", look: false, offset: 0, total: 0, lookN: 0 }, urls = {}, timer = null, seq = 0;
 	function $(id) { return document.getElementById(id); }
 	function token() { try { return localStorage.getItem("readerToken") || ""; } catch (e) { return ""; } }
@@ -6775,7 +6775,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	}
 	function cloth(e) { var n = 0, s = String(e.title); for (var i = 0; i < s.length; i++) n = (n * 31 + s.charCodeAt(i)) >>> 0; return CLOTH[n % CLOTH.length]; }
 	function coverEl(e, big) {
-		var box = h("div", "cover" + (e.type === "music" ? " sq" : ""));
+		var box = h("div", "cover" + (e.type === "music" || e.type === "audiobook" ? " sq" : ""));
 		var gen = h("div", "gencover");
 		gen.style.backgroundColor = cloth(e);
 		gen.append(h("span", "gt", e.title));
@@ -6980,7 +6980,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		Object.keys(ed).forEach(function (f) { if (ed[f].status === "waiting") waiting.push(FIELD_NAMES[f] || f); if (ed[f].status === "failed") failed.push((FIELD_NAMES[f] || f) + (ed[f].error ? " (" + ed[f].error + ")" : "")); });
 		if (failed.length) return { bad: true, text: "Plex didn't take the " + failed.join(", ") + ". It's kept here; edit again to retry." };
 		if (waiting.length) return { text: "Saved. The " + waiting.join(", ") + " go back to Plex within a minute or two." };
-		if ((e.edited || []).length) return { text: "Edited here: " + e.edited.map(function (f) { return FIELD_NAMES[f] || f; }).join(", ") + ". Plex's next refresh won't change them." };
+		if ((e.edited || []).length) return { text: "Edited here: " + e.edited.map(function (f) { return FIELD_NAMES[f] || f; }).join(", ") + ". " + (SOURCE[e.source] || "The app") + "'s next refresh won't change them." };
 		return null;
 	}
 	function lookupSource(e) {

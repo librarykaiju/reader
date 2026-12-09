@@ -16,6 +16,16 @@ services:
       EDIT_POLL_SECONDS: "60"
       # Libraries to leave out, comma separated.
       PLEX_SKIP_LIBRARIES: ""
+      # Audiobookshelf and Komga, each read only when its API key is in .env
+      # (ABS_TOKEN, KOMGA_TOKEN). The public addresses are for the Open buttons.
+      ABS_URL: http://192.168.1.137:13378
+      ABS_TOKEN: ${ABS_TOKEN:-}
+      ABS_PUBLIC_URL: https://abs.brandonj.ink
+      # Audiobookshelf libraries to leave out (comics come from Komga instead).
+      ABS_SKIP_LIBRARIES: "Comics"
+      KOMGA_URL: http://192.168.1.137:25600
+      KOMGA_TOKEN: ${KOMGA_TOKEN:-}
+      KOMGA_PUBLIC_URL: https://comics.brandonj.ink
       TZ: America/Chicago
     volumes:
       # Plex's settings file, read-only, only for its token (the path on Archive;
