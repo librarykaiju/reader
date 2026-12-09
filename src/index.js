@@ -6745,7 +6745,8 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	function fold(s) { return String(s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, ""); }
 	function lead(e) { var c = e.creators || []; return c.length ? c[0].name : ""; }
 	function cutter(e) {
-		var who = lead(e), word = who ? who.split(/\s+/).pop() : String(e.title || "").replace(/^(?:the|a|an)\s+/i, "");
+		// Films and shows file by title (leading "The", "A", "An" skipped); the rest by their first creator's last name.
+		var who = e.type === "movie" || e.type === "tv" ? "" : lead(e), word = who ? who.split(/\s+/).pop() : String(e.title || "").replace(/^(?:the|a|an)\s+/i, "");
 		return fold(word).replace(/[^a-z]/g, "").slice(0, 3).toUpperCase() || "XXX";
 	}
 	function callNumber(e) {
