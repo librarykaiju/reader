@@ -9522,10 +9522,10 @@ ART.comics = ["#9b3a2f", (function () {
 		+ '<g stroke="#9b3a2f" stroke-width="2.2" stroke-linecap="round"><path d="M16 18h20M14 23h24M18 28h14"/></g>'
 		+ '<path d="M10 52h60" stroke="' + INK + '" stroke-width="1.5" opacity=".5"/>';
 })()];
-// Literary Fiction: a fountain pen, its body as wide as its nib.
-ART.literary = ["#4a3b5e", '<path d="M28 0h24v13H28z" fill="' + INK + '" opacity=".85"/><path d="M28 13h24v1c0 11-6 21-12 34-6-13-12-23-12-34z" fill="' + GOLD + '"/>'
+// Literary Fiction: a fountain pen, nib up, its body as wide as its nib.
+ART.literary = ["#4a3b5e", '<g transform="rotate(180 40 30)"><path d="M28 0h24v13H28z" fill="' + INK + '" opacity=".85"/><path d="M28 13h24v1c0 11-6 21-12 34-6-13-12-23-12-34z" fill="' + GOLD + '"/>'
 	+ '<path d="M40 30v18" stroke="#4a3b5e" stroke-width="1.6"/><circle cx="40" cy="29" r="2.6" fill="#4a3b5e"/>'
-	+ '<path d="M33 19c1 7 3 12 5 17" fill="none" stroke="' + INK + '" stroke-width="1.4" stroke-linecap="round" opacity=".55"/>'];
+	+ '<path d="M33 19c1 7 3 12 5 17" fill="none" stroke="' + INK + '" stroke-width="1.4" stroke-linecap="round" opacity=".55"/></g>'];
 // Thriller: a lit fuse on a stick of dynamite.
 ART.thriller = ["#7a2f2a", '<rect x="18" y="30" width="40" height="14" rx="3" fill="' + INK + '"/><g fill="#7a2f2a" opacity=".5"><rect x="26" y="30" width="2" height="14"/><rect x="48" y="30" width="2" height="14"/></g>'
 	+ '<path d="M58 34c6-2 7-8 3-12" fill="none" stroke="' + INK + '" stroke-width="2" stroke-linecap="round" stroke-dasharray="3 2"/>'
