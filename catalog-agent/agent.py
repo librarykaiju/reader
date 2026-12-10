@@ -449,7 +449,9 @@ class KomgaSource:
         libs = {l["id"]: l.get("name") for l in self.get("/api/v1/libraries")}
         page = 0
         while True:
-            d = self.get("/api/v1/series", page=page, size=PAGE)
+            # deleted=false: a series whose files are gone stays in Komga (in its trash) until the trash is
+            # emptied; leaving it out here hides it from the catalog at once.
+            d = self.get("/api/v1/series", page=page, size=PAGE, deleted="false")
             for se in d.get("content") or []:
                 # A new book doesn't always change the series' lastModified: the count goes in too.
                 ver = iso_ms(se.get("lastModified")) * 10000 + int(se.get("booksCount") or 0) % 10000
