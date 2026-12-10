@@ -4735,7 +4735,7 @@ async function absSync(env, { cron = false } = {}) {
 	if (added || ebookSync?.added) { await catalogLinkHoldings(env); await catalogLinkComics(env); }
 	// Each item's cover file in ABS and when ABS last changed it, for absWarmCovers to tell a new or changed cover.
 	const coverPaths = new Map(items.filter((it) => it.id).map((it) => [it.id, { path: String(it.media?.coverPath || ""), at: Number(it.updatedAt) || 0 }]));
-	return { added, updated, gone, total: seen.size, ebooks: ebookSync, genres: await absGenreTags(env, items), coverPaths, mark };
+	return { added, updated, gone, total: seen.size, ebooks: ebookSync, genres: await absGenreTags(env, items, { all: !cron }), coverPaths, mark };
 }
 
 // Genre tags for ABS books from ABS's own tags (an audiobook's are Audible's
@@ -4743,31 +4743,60 @@ async function absSync(env, { cron = false } = {}) {
 // subjects. These links are marked abs = 1 and follow ABS: one ABS drops is
 // taken off. Tags added in Reader (abs = 0) are left alone, and one taken off
 // in Reader (book_tag_drops) isn't put back.
-// -> {added, removed} links
-async function absGenreTags(env, items) {
+//
+// Reading every tag link each time was a large share of the cron's reads, so
+// sync_state 'abs_tags' keeps a short hash of the ABS tag list each book was
+// last matched from ({v, h: {book id: hash}}). The cron only looks at books
+// whose list changed, or that are new, and reads only their links and drops.
+// Sync now (all) looks at every book, as does any run after ABS_TAGS_V changes
+// (bump it when GENRES, genresOf or nonfictionTags change).
+// -> {added, removed} links (and looked: how many books were compared)
+const ABS_TAGS_V = 1;
+function shortHash(text) {
+	let h = 0x811c9dc5;
+	for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+	return (h >>> 0).toString(36);
+}
+async function absGenreTags(env, items, { all: full = false } = {}) {
 	const subjects = new Map();
 	for (const it of items) {
 		// Tags first: every Audible fantasy is also "Science Fiction & Fantasy".
 		const media = it.media || {}, list = media.tags?.length ? media.tags : media.metadata?.genres || [];
 		if (it.id) subjects.set(it.id, list.map(String));
 	}
-	const [{ results: books }, { results: links }, { results: drops }] = await env.DB.batch([
+	const [{ results: books }, { results: kept }] = await env.DB.batch([
 		env.DB.prepare("SELECT id, abs_id, abs_ebook FROM books WHERE (abs_id IS NOT NULL OR abs_ebook IS NOT NULL) AND gone_at IS NULL"),
-		env.DB.prepare("SELECT book_id, tag_id, abs FROM book_tag_links"),
-		env.DB.prepare("SELECT book_id, tag_id FROM book_tag_drops"),
-	]);
-	const dropped = new Set(drops.map((d) => d.book_id + ":" + d.tag_id));
-	const want = new Map();
+		env.DB.prepare("SELECT v FROM sync_state WHERE k = 'abs_tags'"),
+	]).catch(async () => [await env.DB.prepare("SELECT id, abs_id, abs_ebook FROM books WHERE (abs_id IS NOT NULL OR abs_ebook IS NOT NULL) AND gone_at IS NULL").all(), { results: [] }]);
+	let last = null;
+	try { last = JSON.parse(kept[0]?.v || "null"); } catch {}
+	const before = !full && last && last.v === ABS_TAGS_V && last.h ? last.h : null;
+	const hashes = {}, want = new Map();
 	for (const b of books) {
 		const list = subjects.get(b.abs_id || String(b.abs_ebook).split(":")[0]);
-		// An item missing from this listing keeps its tags.
-		if (!list) continue;
+		// An item missing from this listing keeps its tags (and its hash).
+		if (!list) { if (last?.h?.[b.id]) hashes[b.id] = last.h[b.id]; continue; }
+		const hash = shortHash(JSON.stringify(list));
+		hashes[b.id] = hash;
+		if (before && before[b.id] === hash) continue;
 		// The family library's Nonfiction row is the books tagged Nonfiction.
 		// Its Lazy Classification tag puts it on a card in that row.
 		const names = genresOf(list, 6);
 		names.push(...nonfictionTags(list, names));
 		want.set(b.id, names);
 	}
+	const saveHashes = () => env.DB.prepare("INSERT INTO sync_state (k, v) VALUES ('abs_tags', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v")
+		.bind(JSON.stringify({ v: ABS_TAGS_V, h: hashes })).run().catch(() => {});
+	if (!want.size) { await saveHashes(); return { added: 0, removed: 0, looked: 0 }; }
+	// Only the links and drops of the books being compared (all of them on a full run).
+	const which = JSON.stringify([...want.keys()]);
+	const [{ results: links }, { results: drops }] = await env.DB.batch([
+		before ? env.DB.prepare("SELECT book_id, tag_id, abs FROM book_tag_links WHERE book_id IN (SELECT value FROM json_each(?))").bind(which)
+			: env.DB.prepare("SELECT book_id, tag_id, abs FROM book_tag_links"),
+		before ? env.DB.prepare("SELECT book_id, tag_id FROM book_tag_drops WHERE book_id IN (SELECT value FROM json_each(?))").bind(which)
+			: env.DB.prepare("SELECT book_id, tag_id FROM book_tag_drops"),
+	]);
+	const dropped = new Set(drops.map((d) => d.book_id + ":" + d.tag_id));
 	const all = [...new Set([...want.values()].flat())];
 	const ids = new Map((all.length ? await bookTagsNamed(env, all) : []).map((id, i) => [all[i], id]));
 	const has = new Map();
@@ -4792,7 +4821,9 @@ async function absGenreTags(env, items) {
 		}
 	}
 	for (let i = 0; i < stmts.length; i += 100) await env.DB.batch(stmts.slice(i, i + 100));
-	return { added, removed };
+	// Kept only once the links are written: a run that fails part way looks at those books again.
+	await saveHashes();
+	return { added, removed, looked: want.size };
 }
 
 // The ebooks among ABS's items -> {added, updated, gone, total, waiting}. The
@@ -5712,18 +5743,35 @@ async function fillRecord(env, book, refresh) {
 // GET /api/catalog: every book's catalog details, for the book logs on the
 // site (its build matches them to the notes by title and author). Only
 // catalog facts: no files, tags, reading progress or family details.
-// The site asks for this often (hundreds of times a day), and each answer reads the whole books table,
-// so it's kept in the Worker's cache for CATALOG_FEED_SECONDS: the site's book logs can be that far behind.
-// The check for the token comes first (in the caller); the cached copy is never served to the browser as cacheable.
-const CATALOG_FEED_SECONDS = 3600, CATALOG_FEED_KEY = "https://reader.internal/api/catalog?v=1";
+// The site asks for this often (hundreds of times a day), and each answer reads the whole books table.
+// So the answer is kept as one copy in R2 (CATALOG_FEED_R2), made again at most every
+// CATALOG_FEED_SECONDS: the site's book logs can be that far behind. The Worker's cache used to be
+// the only copy, but it's kept per Cloudflare data center, and each one read the books table to
+// fill its own; now each data center's cache is filled from R2, and D1 is read about once an hour
+// at most, wherever the site's builds run. The check for the token comes first (in the caller);
+// the cached copy is never served to the browser as cacheable.
+const CATALOG_FEED_SECONDS = 3600, CATALOG_FEED_KEY = "https://reader.internal/api/catalog?v=2", CATALOG_FEED_R2 = "cache/catalog-feed-v1.json";
 async function catalogFeed(env) {
 	const cache = typeof caches !== "undefined" ? caches.default : null;
 	const hit = cache && (await cache.match(CATALOG_FEED_KEY).catch(() => null));
-	const body = hit ? await hit.text() : await catalogFeedBody(env);
-	if (cache && !hit) {
-		await cache.put(CATALOG_FEED_KEY, new Response(body, { headers: { "Content-Type": "application/json", "Cache-Control": `max-age=${CATALOG_FEED_SECONDS}` } })).catch(() => {});
+	let body, from = "hit", age = 0;
+	if (hit) body = await hit.text();
+	else {
+		const kept = await env.BOOKS.get(CATALOG_FEED_R2).catch(() => null);
+		const made = Number(kept?.customMetadata?.made) || 0;
+		age = Math.max(0, Math.floor((Date.now() - made) / 1000));
+		if (kept && age < CATALOG_FEED_SECONDS) { body = await kept.text(); from = "r2"; }
+		else {
+			if (kept) await kept.body?.cancel?.().catch(() => {});
+			body = await catalogFeedBody(env);
+			from = "miss";
+			age = 0;
+			await env.BOOKS.put(CATALOG_FEED_R2, body, { httpMetadata: { contentType: "application/json" }, customMetadata: { made: String(Date.now()) } }).catch(() => {});
+		}
+		// This data center keeps it for what's left of its hour.
+		if (cache) await cache.put(CATALOG_FEED_KEY, new Response(body, { headers: { "Content-Type": "application/json", "Cache-Control": `max-age=${Math.max(60, CATALOG_FEED_SECONDS - age)}` } })).catch(() => {});
 	}
-	return new Response(body, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "private, no-store", "X-Cache": hit ? "hit" : "miss" } });
+	return new Response(body, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "private, no-store", "X-Cache": from } });
 }
 async function catalogFeedBody(env) {
 	const { results } = await env.DB.prepare(
