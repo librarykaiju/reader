@@ -7962,7 +7962,7 @@ function page() {
 		"frame-ancestors 'none'",
 	].join("; ");
 	const html = PAGE.replaceAll("__NONCE__", nonce).replaceAll("__ICON__", ICON_URI).replaceAll("__WORDMARK__", WORDMARK_SVG)
-		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS).replace("__PLAYER_CSS__", () => PLAYER_CSS);
+		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS + "\n" + READER_JS).replace("__PLAYER_CSS__", () => PLAYER_CSS + READER_CSS);
 	return new Response(html, {
 		headers: {
 			"Content-Type": "text/html; charset=utf-8",
@@ -8562,6 +8562,151 @@ const PLAYER_JS = String.raw`var RP = (function () {
 	};
 })();`;
 
+// The shared reader parts (phase 3, step 4), written into both pages with
+// the player (the __PLAYER__ line): how a book's pages are shown, the same
+// in the app and the family library. Like the player it knows nothing about
+// either page and calls no API: each page loads the file its own way and
+// keeps its own place.
+const READER_JS = String.raw`var RR = (function () {
+	// pdf.js, loaded once, only when a PDF is opened. base: where it lives
+	// (cdnjs); data: its CMaps and fonts (jsDelivr).
+	var pdfjsLoading = null;
+	function pdfjs(base) {
+		if (!pdfjsLoading) {
+			pdfjsLoading = import(base + "pdf.min.mjs").then(function (lib) {
+				lib.GlobalWorkerOptions.workerSrc = base + "pdf.worker.min.mjs";
+				return lib;
+			}).catch(function (e) {
+				pdfjsLoading = null;
+				throw new Error("Couldn't load the PDF viewer (" + e.message + ").");
+			});
+		}
+		return pdfjsLoading;
+	}
+	// The document, from the whole file (src.data) or from pieces fetched as
+	// pdf.js asks for them (src.range, src.length, src.rangeChunkSize).
+	// useWorkerFetch off: fonts are fetched by the page, where the app's
+	// service worker can hand over its offline copies.
+	function pdfOpen(lib, src, data) {
+		return lib.getDocument(Object.assign({
+			isEvalSupported: false, useWorkerFetch: false,
+			cMapUrl: data + "cmaps/", cMapPacked: true, standardFontDataUrl: data + "standard_fonts/"
+		}, src));
+	}
+
+	// A PDF's pages, one box each (class pdfpage, the page number in it until
+	// it's drawn), sized like the first page until each is drawn. Pages are
+	// drawn as they come near the screen, again when the width changes, and
+	// let go of once well past it (iOS caps the memory all canvases share).
+	// o.box: where the pages go. o.cls: more classes for each page. o.alive():
+	// still open. o.ok(): drawing is still wanted (false once loading failed).
+	// -> {pages, stop()}.
+	async function pdfPages(doc, o) {
+		var first = (await doc.getPage(1)).getViewport({ scale: 1 }), pages = [];
+		for (var i = 1; i <= doc.numPages; i++) {
+			var d = document.createElement("div"), pn = document.createElement("span");
+			d.className = "pdfpage" + (o.cls ? " " + o.cls : "");
+			d.dataset.n = String(i);
+			d.style.aspectRatio = first.width + " / " + first.height;
+			pn.className = "pn";
+			pn.textContent = String(i);
+			d.append(pn);
+			pages.push(d);
+			o.box.append(d);
+		}
+		var alive = function () { return o.alive() && (!o.ok || o.ok()); };
+		var io = new IntersectionObserver(function (entries) {
+			entries.forEach(function (e) {
+				e.target.want = e.isIntersecting;
+				if (e.isIntersecting) draw(doc, e.target, alive); else release(e.target);
+			});
+		}, { rootMargin: "150% 0px" });
+		pages.forEach(function (p) { io.observe(p); });
+		var timer;
+		var resized = function () {
+			clearTimeout(timer);
+			timer = setTimeout(function () { pages.forEach(function (p) { if (p.want) draw(doc, p, alive); }); }, 250);
+		};
+		window.addEventListener("resize", resized);
+		return {
+			pages: pages,
+			stop: function () { io.disconnect(); window.removeEventListener("resize", resized); clearTimeout(timer); pages.forEach(release); }
+		};
+	}
+	async function draw(doc, div, alive) {
+		var w = div.clientWidth, dpr = Math.min(window.devicePixelRatio || 1, 3);
+		var key = w + "@" + dpr;
+		if (!w || div.dataset.key === key || div.busy || !alive()) return;
+		div.busy = true;
+		try {
+			var page = await doc.getPage(Number(div.dataset.n));
+			var vp1 = page.getViewport({ scale: 1 });
+			div.style.aspectRatio = vp1.width + " / " + vp1.height;
+			var scale = (w * dpr) / vp1.width;
+			var maxPx = 16e6; // Safari's per-canvas limit is 16.7M pixels
+			if (vp1.width * vp1.height * scale * scale > maxPx) scale = Math.sqrt(maxPx / (vp1.width * vp1.height));
+			var vp = page.getViewport({ scale: scale });
+			var canvas = document.createElement("canvas");
+			canvas.width = Math.floor(vp.width);
+			canvas.height = Math.floor(vp.height);
+			div.task = page.render({ canvasContext: canvas.getContext("2d"), viewport: vp });
+			await div.task.promise;
+			if (!alive() || !div.want) { canvas.width = canvas.height = 0; return; }
+			var old = div.querySelector("canvas");
+			if (old) { old.width = old.height = 0; old.remove(); }
+			// Dark themes flip a page's colors so white paper turns dark. Pages
+			// that aren't mostly plain paper (covers, comics, colour art) keep
+			// their real colours (class art).
+			if (div.art === undefined) div.art = !mostlyPaper(canvas);
+			canvas.classList.toggle("art", div.art);
+			div.appendChild(canvas);
+			div.dataset.key = key;
+			page.cleanup();
+		} catch (e) {
+			if (!e || e.name !== "RenderingCancelledException") console.warn("page " + div.dataset.n, e);
+		} finally {
+			div.busy = false;
+			div.task = null;
+		}
+		if (alive() && div.want && div.dataset.key !== div.clientWidth + "@" + dpr) draw(doc, div, alive);
+	}
+	// True when most of the page is white or near-white with little colour,
+	// like printed text.
+	function mostlyPaper(canvas) {
+		try {
+			var w = 40, hgt = Math.max(1, Math.round(40 * canvas.height / canvas.width));
+			var c = document.createElement("canvas");
+			c.width = w; c.height = hgt;
+			var x = c.getContext("2d", { willReadFrequently: true });
+			x.drawImage(canvas, 0, 0, w, hgt);
+			var px = x.getImageData(0, 0, w, hgt).data, paper = 0;
+			for (var i = 0; i < px.length; i += 4) {
+				var r = px[i], g = px[i + 1], b = px[i + 2], hi = Math.max(r, g, b), lo = Math.min(r, g, b);
+				if (px[i + 3] < 128 || (lo > 200 && hi - lo < 40)) paper++;
+			}
+			c.width = c.height = 0;
+			return paper / (px.length / 4) > 0.55;
+		} catch (e) { return true; }
+	}
+	function release(div) {
+		if (div.task) div.task.cancel();
+		var c = div.querySelector("canvas");
+		if (c) { c.width = c.height = 0; c.remove(); }
+		delete div.dataset.key;
+	}
+
+	return { pdfjs: pdfjs, pdfOpen: pdfOpen, pdfPages: pdfPages };
+})();`;
+
+// The reader parts' look, the same in both pages (with PLAYER_CSS). How dark
+// and sepia themes tint a page stays with each page's themes.
+const READER_CSS = String.raw`
+	.pdfpage { position: relative; background: var(--pdf-page, #fff); }
+	/* Positioned, so a drawn page covers its number. */
+	.pdfpage canvas { position: relative; display: block; width: 100%; height: 100%; }
+	.pdfpage .pn { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); color: var(--muted); font-size: 14px; }
+`;
+
 // The player bar's look, the same in both pages (the __PLAYER_CSS__ line in
 // each page's style). Colors come from the page's theme.
 const PLAYER_CSS = String.raw`
@@ -8621,7 +8766,7 @@ function familyPage(env) {
 	].join("; ");
 	const siteKey = turnstileOn(env) ? env.TURNSTILE_SITE_KEY.replace(/[^\w-]/g, "") : "";
 	const html = FAMILY_PAGE.replaceAll("__NONCE__", nonce).replaceAll("__ICON__", FAMILY_ICON_URI).replaceAll("__TURNSTILE__", siteKey)
-		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS).replace("__PLAYER_CSS__", () => PLAYER_CSS);
+		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS + "\n" + READER_JS).replace("__PLAYER_CSS__", () => PLAYER_CSS + READER_CSS);
 	return new Response(html, {
 		headers: {
 			"Content-Type": "text/html; charset=utf-8",
@@ -8833,13 +8978,12 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	.pvtext hr::before { content: "\2042"; color: var(--muted); font-size: 18px; }
 	.pvpages { display: flex; flex-direction: column; align-items: center; gap: 14px; }
 	.pvpages img, .pvpages .pvpdf { display: block; width: 100%; max-width: 720px; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.22); border-radius: 2px; }
+	/* A PDF page's box, canvas and number are the shared reader parts (READER_CSS), as in the app. */
+	.pvpages .pvpdf { background: var(--card); }
 	/* A page not loaded yet holds a comic page's usual shape, so the place can be found before the pages above it load. */
 	.pvpages img { height: auto; aspect-ratio: auto 2 / 3; max-width: 600px; }
 	.linkbtn { appearance: none; border: 0; background: none; padding: 0; color: var(--accent); font: inherit; text-decoration: underline; cursor: pointer; }
 	.pvmore { text-align: center; font-size: 14px; margin: 22px 0; min-height: 1em; }
-	.pvpdf { position: relative; }
-	.pvpdf canvas { display: block; width: 100%; height: 100%; }
-	.pvpdf .pn { position: absolute; right: 8px; bottom: 6px; font-size: 12px; color: #999; }
 	/* Listening to an audiobook, laid out like the app's player page: a square cover, the chapter playing and a slider across it, the controls, then every chapter. */
 	.lplay { display: grid; grid-template-columns: minmax(0, 260px) minmax(0, 1fr); gap: 32px; align-items: center; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 22px; font-family: var(--sans); }
 	.lpcov .cover { aspect-ratio: 1; margin: 0; border-radius: 8px; box-shadow: 0 6px 24px rgba(0,0,0,.18); }
@@ -8970,8 +9114,12 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	:root[data-theme=sepia], :root:has(body.landing) { --bg: #f4ecd8; --fg: #3b3024; --muted: #7b6c58; --line: #e2d6bb; --card: #f9f2e2; --sel: #eadfc4; --accent: #8a4b14; --on-accent: #fff; color-scheme: light; }
 	:root[data-theme=light] { --bg: #fbfaf7; --fg: #1f1d1a; --muted: #6b665e; --line: #e4e0d8; --card: #ffffff; --sel: #ece8df; --accent: #8a4b14; --on-accent: #fff; }
 	:root[data-theme=dark] { --bg: #1b1814; --fg: #e9e1d3; --muted: #a69a87; --line: #3a332a; --card: #241f1a; --sel: #3a3128; --accent: #e0a066; --on-accent: #1b1814; color-scheme: dark; }
-	:root[data-theme=dark] .pvpages img, :root[data-theme=dark] .pvpages .pvpdf { filter: brightness(.88); }
-	@media (prefers-color-scheme: dark) { :root:not([data-theme]) .pvpages img, :root:not([data-theme]) .pvpages .pvpdf { filter: brightness(.88); } }
+	/* Dark and Moon dim a comic's pages, and flip a PDF's paper pages dark while art keeps its colours (as in the app); Sepia tints them. */
+	:root[data-theme=dark] .pvpages img { filter: brightness(.88); }
+	@media (prefers-color-scheme: dark) { :root:not([data-theme]) .pvpages img { filter: brightness(.88); } }
+	:root[data-theme=dark] .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); }
+	@media (prefers-color-scheme: dark) { :root:not([data-theme]) .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); } }
+	:root[data-theme=sepia] .pdfpage canvas { filter: sepia(.5) brightness(.96); }
 	@font-face { font-family: "Atkinson Hyperlegible"; src: url(/fonts/atkinson-400.woff2) format("woff2"); font-weight: 400; font-display: swap; }
 	@font-face { font-family: "Atkinson Hyperlegible"; src: url(/fonts/atkinson-700.woff2) format("woff2"); font-weight: 700; font-display: swap; }
 	@font-face { font-family: "Atkinson Hyperlegible"; src: url(/fonts/atkinson-400-italic.woff2) format("woff2"); font-weight: 400; font-style: italic; font-display: swap; }
@@ -10889,7 +11037,7 @@ function paintListBox(b) {
 // kept on this device (read:<id>) and on the shelf, and the book opens there
 // next time, on any of their devices.
 var PDFJS = "__PDFJS__", PDFJS_DATA = "__PDFJS_DATA__";
-var pv = null, pdfjsLoading = null;
+var pv = null;
 function closePreview() {
 	ttsStop();
 	pager.stop();
@@ -11623,18 +11771,8 @@ function previewComic(sess, b, d) {
 	goToPlace(pagePlace(b, pages));
 	keepPlace(sess, b, box);
 }
-function loadPdfJs() {
-	if (!pdfjsLoading) {
-		pdfjsLoading = import(PDFJS + "pdf.min.mjs").then(function (lib) {
-			lib.GlobalWorkerOptions.workerSrc = PDFJS + "pdf.worker.min.mjs";
-			return lib;
-		}).catch(function (e) {
-			pdfjsLoading = null;
-			throw new Error("Couldn't load the PDF viewer (" + e.message + ").");
-		});
-	}
-	return pdfjsLoading;
-}
+// pdf.js and the pages are the shared reader parts (RR, READER_JS), as in the app.
+function loadPdfJs() { return RR.pdfjs(PDFJS); }
 // pdf.js asks for pieces as it needs them (16 KB of a smaller PDF, 64 KB of
 // a big one), so only what the pages read need is fetched. Pages are drawn
 // as they come near the screen and let go of once well past it, so a long
@@ -11665,68 +11803,23 @@ async function previewPdf(sess, b, d) {
 			part(at, len).then(function (data) { if (sess.alive) range.onDataRange(at, data); }, stop);
 		})(at, Math.min(1048576, end - at));
 	};
-	var task = lib.getDocument({
-		range: range, length: size, rangeChunkSize: CHUNK, disableAutoFetch: true, disableStream: true,
-		isEvalSupported: false, useWorkerFetch: false,
-		cMapUrl: PDFJS_DATA + "cmaps/", cMapPacked: true, standardFontDataUrl: PDFJS_DATA + "standard_fonts/"
-	});
+	var task = RR.pdfOpen(lib, { range: range, length: size, rangeChunkSize: CHUNK, disableAutoFetch: true, disableStream: true }, PDFJS_DATA);
 	sess.cleanup.push(function () { task.destroy(); });
 	var doc = await task.promise;
 	if (!sess.alive) return;
 	var n = doc.numPages;
 	store("pages:" + b.id, String(n));
-	var first = (await doc.getPage(1)).getViewport({ scale: 1 });
-	if (!sess.alive) return;
-	var box = h("div", "pvpages"), pages = [];
-	for (var i = 1; i <= n; i++) {
-		var div = h("div", "pvpdf");
-		div.dataset.n = div.dataset.place = String(i);
-		div.style.aspectRatio = first.width + " / " + first.height;
-		div.append(h("span", "pn", String(i)));
-		pages.push(div);
-		box.append(div);
-	}
+	var box = h("div", "pvpages");
 	$("pvBody").append(box);
+	var shown = await RR.pdfPages(doc, { box: box, cls: "pvpdf", alive: function () { return sess.alive; }, ok: function () { return !failed; } });
+	sess.cleanup.push(shown.stop);
+	if (!sess.alive) return;
+	var pages = shown.pages;
+	pages.forEach(function (div) { div.dataset.place = div.dataset.n; });
 	$("pvNote").textContent = n === 1 ? "1 page" : n + " pages";
 	previewEnd(b, "That's the end.");
 	goToPlace(pagePlace(b, pages));
 	keepPlace(sess, b, box);
-	var io = new IntersectionObserver(function (entries) {
-		entries.forEach(function (e) { if (e.isIntersecting && !failed) drawPdfPage(sess, doc, e.target); });
-	}, { rootMargin: "100% 0px" });
-	var away = new IntersectionObserver(function (entries) {
-		entries.forEach(function (e) { if (!e.isIntersecting) dropPdfPage(e.target); });
-	}, { rootMargin: "400% 0px" });
-	pages.forEach(function (p) { io.observe(p); away.observe(p); });
-	sess.cleanup.push(function () {
-		io.disconnect();
-		away.disconnect();
-		pages.forEach(dropPdfPage);
-	});
-}
-function dropPdfPage(div) {
-	var c = div.querySelector("canvas");
-	if (c) { c.width = c.height = 0; c.remove(); }
-	div.done = false;
-}
-async function drawPdfPage(sess, doc, div) {
-	if (div.done) return;
-	div.done = true;
-	try {
-		var page = await doc.getPage(Number(div.dataset.n));
-		var vp1 = page.getViewport({ scale: 1 }), dpr = Math.min(window.devicePixelRatio || 1, 2);
-		div.style.aspectRatio = vp1.width + " / " + vp1.height;
-		var scale = Math.min((div.clientWidth * dpr) / vp1.width, Math.sqrt(16e6 / (vp1.width * vp1.height)));
-		var vp = page.getViewport({ scale: scale }), canvas = document.createElement("canvas");
-		canvas.width = Math.floor(vp.width);
-		canvas.height = Math.floor(vp.height);
-		await page.render({ canvasContext: canvas.getContext("2d"), viewport: vp }).promise;
-		if (!sess.alive || !div.done) { canvas.width = canvas.height = 0; return; }
-		div.prepend(canvas);
-		page.cleanup();
-	} catch (e) {
-		div.done = false;
-	}
 }
 async function load() {
 	var invite = /[#&]invite=([\w-]+)/.exec(location.hash), used = invite ? await signIn(invite[1]) : "";
@@ -12702,9 +12795,8 @@ const PAGE = String.raw`<!doctype html>
 	.tocgo { display: block; width: 100%; text-align: left; background: none; border: 0; padding: 9px 0; color: inherit; cursor: pointer; font: 15px/1.35 var(--sans); }
 	.tocgo[aria-current=true] { font-weight: 700; color: var(--accent); }
 	.pdf { max-width: 920px; margin: 0 auto; padding: 16px 16px 45vh; }
-	.pdfpage { position: relative; width: 100%; background: var(--pdf-page); margin: 0 auto 14px; box-shadow: 0 1px 4px rgba(0,0,0,.18); }
-	.pdfpage canvas { display: block; width: 100%; height: 100%; }
-	.pdfpage .pn { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); color: var(--muted); font-size: 14px; }
+	/* A PDF page's box, canvas and number are the shared reader parts (READER_CSS). */
+	.pdfpage { width: 100%; margin: 0 auto 14px; box-shadow: 0 1px 4px rgba(0,0,0,.18); }
 	:root[data-theme=dark] .pdfpage canvas:not(.art), :root[data-theme=moon] .pdfpage canvas:not(.art), :root[data-theme=dracula] .pdfpage canvas:not(.art), :root[data-theme=kanagawa] .pdfpage canvas:not(.art), :root[data-theme=tokyonight] .pdfpage canvas:not(.art), :root[data-theme=gruvbox] .pdfpage canvas:not(.art), :root[data-theme=monokai] .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); }
 	@media (prefers-color-scheme: dark) { :root:not([data-theme]) .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); } }
 	:root[data-theme=sepia] .pdfpage canvas { filter: sepia(.5) brightness(.96); }
@@ -20458,11 +20550,7 @@ async function pdfCoverFromFile(b, cov) {
 	range.requestDataRange = function (begin, end) {
 		part(begin, end - begin).then(function (d) { range.onDataRange(begin, d); }, function (e) { failed = e; });
 	};
-	var task = lib.getDocument({
-		range: range, length: size, rangeChunkSize: CHUNK, disableAutoFetch: true, disableStream: true,
-		isEvalSupported: false, useWorkerFetch: false,
-		cMapUrl: PDFJS_DATA + "cmaps/", cMapPacked: true, standardFontDataUrl: PDFJS_DATA + "standard_fonts/"
-	});
+	var task = RR.pdfOpen(lib, { range: range, length: size, rangeChunkSize: CHUNK, disableAutoFetch: true, disableStream: true }, PDFJS_DATA);
 	// A piece that never comes leaves pdf.js waiting: give up after a minute.
 	var timer, limit, giveUp = new Promise(function (_, no) {
 		timer = setInterval(function () { if (failed) no(failed); }, 500);
@@ -22790,57 +22878,25 @@ document.addEventListener("click", function (e) {
 
 // ---------- .pdf reader (pdf.js, loaded only when a PDF is opened)
 
-var pdfjsLoading = null;
-function loadPdfJs() {
-	if (!pdfjsLoading) {
-		pdfjsLoading = import(PDFJS + "pdf.min.mjs").then(function (lib) {
-			lib.GlobalWorkerOptions.workerSrc = PDFJS + "pdf.worker.min.mjs";
-			return lib;
-		}).catch(function (e) {
-			pdfjsLoading = null;
-			throw new Error("Couldn't load the PDF viewer from cdnjs (" + e.message + ").");
-		});
-	}
-	return pdfjsLoading;
-}
+// pdf.js and the pages are the shared reader parts (RR, READER_JS).
+function loadPdfJs() { return RR.pdfjs(PDFJS); }
 async function openPdf(sess, pos) {
 	var libLoading = loadPdfJs();
 	var res = await bookFileRes(sess.book);
 	var data = new Uint8Array(await res.arrayBuffer());
 	var lib = await libLoading;
 	if (!sess.alive) return;
-	var task = lib.getDocument({
-		// useWorkerFetch off: fonts are fetched by the page, where the service
-		// worker can hand over its offline copies.
-		data: data, isEvalSupported: false, useWorkerFetch: false,
-		cMapUrl: PDFJS_DATA + "cmaps/", cMapPacked: true, standardFontDataUrl: PDFJS_DATA + "standard_fonts/"
-	});
+	var task = RR.pdfOpen(lib, { data: data }, PDFJS_DATA);
 	sess.cleanup.push(function () { task.destroy(); });
 	var doc = await task.promise;
 	if (!sess.alive) return;
-	var first = (await doc.getPage(1)).getViewport({ scale: 1 });
-	var body = $("bookBody"), pages = [];
+	var body = $("bookBody");
 	body.textContent = "";
 	body.className = "pdf";
-	for (var i = 1; i <= doc.numPages; i++) {
-		var d = h("div", "pdfpage");
-		d.dataset.n = i;
-		d.style.aspectRatio = first.width + " / " + first.height;
-		d.append(h("span", "pn", String(i)));
-		pages.push(d);
-		body.appendChild(d);
-	}
-	var pdf = sess.pdf = { doc: doc, pages: pages, n: doc.numPages };
-	// Render pages as they come near the screen; free the canvases of pages
-	// that scroll far away (iOS caps total canvas memory).
-	var io = new IntersectionObserver(function (entries) {
-		entries.forEach(function (e) {
-			e.target.want = e.isIntersecting;
-			if (e.isIntersecting) renderPdfPage(sess, e.target); else releasePdfPage(e.target);
-		});
-	}, { rootMargin: "150% 0px" });
-	pages.forEach(function (p) { io.observe(p); });
-	sess.cleanup.push(function () { io.disconnect(); pages.forEach(releasePdfPage); });
+	var shown = await RR.pdfPages(doc, { box: body, alive: function () { return sess.alive; } });
+	sess.cleanup.push(shown.stop);
+	if (!sess.alive) return;
+	var pages = shown.pages, pdf = sess.pdf = { doc: doc, pages: pages, n: doc.numPages };
 	var track = function () {
 		if (sess.restoring) return;
 		var c = pdfCurrent(pdf);
@@ -22849,11 +22905,6 @@ async function openPdf(sess, pos) {
 	};
 	sess.track = track;
 	listen(sess, window, "scroll", onScrollFrame(track), { passive: true });
-	var resizeTimer;
-	listen(sess, window, "resize", function () {
-		clearTimeout(resizeTimer);
-		resizeTimer = setTimeout(function () { pages.forEach(function (p) { if (p.want) renderPdfPage(sess, p); }); }, 250);
-	});
 	sess.jump = function (s) {
 		var at = clamp(s.page || 1, 1, pdf.n);
 		aim(sess, function () {
@@ -22875,67 +22926,6 @@ function pdfCurrent(pdf) {
 	var r = pdf.pages[lo].getBoundingClientRect();
 	return { page: lo + 1, within: r.height ? clamp((line - r.top) / r.height, 0, 1) : 0 };
 }
-async function renderPdfPage(sess, div) {
-	var w = div.clientWidth, dpr = Math.min(window.devicePixelRatio || 1, 3);
-	var key = w + "@" + dpr;
-	if (!w || div.dataset.key === key || div.busy) return;
-	div.busy = true;
-	try {
-		var page = await sess.pdf.doc.getPage(Number(div.dataset.n));
-		var vp1 = page.getViewport({ scale: 1 });
-		div.style.aspectRatio = vp1.width + " / " + vp1.height;
-		var scale = (w * dpr) / vp1.width;
-		var maxPx = 16e6; // Safari's per-canvas limit is 16.7M pixels
-		if (vp1.width * vp1.height * scale * scale > maxPx) scale = Math.sqrt(maxPx / (vp1.width * vp1.height));
-		var vp = page.getViewport({ scale: scale });
-		var canvas = document.createElement("canvas");
-		canvas.width = Math.floor(vp.width);
-		canvas.height = Math.floor(vp.height);
-		div.task = page.render({ canvasContext: canvas.getContext("2d"), viewport: vp });
-		await div.task.promise;
-		if (!sess.alive || !div.want) { canvas.width = canvas.height = 0; return; }
-		var old = div.querySelector("canvas");
-		if (old) { old.width = old.height = 0; old.remove(); }
-		// Dark themes flip a page's colors so white paper turns dark. Pages
-		// that aren't mostly plain paper (covers, comics, colour art) keep
-		// their real colours.
-		if (div.art === undefined) div.art = !mostlyPaper(canvas);
-		canvas.classList.toggle("art", div.art);
-		div.appendChild(canvas);
-		div.dataset.key = key;
-	} catch (e) {
-		if (!e || e.name !== "RenderingCancelledException") console.warn("page " + div.dataset.n, e);
-	} finally {
-		div.busy = false;
-		div.task = null;
-	}
-	if (sess.alive && div.want && div.dataset.key !== div.clientWidth + "@" + dpr) renderPdfPage(sess, div);
-}
-// True when most of the page is white or near-white with little colour,
-// like printed text.
-function mostlyPaper(canvas) {
-	try {
-		var w = 40, hgt = Math.max(1, Math.round(40 * canvas.height / canvas.width));
-		var c = document.createElement("canvas");
-		c.width = w; c.height = hgt;
-		var x = c.getContext("2d", { willReadFrequently: true });
-		x.drawImage(canvas, 0, 0, w, hgt);
-		var px = x.getImageData(0, 0, w, hgt).data, paper = 0;
-		for (var i = 0; i < px.length; i += 4) {
-			var r = px[i], g = px[i + 1], b = px[i + 2], hi = Math.max(r, g, b), lo = Math.min(r, g, b);
-			if (px[i + 3] < 128 || (lo > 200 && hi - lo < 40)) paper++;
-		}
-		c.width = c.height = 0;
-		return paper / (px.length / 4) > 0.55;
-	} catch (e) { return true; }
-}
-function releasePdfPage(div) {
-	if (div.task) div.task.cancel();
-	var c = div.querySelector("canvas");
-	if (c) { c.width = c.height = 0; c.remove(); }
-	delete div.dataset.key;
-}
-
 // ---------- .cbz reader
 // A CBZ is a zip of page images. The browser unzips it itself (the zip's
 // table of contents is read here, and compressed pages go through the
