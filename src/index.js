@@ -7962,7 +7962,7 @@ function page() {
 		"frame-ancestors 'none'",
 	].join("; ");
 	const html = PAGE.replaceAll("__NONCE__", nonce).replaceAll("__ICON__", ICON_URI).replaceAll("__WORDMARK__", WORDMARK_SVG)
-		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL);
+		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS);
 	return new Response(html, {
 		headers: {
 			"Content-Type": "text/html; charset=utf-8",
@@ -7973,6 +7973,279 @@ function page() {
 		},
 	});
 }
+
+// The shared audiobook player (phase 3): one copy of the parts both players
+// use, written into the app's page and the family page as each loads (the
+// __PLAYER__ line at the top of each page's script). It knows nothing about
+// either page: no feeds, no podcasts, no books list, no family shelf, and it
+// calls no API. Each page hands it what it needs and keeps its own place
+// syncing (the app's books.position, the family's shelf).
+const PLAYER_JS = String.raw`var RP = (function () {
+	function get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+	function put(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+	function clock(sec) {
+		sec = Math.max(0, Math.floor(sec || 0));
+		var hh = Math.floor(sec / 3600), mm = Math.floor(sec / 60) % 60, ss = sec % 60;
+		return (hh ? hh + ":" + (mm < 10 ? "0" : "") : "") + mm + ":" + (ss < 10 ? "0" : "") + ss;
+	}
+
+	// Speeds: the same list in both players. A speed kept from before that
+	// isn't on it (the family's old 1.25) becomes the nearest one.
+	var SPEEDS = [0.8, 1, 1.2, 1.5, 1.75, 2];
+	function speedOf(r) {
+		r = Number(r) || 1;
+		return SPEEDS.reduce(function (best, s) { return Math.abs(s - r) < Math.abs(best - r) ? s : best; }, 1);
+	}
+	function nextSpeed(r) { return SPEEDS[(SPEEDS.indexOf(speedOf(r)) + 1) % SPEEDS.length]; }
+
+	// Smart rewind: play after a pause backs up a little, more the longer it
+	// was paused (none under a minute, 10 seconds up to 10 minutes, 20 up to
+	// an hour, 30 after that), so the sentence that was cut off is heard again.
+	function rewindFor(away) { return away < 60e3 ? 0 : away < 600e3 ? 10 : away < 3600e3 ? 20 : 30; }
+
+	// A book's files and chapters laid end to end: a place in the whole book
+	// -> the file it's in and the time in it, the chapter at a place
+	// ({i, start, end}, the whole book with no chapters), and where previous
+	// and next chapter go.
+	function timeline(files, chapters, total) {
+		var starts = [], sum = 0;
+		files = files || [];
+		files.forEach(function (f) { starts.push(sum); sum += f.duration || 0; });
+		var tl = { files: files, starts: starts, chapters: chapters || [], total: total || sum };
+		tl.fileAt = function (t) {
+			var n = 0;
+			while (n + 1 < files.length && starts[n + 1] <= t) n++;
+			return { n: n, t: t - (starts[n] || 0) };
+		};
+		tl.chapterAt = function (t) {
+			var cs = tl.chapters, i = -1;
+			cs.forEach(function (c, n) { if (c.start <= t + 0.5) i = n; });
+			if (i < 0) return { i: -1, start: 0, end: tl.total };
+			return { i: i, start: cs[i].start, end: cs[i + 1] ? cs[i + 1].start : tl.total };
+		};
+		tl.title = function (i) { var c = tl.chapters[i]; return c ? c.title || "Chapter " + (i + 1) : ""; };
+		// Previous: back to this chapter's start, or the one before when it's
+		// only just begun. Next: the next chapter's start (null at the last).
+		tl.stepTo = function (t, by) {
+			var ch = tl.chapterAt(t), cs = tl.chapters;
+			if (by < 0) return t - ch.start > 3 || ch.i <= 0 ? ch.start : cs[ch.i - 1].start;
+			return cs[ch.i + 1] ? cs[ch.i + 1].start : null;
+		};
+		return tl;
+	}
+
+	// Voice boost: voices brought forward and quiet speech lifted, through
+	// the Web Audio API. A cut below 90 Hz, a lift around 3 kHz where speech
+	// is clearest, a compressor that evens out loud and soft, the level made
+	// up again, and a limiter so it can't clip. "Voice +" is a little,
+	// "Voice ++" more. Kept on this device. Audio only goes through Web Audio
+	// once it plays with boost on (or whatever else the page wants it for);
+	// turned off, it's passed straight through. An audio context starts only
+	// from a tap, so each page starts it with the first tap on its player.
+	var LEVELS = [null, { eq: 4, thr: -24, ratio: 3, gain: 1.25 }, { eq: 6, thr: -30, ratio: 4, gain: 1.6 }];
+	var voice = { level: 0, ctx: null, chain: null, wired: [], key: null,
+		wanted: function () { return voice.level > 0; }, allowed: function () { return true; }, tap: null };
+	// o.key: where the level is kept. o.wanted(): Web Audio is wanted (boost
+	// on, or the app's skip silence). o.allowed(audio): this file can go
+	// through (not one from another site). o.tap(source): also connect it on
+	// to something else (the app's silence listener).
+	function voiceInit(o) {
+		voice.key = o.key;
+		voice.level = Number(get(o.key)) || 0;
+		if (!LEVELS[voice.level]) voice.level = 0;
+		if (o.wanted) voice.wanted = o.wanted;
+		if (o.allowed) voice.allowed = o.allowed;
+		if (o.tap) voice.tap = o.tap;
+		// iOS: the audiobook is media to play, not background sound, from the
+		// start, so a play from the lock screen or Bluetooth is heard.
+		try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) {}
+	}
+	function voiceCtx() {
+		var AC = window.AudioContext || window.webkitAudioContext;
+		if (!voice.ctx && AC) {
+			try { voice.ctx = new AC(); } catch (e) { return null; }
+			try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) {}
+			var c = voice.ctx, n = voice.chain = {
+				hp: c.createBiquadFilter(), eq: c.createBiquadFilter(), comp: c.createDynamicsCompressor(),
+				gain: c.createGain(), lim: c.createDynamicsCompressor(),
+			};
+			n.hp.type = "highpass";
+			n.hp.frequency.value = 90;
+			n.eq.type = "peaking";
+			n.eq.frequency.value = 3000;
+			n.eq.Q.value = 0.9;
+			n.comp.knee.value = 10;
+			n.comp.attack.value = 0.005;
+			n.comp.release.value = 0.25;
+			n.lim.threshold.value = -2;
+			n.lim.knee.value = 0;
+			n.lim.ratio.value = 20;
+			n.lim.attack.value = 0.001;
+			n.lim.release.value = 0.1;
+			n.hp.connect(n.eq);
+			n.eq.connect(n.comp);
+			n.comp.connect(n.gain);
+			n.gain.connect(n.lim);
+			n.lim.connect(c.destination);
+		}
+		if (voice.ctx && voice.ctx.state !== "running") voice.ctx.resume().catch(function () {});
+		return voice.ctx;
+	}
+	// Everything wired so far, through the chain at this level or straight out.
+	function voiceRoute() {
+		if (!voice.ctx) return;
+		var v = LEVELS[voice.level], n = voice.chain;
+		if (v) {
+			n.eq.gain.value = v.eq;
+			n.comp.threshold.value = v.thr;
+			n.comp.ratio.value = v.ratio;
+			n.gain.gain.value = v.gain;
+		}
+		voice.wired.forEach(function (s) {
+			s.disconnect();
+			s.connect(v ? n.hp : voice.ctx.destination);
+			if (voice.tap) voice.tap(s);
+		});
+	}
+	// On play: audio not wired yet goes through, if it's wanted, allowed and
+	// the context is running (it isn't before a tap, and then it plays as it is).
+	function voiceWire(audio) {
+		if (voice.ctx && voice.ctx.state !== "running") voice.ctx.resume().catch(function () {});
+		if (!voice.wanted() || audio.voiceSrc || !voice.ctx || voice.ctx.state !== "running" || !voice.allowed(audio)) return;
+		try { audio.voiceSrc = voice.ctx.createMediaElementSource(audio); } catch (e) { return; }
+		voice.wired.push(audio.voiceSrc);
+		voiceRoute();
+	}
+	function voiceUnwire(audio) {
+		if (!audio.voiceSrc) return;
+		audio.voiceSrc.disconnect();
+		voice.wired = voice.wired.filter(function (s) { return s !== audio.voiceSrc; });
+	}
+	// The Voice button: off, a little, more, and round again. before(): run
+	// once the context is going, before the audio is wired.
+	function voiceNext(audio, before) {
+		voice.level = (voice.level + 1) % LEVELS.length;
+		put(voice.key, String(voice.level));
+		var c = voice.level ? voiceCtx() : voice.ctx;
+		if (!c) return;
+		c.resume().then(function () {
+			if (before) before();
+			if (audio && !audio.paused) voiceWire(audio);
+			voiceRoute();
+		}, function () {});
+	}
+	function voicePaint(b) {
+		b.textContent = ["Voice", "Voice +", "Voice ++"][voice.level];
+		b.setAttribute("aria-label", "Voice boost: " + ["off", "a little", "more"][voice.level]);
+		b.classList.toggle("on", voice.level > 0);
+	}
+
+	// The sleep timer: pause after some minutes of listening (the last 10
+	// seconds fade out where the browser lets a page set the volume), or at
+	// the end of the chapter playing (the page works out where that is).
+	// Minutes count only while it plays. o.audio(): the audio element.
+	// o.soft(): soft paused (counts as paused). o.paint(): show what's set.
+	// o.fired(): after it paused.
+	function sleepTimer(o) {
+		var s = { left: null, end: null, last: 0, timer: null };
+		var tick = function () {
+			var a = o.audio(), now = Date.now();
+			if (!a.paused && !(o.soft && o.soft())) s.left -= (now - s.last) / 1000;
+			s.last = now;
+			if (s.left <= 0) return s.fire();
+			a.volume = Math.max(0, Math.min(1, s.left / 10));
+			o.paint();
+		};
+		// v: minutes ("15", "30", ...), "chapter" (with endAt, where it ends), or "off".
+		s.set = function (v, endAt) {
+			clearInterval(s.timer);
+			s.left = s.end = s.timer = null;
+			o.audio().volume = 1;
+			if (v === "chapter") s.end = endAt;
+			else if (v !== "off" && v != null) {
+				s.left = Number(v) * 60;
+				s.last = Date.now();
+				s.timer = setInterval(tick, 1000);
+			}
+			o.paint();
+		};
+		s.fire = function () {
+			o.audio().pause();
+			s.set("off");
+			if (o.fired) o.fired();
+		};
+		s.on = function () { return s.left != null || s.end != null; };
+		// What a Sleep button says, e.g. "Sleep · 12:30" or "Sleep · end of chapter".
+		s.label = function (endWord) { return s.left != null ? "Sleep · " + clock(Math.ceil(s.left)) : s.end != null ? "Sleep · end of " + endWord : "Sleep"; };
+		return s;
+	}
+	// The choices under a Sleep button. cls: the buttons' class on this page.
+	function sleepOptions(endLabel, cls) {
+		var box = document.createElement("div");
+		box.className = "lpsleep";
+		box.setAttribute("role", "group");
+		box.setAttribute("aria-label", "Sleep timer");
+		box.hidden = true;
+		[["15", "15 min"], ["30", "30 min"], ["45", "45 min"], ["60", "1 h"], ["chapter", endLabel], ["off", "Off"]].forEach(function (o) {
+			var b = document.createElement("button");
+			b.className = cls || "small";
+			b.type = "button";
+			b.textContent = o[1];
+			b.dataset.sleep = o[0];
+			box.append(b);
+		});
+		return box;
+	}
+	// A Sleep button opens its choices; picking one calls pick(value) and closes them.
+	function sleepPicker(btn, opts, pick) {
+		btn.setAttribute("aria-expanded", "false");
+		btn.addEventListener("click", function () {
+			var open = opts.hidden;
+			opts.hidden = !open;
+			btn.setAttribute("aria-expanded", String(open));
+		});
+		opts.addEventListener("click", function (e) {
+			var b = e.target.closest("button");
+			if (!b || !b.dataset.sleep) return;
+			pick(b.dataset.sleep);
+			opts.hidden = true;
+			btn.setAttribute("aria-expanded", "false");
+		});
+	}
+
+	// The lock screen and Control Center. A cover as a data: URL, since the
+	// phone fetches artwork by itself (without the page's sign-in) and a
+	// blob: URL isn't always shown, with its real size so the phone can show
+	// it large. res: the cover's fetch response. -> artwork, or null.
+	async function artwork(res) {
+		if (!res || !res.ok) return null;
+		var blob = await res.blob(), type = blob.type || "image/jpeg";
+		var src = await new Promise(function (ok, no) {
+			var fr = new FileReader();
+			fr.onload = function () { ok(fr.result); };
+			fr.onerror = no;
+			fr.readAsDataURL(blob);
+		});
+		var img = new Image();
+		img.src = src;
+		await img.decode();
+		return { src: src, sizes: img.naturalWidth + "x" + img.naturalHeight, type: type };
+	}
+	// The place in the whole book (not in the file playing).
+	function position(total, t, rate) {
+		var ms = navigator.mediaSession;
+		if (!ms || !ms.setPositionState || !total) return;
+		try { ms.setPositionState({ duration: total, position: Math.min(total, Math.max(0, t)), playbackRate: rate || 1 }); } catch (e) {}
+	}
+
+	return {
+		SPEEDS: SPEEDS, speedOf: speedOf, nextSpeed: nextSpeed, rewindFor: rewindFor, timeline: timeline, clock: clock,
+		voice: voice, voiceInit: voiceInit, voiceCtx: voiceCtx, voiceRoute: voiceRoute, voiceWire: voiceWire,
+		voiceUnwire: voiceUnwire, voiceNext: voiceNext, voicePaint: voicePaint,
+		sleepTimer: sleepTimer, sleepOptions: sleepOptions, sleepPicker: sleepPicker,
+		artwork: artwork, position: position,
+	};
+})();`;
 
 // The family page: a separate small page, so none of the app's code or data
 // reaches family. It signs in from the invite link, then shows the books as
@@ -8003,7 +8276,7 @@ function familyPage(env) {
 	].join("; ");
 	const siteKey = turnstileOn(env) ? env.TURNSTILE_SITE_KEY.replace(/[^\w-]/g, "") : "";
 	const html = FAMILY_PAGE.replaceAll("__NONCE__", nonce).replaceAll("__ICON__", FAMILY_ICON_URI).replaceAll("__TURNSTILE__", siteKey)
-		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL);
+		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS);
 	return new Response(html, {
 		headers: {
 			"Content-Type": "text/html; charset=utf-8",
@@ -8665,6 +8938,7 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	</div>
 </div>
 <script nonce="__NONCE__">
+__PLAYER__
 var $ = function (id) { return document.getElementById(id); };
 // A panel's text box above the keyboard. An iPhone's keyboard covers the
 // bottom of the screen without making the page any shorter, so a panel
@@ -10366,127 +10640,35 @@ function previewEnd(b, text) {
 // at the bottom (nowPlaying), until the bar's × or another book plays. Its
 // audio element lives outside the page (in #lbAudio), since one taken out
 // of the document stops.
-var SPEEDS = [1, 1.25, 1.5, 1.75, 2];
 var SVG_PREV = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h2.2v14H6zM19 5v14L9.5 12z"/></svg>';
 var SVG_NEXT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.8 5H18v14h-2.2zM5 5v14l9.5-7z"/></svg>';
 var SVG_PLAY = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>';
 var SVG_PAUSE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>';
-// Voice boost (the Voice button under the player): voices brought forward
-// and quiet speech lifted, through the Web Audio API. A cut below 90 Hz,
-// a lift around 3 kHz where speech is clearest, a compressor that evens out
-// loud and soft, the level made up again, and a limiter so it can't clip.
-// "Voice +" is a little, "Voice ++" more. Kept on this device. A book only
-// goes through Web Audio once it plays with boost on; turned off, it's
-// passed straight through. An audio context starts only from a tap, so it
-// starts with the first tap on a player (not anywhere on the page, since a
-// running one can stop music playing in another app).
-var VOICE_LEVELS = [null, { eq: 4, thr: -24, ratio: 3, gain: 1.25 }, { eq: 6, thr: -30, ratio: 4, gain: 1.6 }];
-var voice = { level: Number(read("voiceBoost")) || 0, ctx: null, chain: null, wired: [] };
-if (!VOICE_LEVELS[voice.level]) voice.level = 0;
-// iOS: the audiobook is media to play, not background sound, from the start,
-// so a play from the lock screen or Bluetooth is heard and not just run silently.
-try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) {}
-function voiceCtx() {
-	var AC = window.AudioContext || window.webkitAudioContext;
-	if (!voice.ctx && AC) {
-		try { voice.ctx = new AC(); } catch (e) { return null; }
-		// iOS: play as media, past the silent switch, as the audio element would.
-		try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) {}
-		var c = voice.ctx, n = voice.chain = {
-			hp: c.createBiquadFilter(), eq: c.createBiquadFilter(), comp: c.createDynamicsCompressor(),
-			gain: c.createGain(), lim: c.createDynamicsCompressor(),
-		};
-		n.hp.type = "highpass";
-		n.hp.frequency.value = 90;
-		n.eq.type = "peaking";
-		n.eq.frequency.value = 3000;
-		n.eq.Q.value = 0.9;
-		n.comp.knee.value = 10;
-		n.comp.attack.value = 0.005;
-		n.comp.release.value = 0.25;
-		n.lim.threshold.value = -2;
-		n.lim.knee.value = 0;
-		n.lim.ratio.value = 20;
-		n.lim.attack.value = 0.001;
-		n.lim.release.value = 0.1;
-		n.hp.connect(n.eq);
-		n.eq.connect(n.comp);
-		n.comp.connect(n.gain);
-		n.gain.connect(n.lim);
-		n.lim.connect(c.destination);
-	}
-	if (voice.ctx && voice.ctx.state !== "running") voice.ctx.resume().catch(function () {});
-	return voice.ctx;
-}
-// Every book wired so far, through the chain at this level or straight out.
-function voiceRoute() {
-	if (!voice.ctx) return;
-	var v = VOICE_LEVELS[voice.level], n = voice.chain;
-	if (v) {
-		n.eq.gain.value = v.eq;
-		n.comp.threshold.value = v.thr;
-		n.comp.ratio.value = v.ratio;
-		n.gain.gain.value = v.gain;
-	}
-	voice.wired.forEach(function (s) {
-		s.disconnect();
-		s.connect(v ? n.hp : voice.ctx.destination);
-	});
-}
-// On play: a book not wired yet goes through, if boost is on and the context
-// is running (it isn't before a tap, and then the book plays as it is).
-function voiceWire(audio) {
-	if (voice.ctx && voice.ctx.state !== "running") voice.ctx.resume().catch(function () {});
-	if (!voice.level || audio.voiceSrc || !voice.ctx || voice.ctx.state !== "running") return;
-	try { audio.voiceSrc = voice.ctx.createMediaElementSource(audio); } catch (e) { return; }
-	voice.wired.push(audio.voiceSrc);
-	voiceRoute();
-}
-function voiceUnwire(audio) {
-	if (!audio.voiceSrc) return;
-	audio.voiceSrc.disconnect();
-	voice.wired = voice.wired.filter(function (s) { return s !== audio.voiceSrc; });
-}
-// The Voice button: off, a little, more, and round again.
-function voiceNext(audio) {
-	voice.level = (voice.level + 1) % VOICE_LEVELS.length;
-	store("voiceBoost", String(voice.level));
-	var c = voice.level ? voiceCtx() : voice.ctx;
-	if (!c) return;
-	c.resume().then(function () {
-		if (!audio.paused) voiceWire(audio);
-		voiceRoute();
-	}, function () {});
-}
-function voiceLabel() { return ["Voice", "Voice +", "Voice ++"][voice.level]; }
+// Voice boost (the Voice button under the player) is the shared player's
+// (RP, at the top of this script): kept on this device. An audio context
+// starts only from a tap, so it starts with the first tap on a player (not
+// anywhere on the page, since a running one can stop music in another app).
+RP.voiceInit({ key: "voiceBoost" });
 document.addEventListener("click", function (e) {
-	if (voice.level && e.target.closest && e.target.closest(".lplay, #lbar")) voiceCtx();
+	if (RP.voice.level && e.target.closest && e.target.closest(".lplay, #lbar")) RP.voiceCtx();
 }, true);
-// Smart rewind: play after a pause backs up a little, more the longer it
-// was paused (none under a minute, 10 seconds up to 10 minutes, 20 up to an
-// hour, 30 after that), so the sentence that was cut off is heard again.
-// The pause is kept on the device, so it counts across a reload; and only
-// when the place is still where it paused (not after a jump to a chapter).
-function rewindFor(away) { return away < 60e3 ? 0 : away < 600e3 ? 10 : away < 3600e3 ? 20 : 30; }
+// Smart rewind (RP.rewindFor): the pause is kept on the device, so it
+// counts across a reload; and only when the place is still where it paused
+// (not after a jump to a chapter).
 function previewAudio(sess, b, d) {
 	$("pvNote").textContent = [b.narrator ? "Read by " + b.narrator : "", hours(d.duration || b.duration)].filter(Boolean).join(" · ");
 	var files = d.files || [], starts = [], total = 0;
 	files.forEach(function (f) { starts.push(total); total += f.duration || 0; });
 	var audio = h("audio"), cur = -1, pending = null, saved = 0;
-	var rate = parseFloat(read("listenRate")) || 1, part = h("p", "pfile muted");
+	var rate = RP.speedOf(read("listenRate")), part = h("p", "pfile muted");
 	var eng = { id: b.id, b: b, audio: audio, alive: true, note: $("pvNote").textContent, total: total };
 	var onPage = function () { return !!pv && pv.id === b.id && eng.alive; };
 	$("lbAudio").append(audio);
-	if (SPEEDS.indexOf(rate) < 0) rate = 1;
 	audio.preload = "metadata";
 	var chapters = (d.chapters || []).length > 1 ? d.chapters : [];
-	// The chapter at t: {i, start, end} (the whole book when it has no chapters).
-	var chapterAt = function (t) {
-		var i = -1;
-		chapters.forEach(function (c, n) { if (c.start <= t + 0.5) i = n; });
-		if (i < 0) return { i: -1, start: 0, end: total };
-		return { i: i, start: chapters[i].start, end: chapters[i + 1] ? chapters[i + 1].start : total };
-	};
+	// The files and chapters end to end (RP.timeline): the chapter at t is
+	// {i, start, end}, the whole book when it has no chapters.
+	var tl = RP.timeline(files, chapters, total), chapterAt = tl.chapterAt;
 	var soft = null;
 	var now = function () { return soft ? soft.t : cur < 0 ? 0 : starts[cur] + (audio.currentTime || 0); };
 	var load = function (n, at, play) {
@@ -10505,8 +10687,7 @@ function previewAudio(sess, b, d) {
 		if (soft) { soft.t = t; render(t); keep(); position(t); return; }
 		// An end-of-chapter sleep timer follows to the chapter landed in.
 		if (sl.end != null) sl.end = chapterAt(t).end;
-		var n = 0;
-		while (n + 1 < files.length && starts[n + 1] <= t) n++;
+		var n = tl.fileAt(t).n;
 		if (n !== cur) load(n, t - starts[n], play);
 		else {
 			audio.currentTime = t - starts[n];
@@ -10541,7 +10722,7 @@ function previewAudio(sess, b, d) {
 		try { p = JSON.parse(read(pauseKey) || "null"); } catch (e) {}
 		store(pauseKey, "");
 		if (!p || !p.at) return;
-		var by = rewindFor(Date.now() - p.at), t = placeNow();
+		var by = RP.rewindFor(Date.now() - p.at), t = placeNow();
 		if (!by || Math.abs(t - p.pos) > 3) return;
 		// Still loading the file: it starts back there instead.
 		if (pending != null && pending >= by) pending -= by;
@@ -10550,7 +10731,7 @@ function previewAudio(sess, b, d) {
 	// Tell the phone it's playing or paused, so the lock screen and Bluetooth
 	// play/pause follow the player instead of guessing.
 	var msState = function (s) { if (ms && nowPlaying === eng) try { ms.playbackState = s; } catch (e) {} };
-	audio.addEventListener("play", function () { ttsStop(); rewind(); voiceWire(audio); playing(); msState("playing"); showPlaying(); position(now()); paintBar(); });
+	audio.addEventListener("play", function () { ttsStop(); rewind(); RP.voiceWire(audio); playing(); msState("playing"); showPlaying(); position(now()); paintBar(); });
 	var pausedAt = null;
 	audio.addEventListener("pause", function () {
 		if (!audio.ended && cur >= 0) store(pauseKey, JSON.stringify({ at: pausedAt || Date.now(), pos: placeNow() }));
@@ -10577,7 +10758,7 @@ function previewAudio(sess, b, d) {
 		clearTimeout(sp.timer);
 		audio.muted = false;
 		if (play) {
-			seek(Math.max(0, sp.t - rewindFor(Date.now() - sp.at)), true);
+			seek(Math.max(0, sp.t - RP.rewindFor(Date.now() - sp.at)), true);
 			msState("playing");
 		} else {
 			pausedAt = sp.at;
@@ -10650,9 +10831,8 @@ function previewAudio(sess, b, d) {
 	// Previous: back to this chapter's start, or the one before when it's only
 	// just begun. Next: the next chapter's start.
 	var step = function (by) {
-		var t = now(), ch = chapterAt(t);
-		if (by < 0) seek(t - ch.start > 3 || ch.i <= 0 ? ch.start : chapters[ch.i - 1].start, !audio.paused);
-		else if (chapters[ch.i + 1]) seek(chapters[ch.i + 1].start, !audio.paused);
+		var to = tl.stepTo(now(), by);
+		if (to != null) seek(to, !audio.paused);
 	};
 	var skip = function (by) { seek(now() + by, !audio.paused); };
 	var playBtn = btn("pplay", SVG_PLAY, "Play", function () {
@@ -10697,24 +10877,15 @@ function previewAudio(sess, b, d) {
 	});
 
 	var rateBtn = btn("small", rate + "×", "Playback speed", function () {
-		rate = SPEEDS[(SPEEDS.indexOf(rate) + 1) % SPEEDS.length] || 1;
+		rate = RP.nextSpeed(rate);
 		audio.defaultPlaybackRate = audio.playbackRate = rate;
 		store("listenRate", String(rate));
 		rateBtn.textContent = rate + "×";
 		position(now());
 	});
-	var sleepBtn = btn("small sleepbtn", "Sleep", null, function () {
-		var open = sleepOpts.hidden;
-		sleepOpts.hidden = !open;
-		sleepBtn.setAttribute("aria-expanded", String(open));
-	});
-	sleepBtn.setAttribute("aria-expanded", "false");
-	var voiceBtn = btn("small voicebtn", "", null, function () { voiceNext(audio); paintVoice(); });
-	var paintVoice = function () {
-		voiceBtn.textContent = voiceLabel();
-		voiceBtn.setAttribute("aria-label", "Voice boost: " + ["off", "a little", "more"][voice.level]);
-		voiceBtn.classList.toggle("on", voice.level > 0);
-	};
+	var sleepBtn = btn("small sleepbtn", "Sleep", null, function () {});
+	var voiceBtn = btn("small voicebtn", "", null, function () { RP.voiceNext(audio); paintVoice(); });
+	var paintVoice = function () { RP.voicePaint(voiceBtn); };
 	paintVoice();
 	// Bookmarks and clips, kept on this device like the place: Bookmark marks
 	// the place playing at once, the list under the player plays from one,
@@ -10856,17 +11027,8 @@ function previewAudio(sess, b, d) {
 		tabBtns[o[0]] = b;
 		tabs.append(b);
 	});
-	var sleepOpts = h("div", "lpsleep");
-	sleepOpts.setAttribute("role", "group");
-	sleepOpts.setAttribute("aria-label", "Sleep timer");
-	sleepOpts.hidden = true;
-	[["15", "15 min"], ["30", "30 min"], ["45", "45 min"], ["60", "1 h"], ["chapter", chapters.length ? "End of chapter" : "End of book"], ["off", "Off"]].forEach(function (o) {
-		sleepOpts.append(btn("small", o[1], null, function () {
-			setSleep(o[0]);
-			sleepOpts.hidden = true;
-			sleepBtn.setAttribute("aria-expanded", "false");
-		}));
-	});
+	var sleepOpts = RP.sleepOptions(chapters.length ? "End of chapter" : "End of book", "small");
+	RP.sleepPicker(sleepBtn, sleepOpts, function (v) { setSleep(v); });
 
 	var cov = h("div", "lpcov"), main = h("div", "lpmain"), box = h("div", "lplay");
 	cov.append(fillCover(h("div", "cover"), b));
@@ -10945,47 +11107,25 @@ function previewAudio(sess, b, d) {
 		}
 	};
 
-	// The sleep timer: pause after some minutes of listening (the last 10
-	// seconds fade out where the browser lets a page set the volume), or at
-	// the end of the chapter playing. Minutes count only while it plays.
-	var sl = { left: null, end: null, last: 0, timer: null };
-	var setSleep = function (v) {
-		clearInterval(sl.timer);
-		sl.left = sl.end = sl.timer = null;
-		audio.volume = 1;
-		if (v === "chapter") sl.end = chapterAt(now()).end;
-		else if (v !== "off" && v != null) {
-			sl.left = Number(v) * 60;
-			sl.last = Date.now();
-			sl.timer = setInterval(tick, 1000);
-		}
-		paintSleep();
-	};
-	var tick = function () {
-		var t = Date.now();
-		if (!audio.paused && !soft) sl.left -= (t - sl.last) / 1000;
-		sl.last = t;
-		if (sl.left <= 0) return sleepNow();
-		audio.volume = Math.max(0, Math.min(1, sl.left / 10));
-		paintSleep();
-	};
-	var sleepNow = function () {
-		audio.pause();
-		setSleep("off");
-		sleepBtn.textContent = "Sleep · paused";
-	};
+	// The sleep timer (RP.sleepTimer): some minutes of listening, or the end
+	// of the chapter playing (the end of the book, with no chapters).
+	var sl = RP.sleepTimer({
+		audio: function () { return audio; },
+		soft: function () { return !!soft; },
+		paint: function () { paintSleep(); },
+		fired: function () { sleepBtn.textContent = "Sleep · paused"; },
+	});
+	var setSleep = function (v) { sl.set(v, v === "chapter" ? chapterAt(now()).end : null); };
+	var sleepNow = sl.fire;
 	var paintSleep = function () {
-		sleepBtn.textContent = sl.left != null ? "Sleep · " + clock(Math.ceil(sl.left)) : sl.end != null ? "Sleep · end of " + (chapters.length ? "chapter" : "book") : "Sleep";
-		sleepBtn.classList.toggle("on", sl.left != null || sl.end != null);
+		sleepBtn.textContent = sl.label(chapters.length ? "chapter" : "book");
+		sleepBtn.classList.toggle("on", sl.on());
 	};
 
 	// The lock screen and Control Center: the title, the cover, and the
 	// place in the whole book (not in the file playing).
 	var ms = "mediaSession" in navigator ? navigator.mediaSession : null;
-	var position = function (t) {
-		if (!ms || !ms.setPositionState || !total) return;
-		try { ms.setPositionState({ duration: total, position: Math.min(total, Math.max(0, t)), playbackRate: rate }); } catch (e) {}
-	};
+	var position = function (t) { if (ms) RP.position(total, t, rate); };
 	var handlers = eng.handlers = {
 		play: function () { if (soft) softEnd(true); else audio.play().catch(function () {}); },
 		pause: function () { if (soft) softResume(); else if (document.visibilityState === "hidden" && !audio.paused) softStart(); else audio.pause(); },
@@ -11005,13 +11145,10 @@ function previewAudio(sess, b, d) {
 		var setMeta = function (art) { try { ms.metadata = new MediaMetadata(art ? Object.assign({}, meta, { artwork: [art] }) : meta); } catch (e) {} };
 		setMeta(null);
 		Object.keys(handlers).forEach(function (k) { try { ms.setActionHandler(k, handlers[k]); } catch (e) {} });
-		// The cover as a data: URL: the phone fetches artwork by itself, and a blob: URL isn't always shown.
+		// The cover as a data: URL (RP.artwork).
 		var src = b.cover === "none" ? null : "/api/family/books/" + b.id + "/cover";
-		if (src) fetch(src).then(function (res) { return res.ok ? res.blob() : null; }).then(function (blob) {
-			if (!blob || nowPlaying !== eng) return;
-			var fr = new FileReader();
-			fr.onload = function () { if (nowPlaying === eng) setMeta({ src: fr.result, sizes: "600x600", type: blob.type || "image/jpeg" }); };
-			fr.readAsDataURL(blob);
+		if (src) fetch(src).then(RP.artwork).then(function (art) {
+			if (art && nowPlaying === eng) setMeta(art);
 		}).catch(function () {});
 	};
 
@@ -11050,7 +11187,7 @@ function previewAudio(sess, b, d) {
 		eng.alive = false;
 		if (dlg && dlg.open) dlg.close();
 		audio.pause();
-		voiceUnwire(audio);
+		RP.voiceUnwire(audio);
 		audio.removeAttribute("src");
 		audio.load();
 		audio.remove();
@@ -11067,7 +11204,7 @@ function previewAudio(sess, b, d) {
 	eng.paused = function () { return audio.paused || !!soft; };
 	eng.toggle = function () { if (soft) softEnd(true); else if (audio.paused) audio.play().catch(function () {}); else audio.pause(); };
 	eng.skip = skip;
-	eng.label = function (t) { var c = chapters[chapterAt(t).i]; return c ? c.title || "Chapter " + (chapterAt(t).i + 1) : ""; };
+	eng.label = function (t) { return tl.title(chapterAt(t).i); };
 	eng.chapter = chapterAt;
 	eng.step = step;
 	eng.chapters = function () { return chapters.length; };
@@ -13123,6 +13260,7 @@ const PAGE = String.raw`<!doctype html>
 </div>
 
 <script nonce="__NONCE__">
+__PLAYER__
 var $ = function (id) { return document.getElementById(id); };
 // A panel's text box above the keyboard. An iPhone's keyboard covers the
 // bottom of the screen without making the page any shorter, so a panel
@@ -16881,7 +17019,7 @@ async function episodeSrc(ep, bar) {
 		try { var u = await adCopyUrl(ep.id); epSrcCopy = true; return u; } catch (e) {}
 	}
 	// The player bar's through /media once it goes through Web Audio, or will (voice boost).
-	if (bar && (webAudioWanted() || voice.src)) {
+	if (bar && (webAudioWanted() || voiceSrc())) {
 		try { return await voiceMedia(ep.media_url); } catch (e) {}
 	}
 	// An https page can't play from http (the browser would upgrade it anyway).
@@ -17004,12 +17142,18 @@ async function removeDownload(id, quiet) {
 // Web Audio hears only files from this site, so once the player goes
 // through it, a podcast streamed from its own site comes through /media
 // instead (signed like /listen/), or it would play silent.
-var VOICE_LEVELS = [null, { eq: 4, thr: -24, ratio: 3, gain: 1.25 }, { eq: 6, thr: -30, ratio: 4, gain: 1.6 }];
-var voice = { level: Number(read("readerVoice")) || 0, ctx: null, chain: null, src: null, media: {} };
-// iOS: the audiobook is media to play, not background sound, from the start,
-// so a play from the lock screen or Bluetooth is heard and not just run silently.
-try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) {}
-if (!VOICE_LEVELS[voice.level]) voice.level = 0;
+// The chain itself is the shared player's (RP, at the top of this script),
+// the same one the family library's player uses. Here it also carries skip
+// silence's listener, and only takes this site's files.
+RP.voiceInit({
+	key: "readerVoice",
+	wanted: function () { return webAudioWanted(); },
+	allowed: function (audio) { return !voiceForeign(audio); },
+	tap: function (src) { if (silence.an) src.connect(silence.an); },
+});
+var voice = RP.voice, voiceMediaCache = {};
+// The player once it goes through Web Audio (it never comes back out).
+function voiceSrc() { return $("pAudio").voiceSrc || null; }
 // Skip silence (podcasts, on the player page): the episode also goes through
 // Web Audio, the same way as voice boost (and through /media when it streams
 // from its own site), to an analyser. When it's been quiet for a third of a
@@ -17021,7 +17165,7 @@ var silence = { on: read("readerSkipSilence") === "1", an: null, buf: null, time
 function webAudioWanted() { return voice.level > 0 || silence.on; }
 function silenceWanted() { return silence.on && !!player.ep && !player.ep.book; }
 function silenceSetup() {
-	var c = voiceCtx();
+	var c = RP.voiceCtx();
 	if (!c) return;
 	if (!silence.an) {
 		silence.an = c.createAnalyser();
@@ -17033,14 +17177,14 @@ function silenceSetup() {
 		silence.an.connect(mute);
 		mute.connect(c.destination);
 	}
-	if (voice.src) voiceRoute();
+	if (voiceSrc()) RP.voiceRoute();
 	clearInterval(silence.timer);
 	silence.timer = setInterval(silenceTick, 100);
 }
 function silenceTick() {
 	var audio = $("pAudio"), now = performance.now(), dt = silence.last ? (now - silence.last) / 1000 : 0;
 	silence.last = now;
-	if (!silenceWanted() || !voice.src || !silence.an || audio.paused || document.visibilityState !== "visible") { silence.quietSince = 0; return silenceFast(false); }
+	if (!silenceWanted() || !voiceSrc() || !silence.an || audio.paused || document.visibilityState !== "visible") { silence.quietSince = 0; return silenceFast(false); }
 	if (silence.fast) silence.saved += dt * (audio.playbackRate / player.rate - 1);
 	silence.an.getFloatTimeDomainData(silence.buf);
 	var sum = 0;
@@ -17065,11 +17209,11 @@ function silenceToggle() {
 	store("readerSkipSilence", silence.on ? "1" : null);
 	paintSilence();
 	if (!silence.on) { clearInterval(silence.timer); silence.quietSince = 0; silenceFast(false); return; }
-	var c = voiceCtx();
+	var c = RP.voiceCtx();
 	if (!c) { toast("This browser can't skip silence."); return; }
 	c.resume().then(function () {
 		voiceSwap().catch(function () {});
-		if (!audio.paused) voiceWire(audio);
+		if (!audio.paused) RP.voiceWire(audio);
 		silenceSetup();
 	}, function () {});
 }
@@ -17081,71 +17225,16 @@ function paintSilence() {
 	b.setAttribute("aria-pressed", String(silence.on));
 	b.classList.toggle("on", silence.on);
 }
-function voiceCtx() {
-	var AC = window.AudioContext || window.webkitAudioContext;
-	if (!voice.ctx && AC) {
-		try { voice.ctx = new AC(); } catch (e) { return null; }
-		// iOS: play as media, past the silent switch, as the audio element would.
-		try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) {}
-		var c = voice.ctx, n = voice.chain = {
-			hp: c.createBiquadFilter(), eq: c.createBiquadFilter(), comp: c.createDynamicsCompressor(),
-			gain: c.createGain(), lim: c.createDynamicsCompressor(),
-		};
-		n.hp.type = "highpass";
-		n.hp.frequency.value = 90;
-		n.eq.type = "peaking";
-		n.eq.frequency.value = 3000;
-		n.eq.Q.value = 0.9;
-		n.comp.knee.value = 10;
-		n.comp.attack.value = 0.005;
-		n.comp.release.value = 0.25;
-		n.lim.threshold.value = -2;
-		n.lim.knee.value = 0;
-		n.lim.ratio.value = 20;
-		n.lim.attack.value = 0.001;
-		n.lim.release.value = 0.1;
-		n.hp.connect(n.eq);
-		n.eq.connect(n.comp);
-		n.comp.connect(n.gain);
-		n.gain.connect(n.lim);
-		n.lim.connect(c.destination);
-	}
-	if (voice.ctx && voice.ctx.state !== "running") voice.ctx.resume().catch(function () {});
-	return voice.ctx;
-}
-// The player, through the chain at this level or straight out.
-function voiceRoute() {
-	if (!voice.src) return;
-	var v = VOICE_LEVELS[voice.level], n = voice.chain;
-	if (v) {
-		n.eq.gain.value = v.eq;
-		n.comp.threshold.value = v.thr;
-		n.comp.ratio.value = v.ratio;
-		n.gain.gain.value = v.gain;
-	}
-	voice.src.disconnect();
-	voice.src.connect(v ? n.hp : voice.ctx.destination);
-	// Skip silence listens alongside, whichever way it goes out.
-	if (silence.an) voice.src.connect(silence.an);
-}
 // Playing a file from another site (a podcast streamed from its own).
 function voiceForeign(audio) {
 	var src = audio.currentSrc || audio.src;
 	try { return !!src && new URL(src, location.href).origin !== location.origin; } catch (e) { return true; }
 }
-// On play: the player goes through, if boost is on, the context is running
-// (it isn't before a tap, and then it plays as it is) and the file is this site's.
-function voiceWire(audio) {
-	if (voice.ctx && voice.ctx.state !== "running") voice.ctx.resume().catch(function () {});
-	if (!webAudioWanted() || voice.src || !voice.ctx || voice.ctx.state !== "running" || voiceForeign(audio)) return;
-	try { voice.src = voice.ctx.createMediaElementSource(audio); } catch (e) { return; }
-	voiceRoute();
-}
 // A podcast episode's /media address (fresh ones near the end of theirs).
 async function voiceMedia(url) {
-	var c = voice.media[url];
+	var c = voiceMediaCache[url];
 	if (c && c.expires - Date.now() > 10 * 60 * 1000) return c.url;
-	c = voice.media[url] = await apiJSON("/api/media/listen?url=" + encodeURIComponent(url));
+	c = voiceMediaCache[url] = await apiJSON("/api/media/listen?url=" + encodeURIComponent(url));
 	return c.url;
 }
 // Boost turned on while a podcast streams from its own site: the same
@@ -17167,42 +17256,28 @@ async function voiceSwap() {
 	if (play) audio.play().catch(playFailed);
 }
 // The Voice buttons: off, a little, more, and round again.
+// Turned on while a podcast streams from its own site, it swaps to /media first.
 function voiceNext() {
-	var audio = $("pAudio");
-	voice.level = (voice.level + 1) % VOICE_LEVELS.length;
-	store("readerVoice", String(voice.level));
+	RP.voiceNext($("pAudio"), function () { if (voice.level) voiceSwap().catch(function () {}); });
 	paintVoice();
-	var c = voice.level ? voiceCtx() : voice.ctx;
-	if (!c) return;
-	c.resume().then(function () {
-		if (voice.level) voiceSwap().catch(function () {});
-		if (!audio.paused) voiceWire(audio);
-		voiceRoute();
-	}, function () {});
 }
-function paintVoice() {
-	document.querySelectorAll(".voicebtn").forEach(function (b) {
-		b.textContent = ["Voice", "Voice +", "Voice ++"][voice.level];
-		b.setAttribute("aria-label", "Voice boost: " + ["off", "a little", "more"][voice.level]);
-		b.classList.toggle("on", voice.level > 0);
-	});
-}
+function paintVoice() { document.querySelectorAll(".voicebtn").forEach(RP.voicePaint); }
 (function () {
 	$("pAudio").addEventListener("play", function () {
-		voiceWire(this);
-		if (silence.on && voice.src) silenceSetup();
+		RP.voiceWire(this);
+		if (silence.on && voiceSrc()) silenceSetup();
 	});
 	["loadstart", "emptied"].forEach(function (k) { $("pAudio").addEventListener(k, function () { silence.fast = false; silence.quietSince = 0; }); });
 	$("lpVoice").addEventListener("click", voiceNext);
 	$("lpSilence").addEventListener("click", silenceToggle);
 	paintVoice();
 	document.addEventListener("click", function (e) {
-		if (webAudioWanted() && e.target.closest && e.target.closest("#listenView, #pbar, #aEpisode, [data-play]")) voiceCtx();
+		if (webAudioWanted() && e.target.closest && e.target.closest("#listenView, #pbar, #aEpisode, [data-play]")) RP.voiceCtx();
 	}, true);
 })();
 
 // The player bar
-var player = { ep: null, url: null, savedAt: 0, rate: Number(read("readerRate")) || 1, adCopy: false, adOk: {} };
+var player = { ep: null, url: null, savedAt: 0, rate: RP.speedOf(read("readerRate")), adCopy: false, adOk: {} };
 // Speed per show: an episode plays at its show's speed, kept on this device
 // from the last time it was changed while one of that show's episodes
 // played; a show never set, and audiobooks, at the speed set last for an
@@ -17216,12 +17291,19 @@ function rateFor(ep) { return ep && !ep.book && ep.feed_id != null && showRates[
 // something plays, and goes with the bar's ×.
 // Up here with the player because the bar paints it, and the bar is
 // restored ("Back where you left off") as the page starts.
-var sleep = { left: null, end: null, last: 0, timer: null };
-var RATES = [0.8, 1, 1.2, 1.5, 1.75, 2];
+// The timer itself is the shared player's (RP.sleepTimer).
+var sleep = RP.sleepTimer({
+	audio: function () { return $("pAudio"); },
+	soft: function () { return !!soft; },
+	paint: function () { paintSleep(); renderListen(); },
+	fired: function () { toast("Sleep timer: paused."); },
+});
+// Speeds: the shared player's list, the same as the family library's.
+var RATES = RP.SPEEDS;
 // at: where to start (the episode's saved place when left out).
 async function playEpisode(ep, start, at) {
 	var audio = $("pAudio");
-	if (webAudioWanted()) voiceCtx();
+	if (webAudioWanted()) RP.voiceCtx();
 	if (ep.book) return playAudiobook(ep, start);
 	if (!isAudio(ep)) { location.hash = "#/item/" + ep.id; return; }
 	if (player.ep && player.ep.id === ep.id && audio.src) {
@@ -17400,7 +17482,7 @@ function findListed(id) { return state.episodes.filter(function (e) { return e.i
 function plog(what) {
 	var audio = $("pAudio"), list = readJSON("readerPlayerLog") || [];
 	var d = new Date(), hh = function (n) { return (n < 10 ? "0" : "") + n; };
-	list.push(hh(d.getHours()) + ":" + hh(d.getMinutes()) + ":" + hh(d.getSeconds()) + "  " + what + "  [" + clock(audio.currentTime || 0) + (audio.paused ? ", paused" : ", playing") + (voice.src ? ", voice " + voice.ctx.state : "") + (navigator.audioSession ? ", session " + navigator.audioSession.type + "/" + navigator.audioSession.state : "") + "]");
+	list.push(hh(d.getHours()) + ":" + hh(d.getMinutes()) + ":" + hh(d.getSeconds()) + "  " + what + "  [" + clock(audio.currentTime || 0) + (audio.paused ? ", paused" : ", playing") + (voiceSrc() ? ", voice " + voice.ctx.state : "") + (navigator.audioSession ? ", session " + navigator.audioSession.type + "/" + navigator.audioSession.state : "") + "]");
 	store("readerPlayerLog", JSON.stringify(list.slice(-80)));
 	if ($("lpLog") && $("lpLog").open) paintLog();
 }
@@ -17411,7 +17493,8 @@ function paintLog() { $("lpLogText").textContent = (readJSON("readerPlayerLog") 
 // cut off is heard again. The pause is kept on this device, so it counts
 // across a reload; and only when the place is still where it paused (not
 // after a jump to a chapter, or listening on another device since).
-function rewindFor(away) { return away < 60e3 ? 0 : away < 600e3 ? 10 : away < 3600e3 ? 20 : 30; }
+// How far it backs up is the shared player's (RP.rewindFor).
+var rewindFor = RP.rewindFor;
 function placeNow() {
 	var audio = $("pAudio"), ep = player.ep;
 	if (!ep) return 0;
@@ -18113,7 +18196,7 @@ function listenOpen(au, at) {
 }
 function listenTo(au, at) {
 	var audio = $("pAudio");
-	if (voice.level) voiceCtx();
+	if (voice.level) RP.voiceCtx();
 	primeAudio();
 	var ahead = at == null && (!playingBook(au) || audio.paused) ? readAhead(au) : null;
 	if (ahead) { readAheadToast(au, ahead); at = ahead.t; }
@@ -18151,9 +18234,9 @@ async function playAudiobook(ep, start, at) {
 	var d;
 	try { d = await listenInfo(ep.book); } finally { ep.loading = false; }
 	if (player.ep !== ep) return;
-	var starts = [], total = 0;
-	d.files.forEach(function (f) { starts.push(total); total += f.duration || 0; });
-	player.ab = { ep: ep, id: ep.book, files: d.files, starts: starts, total: total || ep.duration || 0, cur: -1, pending: null };
+	// The files end to end (the shared player's RP.timeline).
+	var tl = RP.timeline(d.files, null, 0);
+	player.ab = { ep: ep, id: ep.book, files: d.files, starts: tl.starts, tl: tl, total: tl.total || ep.duration || 0, cur: -1, pending: null };
 	// Listening counts as opening it: it moves up in Recent.
 	var b = (state.books || []).filter(function (x) { return x.id === ep.book; })[0];
 	if (b) b.last_opened_at = Date.now();
@@ -18170,8 +18253,7 @@ function abSeek(t, play) {
 	t = clamp(t, 0, Math.max(0, ab.total - 1));
 	// Soft paused: a skip moves the place it comes back to.
 	if (soft) { soft.t = t; player.ep.t = t; renderPlayer(); return; }
-	var n = 0;
-	while (n + 1 < ab.files.length && ab.starts[n + 1] <= t) n++;
+	var n = ab.tl.fileAt(t).n;
 	if (n !== ab.cur) abLoad(n, t - ab.starts[n], play);
 	else if (ab.pending != null) {
 		// Still loading: it starts there instead.
@@ -18711,12 +18793,7 @@ function listenGo(t, play) {
 	else listenTo(lp.au, clamp(t, 0, Math.max(0, (lp.au.duration || 0) - 1)));
 }
 // The chapter at t: {i, start, end} (the whole book when it has no chapters).
-function listenChapter(t, total) {
-	var cs = state.listen.chapters, i = -1;
-	cs.forEach(function (c, n) { if (c.start <= t + 0.5) i = n; });
-	if (i < 0) return { i: -1, start: 0, end: total };
-	return { i: i, start: cs[i].start, end: cs[i + 1] ? cs[i + 1].start : total };
-}
+function listenChapter(t, total) { return RP.timeline(null, state.listen.chapters, total).chapterAt(t); }
 function renderListen() {
 	if (!onListen()) return;
 	var lp = state.listen, au = lp.au, audio = $("pAudio"), here = listenHere();
@@ -18767,9 +18844,8 @@ function chapterStep(by) {
 	var lp = state.listen;
 	if (lp && lp.ep) return queueStep(by);
 	if (!lp || !lp.au) return;
-	var t = audioPos(lp.au), ch = listenChapter(t, Infinity), cs = lp.chapters;
-	if (by < 0) listenGo(t - ch.start > 3 || ch.i <= 0 ? ch.start : cs[ch.i - 1].start);
-	else if (cs[ch.i + 1]) listenGo(cs[ch.i + 1].start);
+	var to = RP.timeline(null, lp.chapters, Infinity).stepTo(audioPos(lp.au), by);
+	if (to != null) listenGo(to);
 }
 // Car mode: the player page full screen, with the chapter's name in big
 // type and five big buttons (back 30, play, forward 30, previous and next
@@ -19156,10 +19232,9 @@ function barSpan(ep) {
 	var audio = $("pAudio");
 	if (!ep) return { start: 0, end: 0, label: "" };
 	if (!ep.book) return { start: 0, end: audio.duration || epLen(ep), label: "" };
-	var total = abTotal(ep), t = abNow(), cs = ((listenCache || {})[ep.book] || {}).chapters || [], i = -1;
-	if (cs.length > 1) cs.forEach(function (c, n) { if (c.start <= t + 0.5) i = n; });
-	if (i < 0) return { start: 0, end: total, label: "" };
-	return { start: cs[i].start, end: cs[i + 1] ? cs[i + 1].start : total, label: cs[i].title || "Chapter " + (i + 1) };
+	var total = abTotal(ep), cs = ((listenCache || {})[ep.book] || {}).chapters || [];
+	var tl = RP.timeline(null, cs.length > 1 ? cs : [], total), ch = tl.chapterAt(abNow());
+	return { start: ch.start, end: ch.end, label: tl.title(ch.i) };
 }
 function barTime(pos, dur) { return clock(Math.max(0, pos)) + (dur ? " / " + clock(dur) : ""); }
 // Where the chapter at t ends in the whole book (its end, with no chapters).
@@ -19169,77 +19244,28 @@ function sleepChapterEnd(t) {
 	return next ? next.start : ab ? ab.total : (player.ep && player.ep.duration) || 0;
 }
 function setSleep(v) {
-	var audio = $("pAudio");
-	clearInterval(sleep.timer);
-	sleep.left = sleep.end = sleep.timer = null;
-	audio.volume = 1;
-	if (v === "chapter" && player.ep) sleep.end = player.ep.book ? sleepChapterEnd(abNow()) : player.ep.duration || 0;
-	else if (v !== "off" && v != null) {
-		sleep.left = Number(v) * 60;
-		sleep.last = Date.now();
-		sleep.timer = setInterval(sleepTick, 1000);
-	}
-	paintSleep();
-	renderListen();
+	if (v === "chapter" && !player.ep) v = "off";
+	sleep.set(v, v === "chapter" ? (player.ep.book ? sleepChapterEnd(abNow()) : player.ep.duration || 0) : null);
 }
 // Every Sleep button showing (the player page's, an episode's) says what's set.
 // An episode's shows only while that episode is the one in the player.
 function paintSleep() {
-	var end = player.ep && !player.ep.book ? "end of episode" : "end of chapter";
+	var end = player.ep && !player.ep.book ? "episode" : "chapter";
 	document.querySelectorAll(".sleepbtn").forEach(function (b) {
 		if (b.dataset.ep) {
 			var here = !!player.ep && String(player.ep.id) === b.dataset.ep;
 			show(b, here);
 			if (!here) { show($(b.getAttribute("aria-controls")), false); b.setAttribute("aria-expanded", "false"); }
 		}
-		b.textContent = sleep.left != null ? "Sleep · " + clock(Math.ceil(sleep.left)) : sleep.end != null ? "Sleep · " + end : "Sleep";
-		b.classList.toggle("on", sleep.left != null || sleep.end != null);
+		b.textContent = sleep.label(end);
+		b.classList.toggle("on", sleep.on());
 	});
 }
-// The choices under a Sleep button, as on the player page.
-function sleepOptions(endLabel) {
-	var box = h("div", "lpsleep");
-	box.setAttribute("role", "group");
-	box.setAttribute("aria-label", "Sleep timer");
-	box.hidden = true;
-	[["15", "15 min"], ["30", "30 min"], ["45", "45 min"], ["60", "1 h"], ["chapter", endLabel], ["off", "Off"]].forEach(function (o) {
-		var b = h("button", "btn small", o[1]);
-		b.type = "button";
-		b.dataset.sleep = o[0];
-		box.append(b);
-	});
-	return box;
-}
-// A Sleep button opens its choices; picking one sets it and closes them.
-function sleepPicker(btn, opts) {
-	btn.setAttribute("aria-expanded", "false");
-	btn.addEventListener("click", function () {
-		var open = opts.hidden;
-		show(opts, open);
-		btn.setAttribute("aria-expanded", String(open));
-	});
-	opts.addEventListener("click", function (e) {
-		var b = e.target.closest("button");
-		if (!b) return;
-		setSleep(b.dataset.sleep);
-		show(opts, false);
-		btn.setAttribute("aria-expanded", "false");
-	});
-}
-function sleepTick() {
-	var audio = $("pAudio"), now = Date.now();
-	if (!audio.paused && !soft) sleep.left -= (now - sleep.last) / 1000;
-	sleep.last = now;
-	if (sleep.left <= 0) return sleepNow();
-	audio.volume = clamp(sleep.left / 10, 0, 1);
-	paintSleep();
-	renderListen();
-}
-function sleepNow() {
-	$("pAudio").pause();
-	setSleep("off");
-	toast("Sleep timer: paused.");
-}
+// The choices under a Sleep button, as on the player page, and the button
+// opening them (the shared player's, RP.sleepOptions and RP.sleepPicker).
+function sleepOptions(endLabel) { return RP.sleepOptions(endLabel, "btn small"); }
+function sleepPicker(btn, opts) { RP.sleepPicker(btn, opts, setSleep); }
+function sleepNow() { sleep.fire(); }
 (function () {
 	var audio = $("pAudio");
 	audio.addEventListener("timeupdate", function () {
