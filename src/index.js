@@ -6337,11 +6337,17 @@ function catShelvesOf(r) {
 // Works out the shelves of the entries changed since the last time (all of them, a few thousand
 // a run, after CAT_SHELVES_V changes). sync_state 'catalog_shelves_at' is {v, at, id}: how far it got.
 const CAT_SHELVES_CHUNK = 2500;
+// Rows a day this may write: D1's free tier allows 100,000 writes a day for everything, and working out every
+// entry (after migration 0032 or a CAT_SHELVES_V change) writes about four rows each, so that's spread over days.
+const CAT_SHELVES_DAY_WRITES = 25000;
 async function catalogShelvesUpdate(env) {
 	try {
 		let mark = null;
 		try { mark = JSON.parse(await env.DB.prepare("SELECT v FROM sync_state WHERE k = 'catalog_shelves_at'").first("v") || "null"); } catch {}
 		if (!mark || mark.v !== CAT_SHELVES_V) mark = { v: CAT_SHELVES_V, at: 0, id: 0 };
+		const day = new Date().toISOString().slice(0, 10);
+		if (mark.day !== day) { mark.day = day; mark.wrote = 0; }
+		if ((mark.wrote || 0) >= CAT_SHELVES_DAY_WRITES) return 0;
 		const { results } = await env.DB.prepare(
 			`SELECT id, type, genres, updated_at FROM catalog_entries WHERE updated_at > ? OR (updated_at = ? AND id > ?)
 			ORDER BY updated_at, id LIMIT ?`,
@@ -6360,7 +6366,7 @@ async function catalogShelvesUpdate(env) {
 		}
 		const last = results[results.length - 1];
 		stmts.push(env.DB.prepare("INSERT INTO sync_state (k, v) VALUES ('catalog_shelves_at', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v")
-			.bind(JSON.stringify({ v: CAT_SHELVES_V, at: last.updated_at, id: last.id })));
+			.bind(JSON.stringify({ v: CAT_SHELVES_V, at: last.updated_at, id: last.id, day, wrote: (mark.wrote || 0) + rows.length })));
 		stmts.push(env.DB.prepare("DELETE FROM sync_state WHERE k = 'catalog_shelf_counts'"));
 		for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
 		return results.length;
