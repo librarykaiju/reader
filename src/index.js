@@ -8238,8 +8238,199 @@ const PLAYER_JS = String.raw`var RP = (function () {
 		try { ms.setPositionState({ duration: total, position: Math.min(total, Math.max(0, t)), playbackRate: rate || 1 }); } catch (e) {}
 	}
 
+	function hours(sec) {
+		var m = Math.round((sec || 0) / 60);
+		return m < 60 ? Math.max(1, m) + " min" : Math.floor(m / 60) + " h" + (m % 60 ? " " + (m % 60) + " min" : "");
+	}
+	var ICONS = {
+		prev: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h2.2v14H6zM19 5v14L9.5 12z"/></svg>',
+		next: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.8 5H18v14h-2.2zM5 5v14l9.5-7z"/></svg>',
+		play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
+		pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>',
+	};
+
+	// The player page's player, the same layout in both: the square cover; the
+	// chapter playing (a button that opens the chapter picker); a slider across
+	// that chapter (the whole book with no chapters) with the time into it,
+	// the chapter and time left in the book, and the time left in the chapter;
+	// previous chapter, back 15, play, forward 30, next chapter; then speed,
+	// Sleep, Bookmark and ⋯, which opens a card with Voice, Car mode and
+	// whatever else the page adds. The page wires the buttons to its player.
+	// o.ids: a prefix for the elements' ids ("lp" gives lpPlay, lpSeek, ...),
+	// or none. o.cls: the page's classes for {btn, play, small, seek}.
+	// o.heading: an eyebrow, title and author over the chapter. o.menu: the
+	// card's contents in order, with "voice" and "car" for those two.
+	// o.sleepEnd: the sleep timer's last choice ("End of chapter").
+	function playerView(o) {
+		var C = o.cls || {}, v = { drag: null, lists: [], cur: null };
+		var el = function (tag, cls, name, html) {
+			var e = document.createElement(tag);
+			if (cls) e.className = cls;
+			if (name && o.ids) e.id = o.ids + name;
+			if (html != null) e.innerHTML = html;
+			return e;
+		};
+		var button = function (cls, name, html, label) {
+			var b = el("button", cls, name, html);
+			b.type = "button";
+			if (label) b.setAttribute("aria-label", label);
+			return b;
+		};
+		v.root = el("div", "lplay");
+		v.cover = el("div", "lpcov", "Cover");
+		v.main = el("div", "lpmain");
+		if (o.heading) {
+			v.eye = el("p", "reye", null, "Listening");
+			v.title = el("h2", "rtitle", "Title");
+			v.by = el("p", "rby", "By");
+			v.main.append(v.eye, v.title, v.by);
+		}
+		v.chap = button("lpchap", "Chap", "");
+		v.chap.setAttribute("aria-haspopup", "dialog");
+		v.chap.hidden = true;
+		v.seek = el("input", C.seek, "Seek");
+		v.seek.type = "range";
+		v.seek.min = 0;
+		v.seek.max = 1000;
+		v.seek.step = 1;
+		v.seek.value = 0;
+		var times = el("div", "lptimes");
+		v.pos = el("span", null, "Pos");
+		v.info = el("span", "lpinfo", "Book");
+		v.left = el("span", null, "Left");
+		times.append(v.pos, v.info, v.left);
+		var ctl = el("div", "lpctl");
+		v.prev = button(C.btn, "Prev", ICONS.prev, "Previous chapter");
+		v.back = button(C.btn, "Back", "&#8634;15", "Back 15 seconds");
+		v.play = button(C.play, "Play", ICONS.play, "Play");
+		v.fwd = button(C.btn, "Fwd", "30&#8635;", "Forward 30 seconds");
+		v.next = button(C.btn, "Next", ICONS.next, "Next chapter");
+		ctl.append(v.prev, v.back, v.play, v.fwd, v.next);
+		var more = el("div", "lpmore");
+		v.rate = button(C.small, "Rate", "1&times;", "Playback speed");
+		v.sleep = button((C.small ? C.small + " " : "") + "sleepbtn", "Sleep", "Sleep");
+		v.mark = button(C.small, "Mark", "Bookmark");
+		v.dots = button((C.small ? C.small + " " : "") + "lpdots", "MoreBtn", "&middot;&middot;&middot;", "More");
+		v.dots.setAttribute("aria-expanded", "false");
+		more.append(v.rate, v.sleep, v.mark, v.dots);
+		v.menu = el("div", "lpmenu", "Menu");
+		v.menu.setAttribute("role", "group");
+		v.menu.setAttribute("aria-label", "More");
+		v.menu.hidden = true;
+		v.voice = button((C.small ? C.small + " " : "") + "voicebtn", "Voice", "Voice", "Voice boost: off");
+		v.car = button(C.small, "Car", "Car mode");
+		v.car.setAttribute("aria-haspopup", "dialog");
+		(o.menu || ["voice", "car"]).forEach(function (x) { v.menu.append(x === "voice" ? v.voice : x === "car" ? v.car : x); });
+		v.sleepOpts = sleepOptions(o.sleepEnd || "End of chapter", C.small);
+		if (o.ids) {
+			v.sleepOpts.id = o.ids + "SleepOpts";
+			v.sleep.setAttribute("aria-controls", v.sleepOpts.id);
+			v.dots.setAttribute("aria-controls", v.menu.id);
+		}
+		v.main.append(v.chap, v.seek, times, ctl, more, v.menu, v.sleepOpts);
+		v.root.append(v.cover, v.main);
+
+		// ⋯ opens and closes the card; a tap anywhere else closes it, and so
+		// does Car mode (it covers the page).
+		v.menuOpen = function (open) {
+			v.menu.hidden = !open;
+			v.dots.setAttribute("aria-expanded", String(open));
+		};
+		v.dots.addEventListener("click", function () { v.menuOpen(v.menu.hidden); });
+		v.car.addEventListener("click", function () { v.menuOpen(false); });
+		document.addEventListener("click", function (e) {
+			if (v.menu.hidden || v.menu.contains(e.target) || v.dots.contains(e.target)) return;
+			v.menuOpen(false);
+		});
+
+		var fill = function () { v.seek.style.setProperty("--p", v.seek.value / 10 + "%"); };
+		// The slider: dragging shows the time it would go to, in the chapter
+		// it started in; letting go goes there. span(): the chapter playing,
+		// {start, end}. go(t): go to t in the whole book.
+		v.wireSeek = function (span, go) {
+			var dragAt = function () { return v.drag.start + v.seek.value / 1000 * (v.drag.end - v.drag.start); };
+			v.seek.addEventListener("input", function () {
+				if (!v.drag) v.drag = span();
+				if (!v.drag) return;
+				var t = dragAt();
+				fill();
+				v.pos.textContent = clock(t - v.drag.start);
+				v.left.textContent = "−" + clock(Math.max(0, v.drag.end - t));
+			});
+			v.seek.addEventListener("change", function () {
+				if (!v.drag) return;
+				var t = dragAt();
+				v.drag = null;
+				go(t);
+			});
+		};
+
+		// The chapter lists (the one under the player, the one in the picker):
+		// each chapter's name and start, a tap on one goes there with pick(c).
+		v.fillChapters = function (lists, chapters, pick) {
+			v.lists = lists;
+			v.cur = null;
+			lists.forEach(function (ol) {
+				ol.textContent = "";
+				chapters.forEach(function (c, i) {
+					var li = document.createElement("li"), b = document.createElement("button"), name = document.createElement("span"), at = document.createElement("span");
+					b.type = "button";
+					name.textContent = c.title || "Chapter " + (i + 1);
+					at.className = "chtime";
+					at.textContent = clock(c.start);
+					b.append(name, at);
+					b.addEventListener("click", function () { pick(c, i); });
+					li.append(b);
+					ol.append(li);
+				});
+			});
+		};
+		// Keep a list's current chapter in view inside the list, not the page.
+		v.inView = function (ol) {
+			var on = ol.querySelector("[aria-current]");
+			if (on) ol.scrollTop = on.parentNode.offsetTop - ol.offsetTop - ol.clientHeight / 3;
+		};
+
+		// Everything that moves as it plays. p.t: the place in the whole book
+		// (or episode); p.tl: its RP.timeline (chapters and total); p.playing;
+		// p.nextOff: next is off; p.whole: "book" or "episode"; p.left: show
+		// the time left in the whole (off for an episode with no chapters).
+		// -> the chapter at t.
+		v.paint = function (p) {
+			var tl = p.tl, ch = tl.chapterAt(p.t), len = Math.max(0, ch.end - ch.start), n = tl.chapters.length;
+			var c = n > 1 && ch.i >= 0 ? tl.chapters[ch.i] : null;
+			v.chap.textContent = c ? tl.title(ch.i) : "";
+			v.chap.hidden = !c;
+			if (c) v.chap.setAttribute("aria-label", "Chapter: " + v.chap.textContent + ". Choose a chapter");
+			else v.chap.removeAttribute("aria-label");
+			if (!v.drag) {
+				v.seek.value = len ? Math.round((p.t - ch.start) / len * 1000) : 0;
+				fill();
+				v.pos.textContent = clock(Math.max(0, p.t - ch.start));
+				v.left.textContent = "−" + clock(Math.max(0, ch.end - p.t));
+			}
+			v.seek.setAttribute("aria-label", n > 1 ? "Place in the chapter" : "Place in the " + (p.whole || "book"));
+			v.seek.setAttribute("aria-valuetext", clock(Math.max(0, p.t - ch.start)) + " of " + clock(len));
+			v.play.innerHTML = p.playing ? ICONS.pause : ICONS.play;
+			v.play.setAttribute("aria-label", p.playing ? "Pause" : "Play");
+			v.next.disabled = !!p.nextOff;
+			v.info.textContent = (c ? "Chapter " + (ch.i + 1) + " of " + n + (p.left !== false ? " · " : "") : "") +
+				(p.left !== false ? hours(Math.max(0, tl.total - p.t)) + " left" : "");
+			if (ch.i !== v.cur) {
+				v.cur = ch.i;
+				v.lists.forEach(function (ol) {
+					ol.querySelectorAll("button").forEach(function (x, k) { if (k === ch.i) x.setAttribute("aria-current", "true"); else x.removeAttribute("aria-current"); });
+					v.inView(ol);
+				});
+			}
+			return ch;
+		};
+		return v;
+	}
+
 	return {
 		SPEEDS: SPEEDS, speedOf: speedOf, nextSpeed: nextSpeed, rewindFor: rewindFor, timeline: timeline, clock: clock,
+		hours: hours, ICONS: ICONS, playerView: playerView,
 		voice: voice, voiceInit: voiceInit, voiceCtx: voiceCtx, voiceRoute: voiceRoute, voiceWire: voiceWire,
 		voiceUnwire: voiceUnwire, voiceNext: voiceNext, voicePaint: voicePaint,
 		sleepTimer: sleepTimer, sleepOptions: sleepOptions, sleepPicker: sleepPicker,
@@ -10835,56 +11026,31 @@ function previewAudio(sess, b, d) {
 		if (to != null) seek(to, !audio.paused);
 	};
 	var skip = function (by) { seek(now() + by, !audio.paused); };
-	var playBtn = btn("pplay", SVG_PLAY, "Play", function () {
-		if (audio.paused) audio.play().catch(function () {}); else audio.pause();
-	});
-	var prev = btn(null, SVG_PREV, "Previous chapter", function () { step(-1); });
-	var next = btn(null, SVG_NEXT, "Next chapter", function () { step(1); });
-	var ctl = h("div", "lpctl");
-	ctl.append(prev, btn(null, "&#8634;15", "Back 15 seconds", function () { skip(-15); }), playBtn,
-		btn(null, "30&#8635;", "Forward 30 seconds", function () { skip(30); }), next);
-	var showPlaying = function () {
-		var on = !audio.paused && !soft;
-		playBtn.innerHTML = on ? SVG_PAUSE : SVG_PLAY;
-		playBtn.setAttribute("aria-label", on ? "Pause" : "Play");
-		if (car.eng === eng) carPaint();
-	};
+	// The player: the shared layout (RP.playerView), the same as the app's
+	// player page. Its buttons are wired to this book here.
+	var v = RP.playerView({ cls: { btn: "", play: "pplay", small: "small", seek: "pseek" }, sleepEnd: chapters.length ? "End of chapter" : "End of book" });
+	var wire = function (x, fn) { x.addEventListener("click", fn); return x; };
+	var playBtn = wire(v.play, function () { if (audio.paused) audio.play().catch(function () {}); else audio.pause(); });
+	var prev = wire(v.prev, function () { step(-1); }), next = wire(v.next, function () { step(1); });
+	wire(v.back, function () { skip(-15); });
+	wire(v.fwd, function () { skip(30); });
+	var showPlaying = function () { render(now()); };
 
-	// The slider runs across the chapter playing (the whole book with no chapters).
-	var chap = btn("lpchap", "", null, function () { pick(); });
-	chap.setAttribute("aria-haspopup", "dialog");
-	chap.hidden = true;
-	var seekBar = h("input", "pseek"), times = h("div", "lptimes"), at = h("span"), left = h("span"), drag = null;
-	seekBar.type = "range";
-	seekBar.min = 0;
-	seekBar.max = 1000;
-	seekBar.step = 1;
-	seekBar.value = 0;
-	times.append(at, left);
-	var dragAt = function () { return drag.start + seekBar.value / 1000 * (drag.end - drag.start); };
-	seekBar.addEventListener("input", function () {
-		if (!drag) drag = chapterAt(now());
-		var t = dragAt();
-		seekBar.style.setProperty("--p", seekBar.value / 10 + "%");
-		at.textContent = clock(t - drag.start);
-		left.textContent = "−" + clock(Math.max(0, drag.end - t));
-	});
-	seekBar.addEventListener("change", function () {
-		if (!drag) return;
-		var t = dragAt();
-		drag = null;
-		seek(t, !audio.paused);
-	});
+	// The chapter's name opens the picker; the slider runs across the chapter
+	// playing (the whole book with no chapters).
+	var chap = wire(v.chap, function () { pick(); });
+	v.wireSeek(function () { return chapterAt(now()); }, function (t) { seek(t, !audio.paused); });
 
-	var rateBtn = btn("small", rate + "×", "Playback speed", function () {
+	var rateBtn = wire(v.rate, function () {
 		rate = RP.nextSpeed(rate);
 		audio.defaultPlaybackRate = audio.playbackRate = rate;
 		store("listenRate", String(rate));
 		rateBtn.textContent = rate + "×";
 		position(now());
 	});
-	var sleepBtn = btn("small sleepbtn", "Sleep", null, function () {});
-	var voiceBtn = btn("small voicebtn", "", null, function () { RP.voiceNext(audio); paintVoice(); });
+	rateBtn.textContent = rate + "×";
+	var sleepBtn = v.sleep;
+	var voiceBtn = wire(v.voice, function () { RP.voiceNext(audio); paintVoice(); });
 	var paintVoice = function () { RP.voicePaint(voiceBtn); };
 	paintVoice();
 	// Bookmarks and clips, kept on this device like the place: Bookmark marks
@@ -10895,7 +11061,7 @@ function previewAudio(sess, b, d) {
 	var marks = (function () { try { return JSON.parse(read(markKey) || "[]") || []; } catch (e) { return []; } })();
 	var saveMarks = function () { store(markKey, JSON.stringify(marks)); };
 	var markLabel = function (m) { return clock(m.t) + (m.end_t != null ? "–" + clock(m.end_t) : ""); };
-	var markBtn = btn("small", "Bookmark", null, function () {
+	var markBtn = wire(v.mark, function () {
 		var t = Math.floor(now() * 10) / 10;
 		marks.push({ id: Date.now(), t: t, end_t: null, note: null, created_at: Date.now() });
 		saveMarks();
@@ -10986,23 +11152,8 @@ function previewAudio(sess, b, d) {
 		if (t < c.t - 2 || t > c.end + 2) { clipStop = null; return; }
 		if (t >= c.end - 0.2) { clipStop = null; audio.pause(); }
 	});
-	var carBtn = btn("small", "Car mode", null, function () { carMode(eng); });
-	carBtn.setAttribute("aria-haspopup", "dialog");
-	var info = h("span", "lpinfo"), more = h("div", "lpmore");
-	// ⋯: Voice and Car mode, in a card that opens under the row.
-	var menu = h("div", "lpmenu"), dots = btn("small lpdots", "&middot;&middot;&middot;", "More", function () { menuOpen(menu.hidden); });
-	var menuOpen = function (open) { menu.hidden = !open; dots.setAttribute("aria-expanded", String(open)); };
-	menu.setAttribute("role", "group");
-	menu.setAttribute("aria-label", "More");
-	menu.append(voiceBtn, carBtn);
-	menuOpen(false);
-	carBtn.addEventListener("click", function () { menuOpen(false); });
-	document.addEventListener("click", function (e) {
-		if (menu.hidden || menu.contains(e.target) || dots.contains(e.target)) return;
-		menuOpen(false);
-	});
-	more.append(rateBtn, sleepBtn, markBtn, dots);
-	times.insertBefore(info, left);
+	// ⋯ opens Voice and Car mode (the shared player opens and closes it).
+	wire(v.car, function () { carMode(eng); });
 	// Chapters and bookmarks under the player: one at a time, in tabs, when
 	// there are both; one on its own shows without tabs.
 	var tabs = h("nav", "lptabs"), tabOn = "", tabBtns = {};
@@ -11027,26 +11178,21 @@ function previewAudio(sess, b, d) {
 		tabBtns[o[0]] = b;
 		tabs.append(b);
 	});
-	var sleepOpts = RP.sleepOptions(chapters.length ? "End of chapter" : "End of book", "small");
-	RP.sleepPicker(sleepBtn, sleepOpts, function (v) { setSleep(v); });
+	var sleepOpts = v.sleepOpts;
+	RP.sleepPicker(sleepBtn, sleepOpts, function (x) { setSleep(x); });
 
-	var cov = h("div", "lpcov"), main = h("div", "lpmain"), box = h("div", "lplay");
-	cov.append(fillCover(h("div", "cover"), b));
-	main.append(chap, seekBar, times, ctl, more, menu, sleepOpts, part);
-	box.append(cov, main);
+	v.cover.append(fillCover(h("div", "cover"), b));
+	v.main.append(part);
+	var box = v.root;
 	$("pvBody").append(box, tabs, markSec, markDlg);
 
 	// Every chapter: a list under the player, and the same list in a picker
 	// over the page, opened from the chapter's name or the Chapters button.
-	var lists = [], dlg = null;
+	var dlg = null, lists = [];
 	var pick = function () {
 		if (!dlg) return;
 		dlg.showModal();
-		inView(lists[1]);
-	};
-	var inView = function (ol) {
-		var on = ol.querySelector("[aria-current]");
-		if (on) ol.scrollTop = on.parentNode.offsetTop - ol.offsetTop - ol.clientHeight / 3;
+		v.inView(lists[1]);
 	};
 	if (chapters.length) {
 		var sec = h("section", "lpchaps");
@@ -11056,21 +11202,12 @@ function previewAudio(sess, b, d) {
 		var hd = h("div", "chapdlghd");
 		hd.append(h("h2", null, "Chapters"), btn("x", "&times;", "Close", function () { dlg.close(); }));
 		dlg.append(hd);
-		[sec, dlg].forEach(function (parent) {
-			var ol = h("ol", "chapters");
-			chapters.forEach(function (c, i) {
-				var li = h("li"), x = h("button");
-				x.type = "button";
-				x.append(h("span", null, c.title || "Chapter " + (i + 1)), h("span", "chtime", clock(c.start)));
-				x.addEventListener("click", function () {
-					if (dlg.open) dlg.close();
-					seek(c.start, true);
-				});
-				li.append(x);
-				ol.append(li);
-			});
-			lists.push(ol);
-			parent.append(ol);
+		lists = [h("ol", "chapters"), h("ol", "chapters")];
+		sec.append(lists[0]);
+		dlg.append(lists[1]);
+		v.fillChapters(lists, chapters, function (c) {
+			if (dlg.open) dlg.close();
+			seek(c.start, true);
 		});
 		// A tap on the dimmed page around it closes it.
 		dlg.addEventListener("click", function (e) {
@@ -11081,30 +11218,11 @@ function previewAudio(sess, b, d) {
 	}
 	paintTabs();
 
-	var marked = null;
+	// What moves as it plays: the shared player paints it (RP.playerView).
 	var render = function (t) {
-		var ch = chapterAt(t), len = Math.max(0, ch.end - ch.start), n = chapters.length, c = chapters[ch.i];
-		chap.textContent = c ? c.title || "Chapter " + (ch.i + 1) : "";
-		chap.hidden = !c;
-		if (c) chap.setAttribute("aria-label", "Chapter: " + chap.textContent + ". Choose a chapter");
-		if (!drag) {
-			seekBar.value = len ? Math.round((t - ch.start) / len * 1000) : 0;
-			seekBar.style.setProperty("--p", seekBar.value / 10 + "%");
-			at.textContent = clock(Math.max(0, t - ch.start));
-			left.textContent = "−" + clock(Math.max(0, ch.end - t));
-		}
-		seekBar.setAttribute("aria-label", n ? "Place in the chapter" : "Place in the book");
-		seekBar.setAttribute("aria-valuetext", clock(t - ch.start) + " of " + clock(len));
-		next.disabled = !(n && ch.i + 1 < n);
-		info.textContent = (c ? "Chapter " + (ch.i + 1) + " of " + n + " · " : "") + hours(Math.max(0, total - t)) + " left";
+		var ch = chapterAt(t);
+		v.paint({ t: t, tl: tl, playing: !audio.paused && !soft, whole: "book", nextOff: !(chapters.length && ch.i + 1 < chapters.length) });
 		if (car.eng === eng) carPaint();
-		if (ch.i !== marked) {
-			marked = ch.i;
-			lists.forEach(function (ol) {
-				ol.querySelectorAll("button").forEach(function (x, k) { if (k === ch.i) x.setAttribute("aria-current", "true"); else x.removeAttribute("aria-current"); });
-				inView(ol);
-			});
-		}
 	};
 
 	// The sleep timer (RP.sleepTimer): some minutes of listening, or the end
@@ -12237,6 +12355,7 @@ const PAGE = String.raw`<!doctype html>
 	.car.ep #carPrev, .car.ep #carNext { display: none; }
 	.car.ep #carBack, .car.ep #carFwd { grid-row: 1 / 3; }
 	#carPlay { grid-column: 2; grid-row: 1 / 3; background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-size: clamp(40px, min(12vw, 16vh), 80px); line-height: 1; }
+	#carPlay svg { width: clamp(44px, min(12vw, 16vh), 84px); height: clamp(44px, min(12vw, 16vh), 84px); fill: currentColor; display: block; margin: auto; }
 	#carPrev { grid-column: 1 / 2; }
 	#carNext { grid-column: 3 / 4; }
 	#carPrev, #carNext { grid-row: 2; }
@@ -12991,48 +13110,8 @@ const PAGE = String.raw`<!doctype html>
 </section>
 
 <section id="listenView" class="wrap" hidden>
-	<div class="lplay">
-		<div id="lpCover" class="lpcov"></div>
-		<div class="lpmain">
-			<p class="reye">Listening</p>
-			<h2 id="lpTitle" class="rtitle"></h2>
-			<p id="lpBy" class="rby"></p>
-			<button id="lpChap" class="lpchap" type="button" aria-haspopup="dialog" hidden></button>
-			<input id="lpSeek" class="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Position in chapter">
-			<div class="lptimes"><span id="lpPos"></span><span id="lpBook" class="lpinfo"></span><span id="lpLeft"></span></div>
-			<div class="lpctl">
-				<button id="lpPrev" class="btn ghost" type="button" aria-label="Previous chapter"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h2.2v14H6zM19 5v14L9.5 12z"/></svg></button>
-				<button id="lpBack" class="btn ghost" type="button" aria-label="Back 15 seconds">&#8634;15</button>
-				<button id="lpPlay" class="btn primary" type="button" aria-label="Play">&#9654;</button>
-				<button id="lpFwd" class="btn ghost" type="button" aria-label="Forward 30 seconds">30&#8635;</button>
-				<button id="lpNext" class="btn ghost" type="button" aria-label="Next chapter"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.8 5H18v14h-2.2zM5 5v14l9.5-7z"/></svg></button>
-			</div>
-			<div class="lpmore">
-				<button id="lpRate" class="btn small" type="button" aria-label="Playback speed">1&times;</button>
-				<button id="lpSleep" class="btn small sleepbtn" type="button" aria-controls="lpSleepOpts">Sleep</button>
-				<button id="lpMark" class="btn small" type="button">Bookmark</button>
-				<button id="lpMoreBtn" class="btn small lpdots" type="button" aria-label="More" aria-expanded="false" aria-controls="lpMenu">&middot;&middot;&middot;</button>
-			</div>
-			<div id="lpMenu" class="lpmenu" role="group" aria-label="More" hidden>
-				<button id="lpVoice" class="btn small voicebtn" type="button" aria-label="Voice boost: off">Voice</button>
-				<button id="lpSilence" class="btn small" type="button" aria-pressed="false" hidden>Skip silence</button>
-				<button id="lpCar" class="btn small" type="button" aria-haspopup="dialog">Car mode</button>
-				<button id="lpQueueAdd" class="btn small" type="button" hidden>+ Up next</button>
-				<button id="lpAds" class="btn small" type="button" hidden>Find ads</button>
-				<a id="lpRecord" class="btn small" href="#/library">Record</a>
-				<a id="lpNotes" class="btn small" href="#/podcasts" hidden>Show notes page</a>
-				<button id="lpLogBtn" class="btn small" type="button">Player log</button>
-			</div>
-			<div id="lpSleepOpts" class="lpsleep" role="group" aria-label="Sleep timer" hidden>
-				<button class="btn small" type="button" data-sleep="15">15 min</button>
-				<button class="btn small" type="button" data-sleep="30">30 min</button>
-				<button class="btn small" type="button" data-sleep="45">45 min</button>
-				<button class="btn small" type="button" data-sleep="60">1 h</button>
-				<button class="btn small" type="button" data-sleep="chapter">End of chapter</button>
-				<button class="btn small" type="button" data-sleep="off">Off</button>
-			</div>
-		</div>
-	</div>
+	<!-- The player itself: the shared player's layout (RP.playerView), put here as the script starts. -->
+	<div id="lpMount"></div>
 	<nav id="lpTabs" class="lptabs" aria-label="Player sections" hidden>
 		<button type="button" data-sec="lpNotesSec">Notes</button>
 		<button type="button" data-sec="lpTransSec">Transcript</button>
@@ -13281,6 +13360,33 @@ const PAGE = String.raw`<!doctype html>
 <script nonce="__NONCE__">
 __PLAYER__
 var $ = function (id) { return document.getElementById(id); };
+// The player page's player (#listenView): the shared player's layout, the
+// same as the family library's, with the ids the code below finds it by
+// (lpPlay, lpSeek, lpSleepOpts, ...). The card under ⋯ has the app's own
+// buttons too: skip silence, Up next, ads, the Record, the notes page and
+// the player log.
+var lpView = (function () {
+	var b = function (tag, id, text, hidden, attrs) {
+		var e = document.createElement(tag);
+		e.id = id;
+		e.className = "btn small";
+		e.textContent = text;
+		if (tag === "button") e.type = "button";
+		if (hidden) e.hidden = true;
+		Object.keys(attrs || {}).forEach(function (k) { e.setAttribute(k, attrs[k]); });
+		return e;
+	};
+	var v = RP.playerView({
+		ids: "lp", heading: true, sleepEnd: "End of chapter",
+		cls: { btn: "btn ghost", play: "btn primary", small: "btn small", seek: "seek" },
+		menu: ["voice", b("button", "lpSilence", "Skip silence", true, { "aria-pressed": "false" }), "car",
+			b("button", "lpQueueAdd", "+ Up next", true), b("button", "lpAds", "Find ads", true),
+			b("a", "lpRecord", "Record", false, { href: "#/library" }), b("a", "lpNotes", "Show notes page", true, { href: "#/podcasts" }),
+			b("button", "lpLogBtn", "Player log")],
+	});
+	$("lpMount").replaceWith(v.root);
+	return v;
+})();
 // A panel's text box above the keyboard. An iPhone's keyboard covers the
 // bottom of the screen without making the page any shorter, so a panel
 // centred on the screen (a bookmark's note) ends up under it. While the
@@ -18560,19 +18666,10 @@ function paintAds(lp) {
 })();
 // ⋯ on the player page: Voice, Skip silence, Car mode, Up next, the Record or
 // the show notes page, and the player log, in a card that opens under the row.
-function lpMenuOpen(open) {
-	$("lpMenu").hidden = !open;
-	$("lpMoreBtn").setAttribute("aria-expanded", String(open));
-}
-(function () {
-	$("lpMoreBtn").addEventListener("click", function () { lpMenuOpen($("lpMenu").hidden); });
-	// Car mode, the Record and the notes page leave the page: the card closes.
-	["lpCar", "lpRecord", "lpNotes"].forEach(function (id) { $(id).addEventListener("click", function () { lpMenuOpen(false); }); });
-	document.addEventListener("click", function (e) {
-		if ($("lpMenu").hidden || $("lpMenu").contains(e.target) || $("lpMoreBtn").contains(e.target)) return;
-		lpMenuOpen(false);
-	});
-})();
+// The ⋯ card opens and closes in the shared player (lpView.menuOpen).
+function lpMenuOpen(open) { lpView.menuOpen(open); }
+// The Record and the notes page leave the page: the card closes.
+["lpRecord", "lpNotes"].forEach(function (id) { $(id).addEventListener("click", function () { lpMenuOpen(false); }); });
 // The sections under the player (show notes, transcript, chapters, Up next,
 // bookmarks) one at a time, in tabs. A section with nothing to show is
 // hidden, and so is its tab; with only one, it shows on its own, no tabs.
@@ -18721,23 +18818,12 @@ async function showListen(id) {
 // The chapters to jump to, the same list twice: under the controls, and in
 // the picker. An audiobook's, or an episode's from its feed.
 function paintChapterLists(lp) {
-	$("lpChapters").textContent = $("lpChapPick").textContent = "";
-	lp.cur = -1;
-	if (lp.chapters.length < 2) { $("lpChapSec").hidden = true; return; }
-	[$("lpChapters"), $("lpChapPick")].forEach(function (ol) {
-		lp.chapters.forEach(function (c, i) {
-			var li = h("li"), btn = h("button");
-			btn.type = "button";
-			btn.append(h("span", null, c.title || "Chapter " + (i + 1)), h("span", "chtime", clock(c.start)));
-			btn.addEventListener("click", function () {
-				if ($("lpChapDlg").open) $("lpChapDlg").close();
-				listenGo(c.start, true);
-			});
-			li.append(btn);
-			ol.append(li);
-		});
+	var many = lp.chapters.length > 1;
+	lpView.fillChapters([$("lpChapters"), $("lpChapPick")], many ? lp.chapters : [], function (c) {
+		if ($("lpChapDlg").open) $("lpChapDlg").close();
+		listenGo(c.start, true);
 	});
-	$("lpChapSec").hidden = false;
+	$("lpChapSec").hidden = !many;
 }
 // A podcast's chapters (Podcasting 2.0's JSON chapters file, from the feed's
 // <podcast:chapters>): asked of the host from here first, then through the
@@ -18771,10 +18857,7 @@ async function loadEpChapters(lp) {
 	renderListen();
 }
 // Keep a chapter list's current one in view inside the list, not the page.
-function chapterInView(ol) {
-	var on = ol.querySelector("[aria-current]");
-	if (on) ol.scrollTop = on.parentNode.offsetTop - ol.offsetTop - ol.clientHeight / 3;
-}
+function chapterInView(ol) { lpView.inView(ol); }
 // Here: the page's book (or episode) is the one in the bar, loaded.
 function listenHere() {
 	var lp = state.listen;
@@ -18816,43 +18899,23 @@ function renderListen() {
 	var lp = state.listen, au = lp.au, audio = $("pAudio"), here = listenHere();
 	var t = listenAt(), total = listenTotal(), playing = here && !audio.paused;
 	var name = au ? au.title : lp.ep.title, by = au ? au.author : lp.ep.feed_title;
-	var ch = listenChapter(t, total), len = Math.max(0, ch.end - ch.start), n = lp.chapters.length;
-	var c = lp.chapters[ch.i];
-	$("lpChap").textContent = n > 1 && c ? (c.title || "Chapter " + (ch.i + 1)) : "";
-	$("lpChap").hidden = !(n > 1 && c);
-	$("lpChap").setAttribute("aria-label", n > 1 && c ? "Chapter: " + $("lpChap").textContent + ". Choose a chapter" : "");
-	if (!state.lpSeeking) {
-		$("lpSeek").value = len ? Math.round((t - ch.start) / len * 1000) : 0;
-		seekFill($("lpSeek"));
-		$("lpPos").textContent = clock(Math.max(0, t - ch.start));
-		$("lpLeft").textContent = "−" + clock(Math.max(0, ch.end - t));
-	}
-	$("lpSeek").setAttribute("aria-label", n > 1 ? "Position in chapter" : au ? "Position in book" : "Position in episode");
-	$("lpPlay").innerHTML = playing ? "&#10074;&#10074;" : "&#9654;";
-	$("lpPlay").setAttribute("aria-label", playing ? "Pause" : "Play");
-	$("lpNext").disabled = au ? !(n > 1 && ch.i + 1 < n) : !queueNeighbor(lp.ep, 1);
+	var n = lp.chapters.length, tl = RP.timeline(null, lp.chapters, total), ch = tl.chapterAt(t);
+	var c = n > 1 ? lp.chapters[ch.i] : null;
+	// The chapter, slider, times, play and next: the shared player's (RP.playerView).
+	lpView.paint({ t: t, tl: tl, playing: playing, whole: au ? "book" : "episode", left: (n > 1 || !!au) && !!(total || au),
+		nextOff: au ? !(n > 1 && ch.i + 1 < n) : !queueNeighbor(lp.ep, 1) });
 	// Car mode has previous and next for an episode only with something up next.
 	$("carMode").classList.toggle("ep", !au && !queue.length);
 	$("lpRate").textContent = player.rate + "×";
 	paintSleep();
 	if (lp.ep) { transFollow(lp, t); paintSilence(); }
-	// The chapter and the time left in the whole book or episode, when the
-	// times beside it are for a chapter.
-	$("lpBook").textContent = n > 1 || au ? (n > 1 && ch.i >= 0 ? "Chapter " + (ch.i + 1) + " of " + n + " · " : "") + (total || au ? hours(Math.max(0, total - t)) + " left" : "") : "";
 	if (!$("carMode").hidden) {
 		$("carBook").textContent = name + (by ? " · " + by : "");
-		$("carChap").textContent = n > 1 && c ? c.title || "Chapter " + (ch.i + 1) : name;
+		$("carChap").textContent = c ? c.title || "Chapter " + (ch.i + 1) : name;
 		$("carTime").textContent = (n > 1 && ch.i >= 0 ? "Chapter " + (ch.i + 1) + " of " + n + " · " : "") + clock(Math.max(0, ch.end - t)) + " left";
 		$("carPlay").innerHTML = $("lpPlay").innerHTML;
 		$("carPlay").setAttribute("aria-label", playing ? "Pause" : "Play");
 		$("carNext").disabled = $("lpNext").disabled;
-	}
-	if (ch.i !== lp.cur) {
-		lp.cur = ch.i;
-		[$("lpChapters"), $("lpChapPick")].forEach(function (ol) {
-			ol.querySelectorAll("button").forEach(function (x, k) { if (k === ch.i) x.setAttribute("aria-current", "true"); else x.removeAttribute("aria-current"); });
-			chapterInView(ol);
-		});
 	}
 }
 // Previous: back to this chapter's start, or the one before when it's only
@@ -18968,22 +19031,9 @@ document.addEventListener("visibilitychange", keepAwake);
 		var r = dlg.getBoundingClientRect();
 		if (e.target === dlg && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) dlg.close();
 	});
-	var at = function (v) {
-		var ch = listenChapter(listenAt(), listenTotal());
-		return { ch: ch, t: ch.start + v / 1000 * (ch.end - ch.start) };
-	};
-	$("lpSeek").addEventListener("input", function () {
-		if (!state.listen) return;
-		state.lpSeeking = true;
-		seekFill(this);
-		var x = at(this.value);
-		$("lpPos").textContent = clock(x.t - x.ch.start);
-		$("lpLeft").textContent = "−" + clock(Math.max(0, x.ch.end - x.t));
-	});
-	$("lpSeek").addEventListener("change", function () {
-		state.lpSeeking = false;
-		if (state.listen) listenGo(at(this.value).t);
-	});
+	// The slider (the shared player's): across the chapter playing.
+	lpView.wireSeek(function () { return state.listen ? listenChapter(listenAt(), listenTotal()) : null; },
+		function (t) { if (state.listen) listenGo(t); });
 })();
 
 // ---------- podcast transcripts
