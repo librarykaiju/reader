@@ -9674,14 +9674,26 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	.go { appearance: none; width: 100%; border: 0; border-radius: 10px; background: var(--accent); color: var(--on-accent); font-weight: 600; font-size: 17px; min-height: 48px; margin-top: 10px; cursor: pointer; }
 	.sub { margin: -8px 0 14px; font-size: 14px; }
 	/* The gear beside the heading opens Display; it shows whenever the heading does. */
-	.headrow { display: flex; align-items: flex-start; gap: 12px; }
-	.headrow h1 { flex: 1; min-width: 0; }
+	/* The heading row, after the catalog's: the library's mark, the title and who's signed in, then the
+	   shelf, light or dark, and settings. It shows whenever the heading does. */
+	.headrow { display: flex; align-items: center; gap: 10px; margin: 0 0 18px; }
+	.headrow:has(#head[hidden]) { display: none; }
+	.headtext { flex: 1; min-width: 0; }
+	.headtext h1 { margin: 0 0 4px; }
+	.headtext .sub { margin: 0; }
+	.headrow .logo { flex: none; width: 64px; height: 64px; border-radius: 14px; box-shadow: 0 1px 4px rgba(0,0,0,.2); display: block; }
+	.logo .lb { fill: light-dark(#575279, #2a273f); }
+	.logo .ls { fill: light-dark(#797593, #56526e); }
+	.logo .ll { fill: #f6c177; }
+	.logo .lg { fill: light-dark(#464261, #232136); }
+	.shelfbtn { flex: none; display: inline-flex; align-items: center; height: 44px; padding: 0 16px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); color: var(--fg); font: 600 14px/1 var(--sans); text-decoration: none; white-space: nowrap; }
+	.shelfbtn:hover, .shelfbtn:focus-visible { border-color: var(--accent); color: var(--accent); }
+	.shelfbtn[hidden] { display: none; }
+	#themeBtn svg { width: 20px; height: 20px; fill: none; stroke: currentColor; }
+	@media (max-width: 560px) { .headrow { flex-wrap: wrap; } .headrow .logo { width: 52px; height: 52px; border-radius: 12px; } .headtext { order: 1; flex-basis: 100%; } .headrow .logo { margin-right: auto; } }
 	.gear { flex: none; appearance: none; width: 44px; height: 44px; margin-top: 2px; border: 1px solid var(--line); border-radius: 50%; background: var(--card); color: var(--fg); display: grid; place-items: center; cursor: pointer; }
 	.gear svg { width: 22px; height: 22px; fill: currentColor; }
 	.gear:hover, .gear:focus-visible { border-color: var(--accent); color: var(--accent); }
-	#head[hidden] + .gear { display: none; }
-	/* "Pick up where you left off" has its own shelf link; don't show it twice. */
-	#sub:has(~ #resume:not([hidden])) .subshelf { display: none; }
 	.intro { margin: 0 0 20px; font: 400 17px/1.55 var(--display); }
 	.intro p { margin: 0 0 10px; }
 	/* The landing page: the library's sepia, all type. Brown text, red
@@ -9783,7 +9795,7 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	.cbzbar button:disabled { opacity: .4; cursor: default; }
 	.cbzbar input { accent-color: var(--accent); }
 	.cbzstrip { margin: 0 auto; }
-	:root[data-theme=dark] .cbz img { filter: brightness(.88); }
+	:root[data-theme=dark] .cbz img, :root[data-theme=moon] .cbz img { filter: brightness(.88); }
 	@media (prefers-color-scheme: dark) { :root:not([data-theme]) .cbz img { filter: brightness(.88); } }
 	.linkbtn { appearance: none; border: 0; background: none; padding: 0; color: var(--accent); font: inherit; text-decoration: underline; cursor: pointer; }
 	.pvmore { text-align: center; font-size: 14px; margin: 22px 0; min-height: 1em; }
@@ -9861,14 +9873,8 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	.chapdlg .chapters { flex: 1 1 auto; min-height: 0; max-height: none; background: var(--bg); }
 	/* The player bar is the shared one (PLAYER_CSS); it's taller with its slider, so the page leaves room. */
 	body.has-lbar { padding-bottom: calc(112px + env(safe-area-inset-bottom) + var(--lost, 0px)); }
-	/* The shelf: Pick up where you left off, and reading lists. */
-	.resume { margin: 0 0 22px; }
-	.reshead { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-	.reshead h2, .shelf h2 { font: 600 12px/1.2 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--muted); margin: 0 0 10px; }
-	.reshead a { font-size: 14px; text-decoration: none; white-space: nowrap; }
-	.resrow { list-style: none; margin: 0; padding: 0 0 6px; display: grid; grid-auto-flow: column; grid-auto-columns: 104px; gap: 14px; overflow-x: auto; scrollbar-width: thin; }
-	.resrow a { display: flex; flex-direction: column; gap: 3px; color: inherit; text-decoration: none; min-width: 0; font-size: 13px; }
-	.resrow .ct { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.25; }
+	/* The shelf: what you're reading, and reading lists. */
+	.shelf h2 { font: 600 12px/1.2 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--muted); margin: 0 0 10px; }
 	.bar { display: block; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
 	.bar > span { display: block; height: 100%; background: var(--accent); }
 	.shelf section { border-top: 1px solid var(--line); margin-top: 24px; padding-top: 16px; }
@@ -9876,10 +9882,9 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	.reads { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; }
 	.reads li { display: grid; grid-template-columns: 64px 1fr auto; gap: 12px; align-items: center; }
 	.reads .cover { margin: 0; }
-	.reads .gencover, .resrow .gencover { gap: 6px; padding: 12% 9%; }
+	.reads .gencover { gap: 6px; padding: 12% 9%; }
 	.reads .gencover .gt { font-size: 11px; -webkit-line-clamp: 4; }
-	.resrow .gencover .gt { font-size: 13px; }
-	.reads .gencover .ga, .resrow .gencover .ga { display: none; }
+	.reads .gencover .ga { display: none; }
 	.reads .rt { font: 600 17px/1.25 var(--display); margin: 0; }
 	.reads .rt a { color: inherit; text-decoration: none; }
 	.reads .rm { font-size: 14px; margin: 2px 0 6px; }
@@ -9916,9 +9921,12 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	/* Light, Sepia and Dark (Auto is :root). The landing page is always Sepia. */
 	:root[data-theme=sepia], :root:has(body.landing) { --bg: #f4ecd8; --fg: #3b3024; --muted: #7b6c58; --line: #e2d6bb; --card: #f9f2e2; --sel: #eadfc4; --accent: #8a4b14; --on-accent: #fff; color-scheme: light; }
 	:root[data-theme=light] { --bg: #fbfaf7; --fg: #1f1d1a; --muted: #6b665e; --line: #e4e0d8; --card: #ffffff; --sel: #ece8df; --accent: #8a4b14; --on-accent: #fff; }
+	/* The heading's sun and moon pick Rosé Pine Dawn or Moon outright (Dawn is :root's). */
+	:root[data-theme=moon] { --bg: #232136; --fg: #e0def4; --muted: #908caa; --line: #44415a; --card: #2a273f; --sel: #393552; --accent: #c4a7e7; --on-accent: #232136; color-scheme: dark; }
+	:root[data-theme=dawn] { color-scheme: light; }
 	:root[data-theme=dark] { --bg: #1b1814; --fg: #e9e1d3; --muted: #a69a87; --line: #3a332a; --card: #241f1a; --sel: #3a3128; --accent: #e0a066; --on-accent: #1b1814; color-scheme: dark; }
 	/* Dark and Moon flip a PDF's paper pages dark while art keeps its colours (as in the app); Sepia tints them. */
-	:root[data-theme=dark] .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); }
+	:root[data-theme=dark] .pdfpage canvas:not(.art), :root[data-theme=moon] .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); }
 	@media (prefers-color-scheme: dark) { :root:not([data-theme]) .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); } }
 	:root[data-theme=sepia] .pdfpage canvas { filter: sepia(.5) brightness(.96); }
 	@font-face { font-family: "Atkinson Hyperlegible"; src: url(/fonts/atkinson-400.woff2) format("woff2"); font-weight: 400; font-display: swap; }
@@ -10046,14 +10054,15 @@ __PLAYER_CSS__
 		</form>
 	</section>
 	<div class="headrow">
+	<svg class="logo" aria-hidden="true" viewBox="0 0 512 512"><rect class="lb" width="512" height="512"/><g class="ls"><path d="M88 212 256 124 424 212z"/><path d="M88 222 424 222 424 244 88 244z"/><path d="M110 256 144 256 144 388 110 388z"/><path d="M176 256 210 256 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M76 388 436 388 436 420 76 420z"/></g><g class="ll"><path d="M344.6 212 374.9 186.3 424 212z"/><path d="M332.8 222 424 222 424 244 306.8 244z"/><path d="M144 381.9 144 388 136.8 388z"/><path d="M176 354.8 210 326 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M136.8 388 436 388 436 420 99 420z"/></g><path class="lg" d="M230 388v-70a26 26 0 0 1 52 0v70z"/><rect class="lg" y="420" width="512" height="92"/></svg>
+	<div class="headtext">
 	<h1 id="head" hidden>The Back Alley Library</h1>
+	<p id="sub" class="sub muted" hidden></p>
+	</div>
+	<a id="shelfBtn" class="shelfbtn" href="#shelf" hidden>Your shelf</a>
+	<button id="themeBtn" class="gear" type="button" aria-label="Switch to dark theme" title="Dark theme"></button>
 	<button id="gear" class="gear" type="button" aria-haspopup="dialog" aria-label="Settings: colors, text size, font and page turns" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.4 13a7.5 7.5 0 0 0 0-2l2-1.6-2-3.4-2.4 1a7.4 7.4 0 0 0-1.7-1L15 3.5h-4L10.7 6a7.4 7.4 0 0 0-1.7 1l-2.4-1-2 3.4 2 1.6a7.5 7.5 0 0 0 0 2l-2 1.6 2 3.4 2.4-1c.5.4 1.1.7 1.7 1l.3 2.5h4l.3-2.5c.6-.3 1.2-.6 1.7-1l2.4 1 2-3.4zM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z"/></svg></button>
 	</div>
-	<p id="sub" class="sub muted" hidden></p>
-	<section id="resume" class="resume" hidden>
-		<div class="reshead"><h2>Pick up where you left off</h2><a href="#shelf">Your shelf ›</a></div>
-		<ul id="resumeRow" class="resrow"></ul>
-	</section>
 	<div id="intro" class="intro" hidden>
 		<p>Welcome to the Back Alley Library. All of the books in the collection are DRM free and work anywhere. Consolidating the history of my digital purchases is a big job and I add more to the collection when I have time.</p>
 		<p>Nonfiction titles are organized into broad categories that I call the Lazy Classification System (LCS for short).</p>
@@ -10567,7 +10576,6 @@ function render() {
 	$("preview").hidden = !pb;
 	$("shelf").hidden = !sh;
 	$("intro").hidden = !!(rb || pb || sh);
-	if (rb || pb || sh) $("resume").hidden = true;
 	onRecord = !!rb;
 	onPreview = !!pb;
 	onShelf = sh;
@@ -10588,7 +10596,7 @@ function render() {
 	});
 	var ul = $("books");
 	ul.textContent = "";
-	renderResume(series == null && !words.length);
+	$("shelfBtn").hidden = !shelf.on;
 	$("up").hidden = series == null;
 	$("recs").hidden = series != null || !anyRecs;
 	if ($("welcome").hidden) $("head").textContent = series != null ? (shown[0] ? shown[0].series : series) : "The Back Alley Library";
@@ -10614,12 +10622,7 @@ function showSub() {
 	var audio = books.some(function (b) { return b.type === "audiobook"; }) && me.audio_left != null
 		? ", " + (me.audio_left === 1 ? "1 audiobook" : me.audio_left + " audiobooks") : "";
 	var left = me.left == null ? "" : " · " + (me.left === 1 ? "1 download" : me.left + " downloads") + audio + " left today";
-	var link = h("a", null, "Your shelf");
-	link.href = "#shelf";
-	var tail = h("span", "subshelf", " · ");
-	tail.append(link);
 	$("sub").textContent = "Signed in as " + me.name + left;
-	$("sub").append(tail);
 	$("sub").hidden = false;
 }
 // The Worker enforces the daily limit; this just says so before the tap
@@ -10821,7 +10824,7 @@ var pager = RR.pager({
 // (the serif, or Atkinson Hyperlegible, made so letters are easy to tell
 // apart, for low vision and dyslexia), line spacing and margins. Changing
 // the text keeps the paragraph a third of the way down the screen in place.
-var DISP_THEMES = { auto: 1, light: 1, sepia: 1, dark: 1 };
+var DISP_THEMES = { auto: 1, light: 1, sepia: 1, dark: 1, dawn: 1, moon: 1 };
 var DISP_FONTS = { serif: "var(--display)", atkinson: '"Atkinson Hyperlegible", var(--sans)' };
 var DISP_LINES = { tight: 1.4, normal: 1.65, loose: 1.95 };
 var DISP_MARGINS = { narrow: "12px", normal: "clamp(18px, 6vw, 56px)", wide: "clamp(28px, 12vw, 104px)" };
@@ -10842,8 +10845,23 @@ function applyTheme() {
 	if (disp.theme === "auto") root.removeAttribute("data-theme"); else root.setAttribute("data-theme", disp.theme);
 	document.querySelector("meta[name=color-scheme]").content = disp.theme === "auto" ? "light dark" : disp.theme === "dark" ? "dark" : "light";
 	document.querySelector("meta[name=theme-color]").content = getComputedStyle(root).getPropertyValue("--bg").trim();
+	paintThemeBtn();
+}
+// The heading's light/dark button, as in the catalog: a sun when the page is dark, a moon when it's
+// light. It picks Rosé Pine Moon or Dawn and keeps it, like a pick in Settings.
+var DARK_MQ = matchMedia("(prefers-color-scheme: dark)");
+var SUN_SVG = '<svg viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>';
+var MOON_SVG = '<svg viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>';
+function pageDark() { return disp.theme === "dark" || disp.theme === "moon" || (disp.theme === "auto" && DARK_MQ.matches); }
+function paintThemeBtn() {
+	var b = $("themeBtn"), dark = pageDark();
+	if (!b) return;
+	b.innerHTML = dark ? SUN_SVG : MOON_SVG;
+	b.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
+	b.title = dark ? "Light theme" : "Dark theme";
 }
 applyTheme();
+$("themeBtn").addEventListener("click", function () { setDisp("theme", pageDark() ? "dawn" : "moon"); paintDisp(); });
 // The paragraph (or page) a third of the way down, so a change to the text can keep it there.
 function placeOnScreen() {
 	var box = document.querySelector("#pvBody .pvtext");
@@ -11198,21 +11216,6 @@ function doneWith(b) {
 		});
 	});
 	sendPlaces();
-}
-// The front page's row: the books in progress, each straight to its book.
-function renderResume(show) {
-	var reads = show && $("welcome").hidden ? shelfReads().slice(0, 10) : [], ul = $("resumeRow");
-	$("resume").hidden = !reads.length;
-	$("resume").querySelector("a").hidden = !shelf.on;
-	ul.textContent = "";
-	reads.forEach(function (r) {
-		var b = r.b, li = h("li"), a = h("a");
-		a.href = "#preview=" + b.id;
-		a.setAttribute("aria-label", (r.p.kind === "listen" ? "Keep listening to " : "Keep reading ") + b.title + ", " + progressText(r));
-		a.append(fillCover(h("div", "cover"), b.parent || b), progressBar(r.p.pct), h("span", "ct", b.title));
-		li.append(a);
-		ul.append(li);
-	});
 }
 
 function openShelf() { return location.hash === "#shelf"; }
@@ -12346,7 +12349,6 @@ function device() {
 function welcome(on) {
 	$("welcome").hidden = !on;
 	$("lib").hidden = on;
-	if (on) $("resume").hidden = true;
 	if (!on) { render(); return; }
 	var mine = device();
 	$("head").textContent = "Welcome to The Back Alley Library" + (me.name ? ", " + me.name + "." : ".");
