@@ -6186,7 +6186,11 @@ async function catalogList(env, url) {
 	if (total) out.total = total.results[0].n;
 	else if (lookOnly && !offset) out.total = fc.look;
 	if (facets) { out.genres = fc.genres; out.genresByType = fc.byType; out.look = fc.look; }
-	if (url.searchParams.get("shelves") === "1") out.shelves = await catalogShelfCounts(env);
+	if (url.searchParams.get("shelves") === "1") {
+		out.shelves = await catalogShelfCounts(env);
+		// The Library links to Needs a look on the catalog page while anything's on it.
+		out.look = fc ? fc.look : await catalogLookCount(env);
+	}
 	return json(out);
 }
 
@@ -6202,6 +6206,16 @@ function catTopGenres(counts) {
 		.sort((a, b) => b.n - a.n || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)).slice(0, CATALOG_GENRES_SHOWN);
 }
 function catLookKey(env) { return "catalog_look:" + JSON.stringify(catalogLookFolders(env)); }
+// Just the Needs a look count (the Library's link), from the same kept number.
+async function catalogLookCount(env) {
+	const lookKey = catLookKey(env);
+	const kept = await env.DB.prepare("SELECT v FROM sync_state WHERE k = ?").bind(lookKey).first("v").catch(() => null);
+	if (kept != null && Number.isFinite(Number(kept))) return Number(kept);
+	const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM catalog_entries WHERE gone_at IS NULL AND edited IS NULL AND origin IN (SELECT value FROM json_each(?))")
+		.bind(JSON.stringify(catalogLookFolders(env))).first("n");
+	await env.DB.prepare("INSERT INTO sync_state (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(lookKey, String(n)).run().catch(() => {});
+	return n;
+}
 async function catalogFacets(env) {
 	const lookKey = catLookKey(env), folders = JSON.stringify(catalogLookFolders(env));
 	const { results } = await env.DB.prepare("SELECT k, v FROM sync_state WHERE k IN (?, ?)").bind(CAT_GENRES_KEY, lookKey).all();
@@ -7334,7 +7348,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 			lb.type = "button";
 			lb.title = "From the Bandcamp, YouTube and YouTube Music folders, not edited yet";
 			lb.setAttribute("aria-pressed", String(state.look));
-			lb.onclick = function () { state.look = !state.look; load(false); };
+			lb.onclick = function () { state.look = !state.look; if (!state.look) return toLibrary(); load(false); };
 			t.append(lb);
 		}
 		if (genres) state.genres = genres;
@@ -7729,11 +7743,16 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 				.catch(function (err) { say("Couldn't save: " + err.message, true); save.disabled = false; });
 		};
 	}
+	function toLibrary() { location.replace("__READER__".replace(/\/+$/, "") + "/#/library"); }
 	function route() {
 		var ed = location.hash.match(/^#edit-(\d+)$/);
 		if (ed) return editRecord(ed[1]);
 		var m = location.hash.match(/^#entry-(\d+)$/);
 		if (m) return record(m[1]);
+		// The list is Reader's Library now (phase 2 of the merge): this page keeps records, editing and
+		// Needs a look (#look, linked from the Library), and the rest goes to the Library.
+		if (location.hash === "#look") state.look = true;
+		if (!state.look) return toLibrary();
 		document.title = "Back Alley Library Catalog";
 		show("list");
 		load(false);
@@ -12163,6 +12182,7 @@ const PAGE = String.raw`<!doctype html>
 	.lcscard .lk { font-size: 12px; color: var(--muted); }
 	.libentries .acts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 	#libMore { margin: 16px auto 0; display: block; }
+	.liblook { align-self: flex-start; font-size: 14px; }
 	/* On a phone the category cards are one row that scrolls, so the shelves stay in view. */
 	@media (max-width: 560px) {
 		.libcats { grid-auto-flow: column; grid-auto-columns: 106px; grid-template-columns: none; overflow-x: auto; scrollbar-width: none; padding: 2px; margin: -2px; }
@@ -12750,6 +12770,7 @@ const PAGE = String.raw`<!doctype html>
 			</div>
 			<div id="libSubs" class="libsubs" hidden></div>
 		</section>
+		<a id="libLook" class="liblook" href="/catalog#look" target="_blank" rel="noopener" hidden></a>
 	</div>
 	<div id="bookTags" class="tagbar" hidden></div>
 	<div class="libfind">
@@ -19886,6 +19907,7 @@ async function loadLibEntries(more) {
 		if (mine !== lib.seq) return;
 		var first = !lib.shelves && d.shelves;
 		if (d.shelves) lib.shelves = d.shelves;
+		if (d.look != null) { $("libLook").textContent = "Needs a look (" + d.look.toLocaleString() + ")"; show($("libLook"), d.look > 0); }
 		lib.entries = lib.entries.concat(d.entries || []);
 		if (d.total != null) lib.total = d.total;
 		// The shelves arrived with the first page: draw them (that loads nothing new, the key being the same).
