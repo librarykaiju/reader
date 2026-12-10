@@ -6167,31 +6167,37 @@ async function catalogList(env, url) {
 	const out = { entries: list.results.map((r) => ({ ...r, creators: JSON.parse(r.creators || "[]"), cover: !!r.cover, copies: !!r.copies })) };
 	if (total) out.total = total.results[0].n;
 	else if (lookOnly && !offset) out.total = fc.look;
-	if (facets) { out.genres = fc.genres; out.look = fc.look; }
+	if (facets) { out.genres = fc.genres; out.genresByType = fc.byType; out.look = fc.look; }
 	return json(out);
 }
 
-// The catalog page's facets: every genre's count and the Needs a look count, kept in sync_state as
-// 'catalog_genres' ({name: n} for every genre) and 'catalog_look:<folders>' (a number). Counting them reads
+// The catalog page's facets: every genre's count in each type and the Needs a look count, kept in sync_state as
+// 'catalog_genres_t' ({type: {name: n}}) and 'catalog_look:<folders>' (a number). The page lists the genres of the
+// type picked, so a genre never leads to an empty list. Counting them reads
 // every entry (about 27,000 rows for the genres), so it's done only when one is missing. Edits move the
 // counts up and down by what they change (catFacetsEdit); an agent batch or finished run clears both, and
 // the next visit counts again.
-const CATALOG_GENRES_SHOWN = 40;
+const CATALOG_GENRES_SHOWN = 40, CAT_GENRES_KEY = "catalog_genres_t";
+function catTopGenres(counts) {
+	return Object.entries(counts || {}).filter(([, n]) => n > 0).map(([name, n]) => ({ name, n }))
+		.sort((a, b) => b.n - a.n || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)).slice(0, CATALOG_GENRES_SHOWN);
+}
 function catLookKey(env) { return "catalog_look:" + JSON.stringify(catalogLookFolders(env)); }
 async function catalogFacets(env) {
 	const lookKey = catLookKey(env), folders = JSON.stringify(catalogLookFolders(env));
-	const { results } = await env.DB.prepare("SELECT k, v FROM sync_state WHERE k IN ('catalog_genres', ?)").bind(lookKey).all();
+	const { results } = await env.DB.prepare("SELECT k, v FROM sync_state WHERE k IN (?, ?)").bind(CAT_GENRES_KEY, lookKey).all();
 	const kept = new Map(results.map((r) => [r.k, r.v]));
 	let counts = null, look = null;
-	try { counts = kept.has("catalog_genres") ? JSON.parse(kept.get("catalog_genres")) : null; } catch { counts = null; }
+	try { counts = kept.has(CAT_GENRES_KEY) ? JSON.parse(kept.get(CAT_GENRES_KEY)) : null; } catch { counts = null; }
 	if (kept.has(lookKey) && Number.isFinite(Number(kept.get(lookKey)))) look = Number(kept.get(lookKey));
 	const save = [];
 	if (!counts || typeof counts !== "object") {
 		const { results: g } = await env.DB.prepare(
-			"SELECT g.value AS name, COUNT(*) AS n FROM catalog_entries, json_each(catalog_entries.genres) g WHERE gone_at IS NULL GROUP BY g.value",
+			"SELECT catalog_entries.type AS type, g.value AS name, COUNT(*) AS n FROM catalog_entries, json_each(catalog_entries.genres) g WHERE gone_at IS NULL GROUP BY catalog_entries.type, g.value",
 		).all();
-		counts = Object.fromEntries(g.map((r) => [r.name, r.n]));
-		save.push(["catalog_genres", JSON.stringify(counts)]);
+		counts = {};
+		for (const r of g) (counts[r.type] ||= {})[r.name] = r.n;
+		save.push([CAT_GENRES_KEY, JSON.stringify(counts)]);
 	}
 	if (look === null) {
 		look = await env.DB.prepare("SELECT COUNT(*) AS n FROM catalog_entries WHERE gone_at IS NULL AND edited IS NULL AND origin IN (SELECT value FROM json_each(?))")
@@ -6199,9 +6205,12 @@ async function catalogFacets(env) {
 		save.push([lookKey, String(look)]);
 	}
 	if (save.length) await env.DB.batch(save.map(([k, v]) => env.DB.prepare("INSERT INTO sync_state (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(k, v)));
-	const genres = Object.entries(counts).filter(([, n]) => n > 0).map(([name, n]) => ({ name, n }))
-		.sort((a, b) => b.n - a.n || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)).slice(0, CATALOG_GENRES_SHOWN);
-	return { genres, look };
+	const all = {}, byType = {};
+	for (const [type, gs] of Object.entries(counts)) {
+		byType[type] = catTopGenres(gs);
+		for (const [name, n] of Object.entries(gs || {})) all[name] = (all[name] || 0) + n;
+	}
+	return { genres: catTopGenres(all), byType, look };
 }
 // ---------------------------------------------------------------------------
 // Holdings and the catalog (migration 0031)
@@ -6345,9 +6354,9 @@ async function catalogReaderGone(env, id) {
 
 // An agent batch or run changed entries: count again on the next visit.
 function catFacetsClear(env) {
-	return env.DB.prepare("DELETE FROM sync_state WHERE k = 'catalog_genres' OR k LIKE 'catalog_look:%'").run().catch(() => {});
+	return env.DB.prepare("DELETE FROM sync_state WHERE k IN ('catalog_genres', ?) OR k LIKE 'catalog_look:%'").bind(CAT_GENRES_KEY).run().catch(() => {});
 }
-// One entry changed from before to after ({gone_at, edited, origin, genres}): move the kept counts to match.
+// One entry changed from before to after ({gone_at, edited, origin, type, genres}): move the kept counts to match.
 // A count that isn't kept stays missing and is counted on the next visit.
 function catInLook(env, r) { return !r.gone_at && !r.edited && catalogLookFolders(env).includes(r.origin) ? 1 : 0; }
 function catGenresOf(r) {
@@ -6358,15 +6367,22 @@ async function catFacetsEdit(env, before, after) {
 	const stmts = [];
 	const d = catInLook(env, after) - catInLook(env, before);
 	if (d) stmts.push(env.DB.prepare("UPDATE sync_state SET v = CAST(CAST(v AS INTEGER) + ? AS TEXT) WHERE k = ?").bind(d, catLookKey(env)));
-	const was = catGenresOf(before), now = catGenresOf(after);
-	const moves = [...was.filter((g) => !now.includes(g)).map((g) => [g, -1]), ...now.filter((g) => !was.includes(g)).map((g) => [g, 1])];
+	// Counted per type, so an entry whose type changed moves its genres from one type to the other.
+	const keys = (r) => catGenresOf(r).map((g) => JSON.stringify([r.type || "", g]));
+	const was = keys(before), now = keys(after);
+	const moves = [...was.filter((k) => !now.includes(k)).map((k) => [k, -1]), ...now.filter((k) => !was.includes(k)).map((k) => [k, 1])];
 	if (moves.length) {
-		const raw = await env.DB.prepare("SELECT v FROM sync_state WHERE k = 'catalog_genres'").first("v").catch(() => null);
+		const raw = await env.DB.prepare("SELECT v FROM sync_state WHERE k = ?").bind(CAT_GENRES_KEY).first("v").catch(() => null);
 		let counts = null;
 		try { counts = raw ? JSON.parse(raw) : null; } catch { counts = null; }
 		if (counts && typeof counts === "object") {
-			for (const [g, n] of moves) { counts[g] = (counts[g] || 0) + n; if (counts[g] <= 0) delete counts[g]; }
-			stmts.push(env.DB.prepare("UPDATE sync_state SET v = ? WHERE k = 'catalog_genres'").bind(JSON.stringify(counts)));
+			for (const [k, n] of moves) {
+				const [t, g] = JSON.parse(k), gs = (counts[t] ||= {});
+				gs[g] = (gs[g] || 0) + n;
+				if (gs[g] <= 0) delete gs[g];
+				if (!Object.keys(gs).length) delete counts[t];
+			}
+			stmts.push(env.DB.prepare("UPDATE sync_state SET v = ? WHERE k = ?").bind(JSON.stringify(counts), CAT_GENRES_KEY));
 		}
 	}
 	if (stmts.length) await env.DB.batch(stmts).catch(() => {});
@@ -7028,7 +7044,13 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		["folk", "FOLK"], ["rock", "ROCK"], ["pop", "POP"], ["jazz", "JAZZ"], ["electronic", "ELEC"], ["hip hop", "HIP"], ["rap", "HIP"], ["classical", "CLAS"],
 		["soundtrack", "OST"], ["country", "CTRY"], ["metal", "METL"], ["blues", "BLUE"], ["r&b", "RNB"], ["soul", "SOUL"]];
 	var FORMAT = { movie: "FILM", tv: "TV", music: "CD", video: "VID", audiobook: "AUD" };
-	var state = { q: "", type: "", genre: "", look: false, offset: 0, total: 0, lookN: 0 }, urls = {}, timer = null, seq = 0;
+	var state = { q: "", type: "", genre: "", look: false, offset: 0, total: 0, lookN: 0, genres: null }, urls = {}, timer = null, seq = 0;
+	// The genres of the type picked (all types for All), from the last facets answer.
+	function genresFor(type) {
+		var g = state.genres;
+		if (!g) return null;
+		return type ? (g.byType && g.byType[type]) || [] : g.all || [];
+	}
 	function $(id) { return document.getElementById(id); }
 	function token() { try { return localStorage.getItem("readerToken") || ""; } catch (e) { return ""; } }
 	function h(tag, cls, text) { var el = document.createElement(tag); if (cls) el.className = cls; if (text != null) el.textContent = text; return el; }
@@ -7088,7 +7110,13 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 			var b = h("button", null, x[1]);
 			b.type = "button";
 			b.setAttribute("aria-pressed", String(state.type === x[0]));
-			b.onclick = function () { state.type = x[0]; load(false); };
+			b.onclick = function () {
+				state.type = x[0];
+				// A genre the new type doesn't have would only show an empty list.
+				var list = genresFor(state.type);
+				if (state.genre && list && !list.some(function (g) { return g.name === state.genre; })) state.genre = "";
+				load(false);
+			};
 			t.append(b);
 		});
 		// What came in from MeTube and Bandcamp and hasn't been looked at yet.
@@ -7100,13 +7128,17 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 			lb.onclick = function () { state.look = !state.look; load(false); };
 			t.append(lb);
 		}
-		if (!genres) return;
+		if (genres) state.genres = genres;
+		var list = genresFor(state.type);
+		if (!list) return;
 		var sel = $("genre");
 		sel.textContent = "";
 		var all = h("option", null, "Every genre");
 		all.value = "";
 		sel.append(all);
-		genres.forEach(function (g) { var o = h("option", null, g.name + " (" + g.n + ")"); o.value = g.name; sel.append(o); });
+		list.forEach(function (g) { var o = h("option", null, g.name + " (" + g.n + ")"); o.value = g.name; sel.append(o); });
+		// A genre picked from a search or a record that isn't among the top ones stays picked.
+		if (state.genre && !list.some(function (g) { return g.name === state.genre; })) { var o = h("option", null, state.genre); o.value = state.genre; sel.append(o); }
 		sel.value = state.genre;
 	}
 	function load(more) {
@@ -7118,7 +7150,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		return api("/api/catalog-entries" + qs).then(function (d) {
 			if (mine !== seq) return;
 			if (d.genres) { state.facets = true; state.lookN = d.look || 0; }
-			paintFilters(d.genres);
+			paintFilters(d.genres ? { all: d.genres, byType: d.genresByType || {} } : null);
 			var ul = $("covers");
 			if (!more) ul.textContent = "";
 			d.entries.forEach(function (e) {
