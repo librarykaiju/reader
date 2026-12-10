@@ -5206,7 +5206,9 @@ async function familyPreview(env, id, url) {
 	if (type === "cbz") {
 		const total = (await comicImages(env, book)).length;
 		if (!total) throw new HttpError(422, "This comic has no pages to show");
-		return json({ type, pages: total });
+		// How the app reads it (one page at a time, a webtoon strip, or right
+		// to left), once the app has worked it out (migration 0009).
+		return json({ type, pages: total, layout: ["pages", "scroll", "rtl"].includes(book.layout) ? book.layout : null });
 	}
 	return json({ type, size: book.size });
 }
@@ -8695,7 +8697,297 @@ const READER_JS = String.raw`var RR = (function () {
 		delete div.dataset.key;
 	}
 
-	return { pdfjs: pdfjs, pdfOpen: pdfOpen, pdfPages: pdfPages };
+	// Guided view: panel by panel. Comic files carry no panel data, so the
+	// panels are found here: the page's margin color (white or black) is taken
+	// as the gutter color, then the page is cut along rows, then columns, that
+	// are all gutter, over and over (an "XY cut"). That finds classic grids with
+	// clean gutters; splash pages, bleeds and overlapping or borderless panels
+	// find one panel or a mess, and those pages are shown whole.
+	function findPanels(img, rtl) {
+		var nw = img.naturalWidth, nh = img.naturalHeight;
+		if (!nw || !nh) return null;
+		var sc = Math.min(1, 480 / Math.max(nw, nh)), w = Math.max(1, Math.round(nw * sc)), hgt = Math.max(1, Math.round(nh * sc));
+		var cv = document.createElement("canvas");
+		cv.width = w; cv.height = hgt;
+		var cx = cv.getContext("2d", { willReadFrequently: true });
+		cx.drawImage(img, 0, 0, w, hgt);
+		var px;
+		try { px = cx.getImageData(0, 0, w, hgt).data; } catch (e) { return null; }
+		var g = new Uint8Array(w * hgt);
+		for (var i = 0, j = 0; i < g.length; i++, j += 4) g[i] = (px[j] * 299 + px[j + 1] * 587 + px[j + 2] * 114) / 1000;
+		// Gutter color from the page's outer edge.
+		var sum = 0, cnt = 0;
+		for (var x = 0; x < w; x++) { sum += g[x] + g[(hgt - 1) * w + x]; cnt += 2; }
+		for (var y = 0; y < hgt; y++) { sum += g[y * w] + g[y * w + w - 1]; cnt += 2; }
+		var bg = sum / cnt;
+		if (bg > 60 && bg < 195) return null;
+		var white = bg >= 195;
+		var gut = function (v) { return white ? v > 215 : v < 45; };
+		var rowClear = function (y, x0, x1) {
+			var bad = 0, allow = Math.max(1, (x1 - x0) * 0.012);
+			for (var x = x0; x < x1; x++) if (!gut(g[y * w + x]) && ++bad > allow) return false;
+			return true;
+		};
+		var colClear = function (x, y0, y1) {
+			var bad = 0, allow = Math.max(1, (y1 - y0) * 0.012);
+			for (var y = y0; y < y1; y++) if (!gut(g[y * w + x]) && ++bad > allow) return false;
+			return true;
+		};
+		// Runs of not-gutter along one direction, gutters at least minGap thick.
+		var runs = function (from, to, clear) {
+			var out = [], start = -1, gap = 0, minGap = 2;
+			for (var k = from; k < to; k++) {
+				if (clear(k)) { gap++; if (start >= 0 && gap >= minGap) { out.push([start, k - gap + 1]); start = -1; } }
+				else { if (start < 0) start = k; gap = 0; }
+			}
+			if (start >= 0) out.push([start, to - (gap < minGap ? 0 : gap)]);
+			return out;
+		};
+		var minW = w * 0.08, minH = hgt * 0.05;
+		var cut = function (r, depth) {
+			var ys = runs(r.y, r.y + r.h, function (y) { return rowClear(y, r.x, r.x + r.w); })
+				.filter(function (s) { return s[1] - s[0] >= minH; });
+			if (!ys.length) return [];
+			if (ys.length > 1 && depth < 6) return [].concat.apply([], ys.map(function (s) { return cut({ x: r.x, y: s[0], w: r.w, h: s[1] - s[0] }, depth + 1); }));
+			var y0 = ys[0][0], y1 = ys[0][1];
+			var xs = runs(r.x, r.x + r.w, function (x) { return colClear(x, y0, y1); })
+				.filter(function (s) { return s[1] - s[0] >= minW; });
+			if (!xs.length) return [];
+			if (rtl) xs.reverse();
+			if (xs.length > 1 && depth < 6) return [].concat.apply([], xs.map(function (s) { return cut({ x: s[0], y: y0, w: s[1] - s[0], h: y1 - y0 }, depth + 1); }));
+			return [{ x: xs[0][0], y: y0, w: xs[0][1] - xs[0][0], h: y1 - y0 }];
+		};
+		var found = cut({ x: 0, y: 0, w: w, h: hgt }, 0);
+		var area = found.reduce(function (a, r) { return a + r.w * r.h; }, 0);
+		if (found.length < 2 || found.length > 16 || area < w * hgt * 0.4) return null;
+		return found.map(function (r) { return { x: r.x / w, y: r.y / hgt, w: r.w / w, h: r.h / hgt }; });
+	}
+
+	// A comic's pages as one long strip (webtoons): each page's box holds its
+	// shape (o.ratios[i], or the last one known, or 2 / 3) until it's shown,
+	// pages are shown as they come near and let go of far away. o.box, o.n;
+	// o.url(i) -> a promise of page i's src (from 1); o.drop(src): let go of
+	// one; o.alive(); o.fail(i, e). -> {strips, stop()}.
+	function comicStrip(o) {
+		var strips = [], ratio = "2 / 3", urls = {};
+		o.box.classList.add("cbz", "scroll");
+		for (var i = 0; i < o.n; i++) {
+			var sz = o.ratios && o.ratios[i];
+			if (sz && sz.w > 0 && sz.h > 0) ratio = sz.w + " / " + sz.h;
+			var d = document.createElement("div"), img = document.createElement("img");
+			d.className = "cbzstrip";
+			img.alt = "Page " + (i + 1);
+			img.decoding = "async";
+			d.style.aspectRatio = ratio;
+			d.dataset.n = String(i + 1);
+			d.append(img);
+			strips.push(d);
+			o.box.appendChild(d);
+		}
+		var show = function (d) {
+			var i = Number(d.dataset.n), img = d.firstChild;
+			if (urls[i]) return;
+			urls[i] = o.url(i);
+			urls[i].then(function (src) {
+				if (!o.alive() || !d.want) return;
+				img.onload = function () {
+					// A page whose size wasn't known (or was turned by its EXIF)
+					// gets its real shape now.
+					var r = img.naturalWidth + " / " + img.naturalHeight;
+					if (img.naturalWidth && d.style.aspectRatio !== r && Math.abs(img.naturalWidth / img.naturalHeight - d.clientWidth / d.clientHeight) > 0.01) d.style.aspectRatio = r;
+				};
+				img.src = src;
+			}, function (e) { if (o.alive() && o.fail) o.fail(i, e); });
+		};
+		var hide = function (d) {
+			var i = Number(d.dataset.n);
+			if (!urls[i]) return;
+			if (o.drop) urls[i].then(o.drop, function () {});
+			delete urls[i];
+			d.firstChild.removeAttribute("src");
+		};
+		var io = new IntersectionObserver(function (entries) {
+			entries.forEach(function (e) {
+				e.target.want = e.isIntersecting;
+				if (e.isIntersecting) show(e.target); else hide(e.target);
+			});
+		}, { rootMargin: "200% 0px" });
+		strips.forEach(function (d) { io.observe(d); });
+		return { strips: strips, stop: function () { io.disconnect(); strips.forEach(hide); } };
+	}
+
+	// A comic one page at a time: the page, then a bar with previous, a
+	// page slider and next. Tap the left or right side (or swipe, or the
+	// arrow keys) to turn; the middle switches between the whole page on
+	// screen and page width (scroll down for the rest). Right to left
+	// (o.rtl, manga): the bar is mirrored and taps, swipes and arrows turn
+	// the other way. Guided view goes panel by panel (findPanels), and the
+	// middle pulls back to the whole page and back in.
+	// o.box, o.n, o.rtl, o.url(i), o.drop(src), o.alive(), o.fail(i, e);
+	// o.warm: load the next pages' images ahead (from a server); o.btn: the
+	// page's button class; o.guided, o.fitw: how it starts; o.fitChanged(w);
+	// o.turned(i, byReader): a page shown (byReader: the reader turned it,
+	// not the saved place being put back); o.label(i, panel): what the page
+	// shows as where it is ("panel 2/5" or ""); o.room(): the space above
+	// the page (a pinned header); o.keysOff(): a menu is open.
+	// -> {go(i, byReader), setGuided(on), stop()}.
+	function comicPages(o) {
+		var n = o.n, rtl = !!o.rtl, guided = !!o.guided, offs = [];
+		var on = function (t, ev, fn, opt) { t.addEventListener(ev, fn, opt); offs.push(function () { t.removeEventListener(ev, fn, opt); }); };
+		o.box.classList.add("cbz");
+		o.box.classList.toggle("fitw", !!o.fitw);
+		o.box.classList.toggle("guided", guided);
+		var box = document.createElement("div"), img = document.createElement("img");
+		box.className = "cbzpage";
+		img.alt = "";
+		box.append(img);
+		var btn = function (label, aria, fn) {
+			var b = document.createElement("button");
+			b.type = "button";
+			b.className = o.btn || "";
+			b.textContent = label;
+			b.setAttribute("aria-label", aria);
+			b.addEventListener("click", fn);
+			return b;
+		};
+		var prev = btn("‹", "Previous page", function () { step(-1); }), next = btn("›", "Next page", function () { step(1); });
+		var slider = document.createElement("input");
+		slider.type = "range";
+		slider.min = 1;
+		slider.max = n;
+		slider.setAttribute("aria-label", "Page");
+		slider.addEventListener("change", function () { go(Number(slider.value), true); });
+		var bar = document.createElement("div");
+		bar.className = "cbzbar";
+		if (rtl) bar.dir = "rtl";
+		bar.append(prev, slider, next);
+		o.box.append(box, bar);
+		var urls = {}, cur = 0;
+		// The panels of the page showing (null: shown whole), which one is on
+		// screen, and whether a middle tap pulled back to the page.
+		var g = { panels: null, at: 0, whole: false, found: {} };
+		var url = function (i) {
+			if (!urls[i]) urls[i] = o.url(i);
+			return urls[i];
+		};
+		// Keeps two pages back and three ahead; lets the rest go.
+		var keepNear = function (c) {
+			Object.keys(urls).forEach(function (k) {
+				if (k < c - 2 || k > c + 3) { if (o.drop) urls[k].then(o.drop, function () {}); delete urls[k]; }
+			});
+			for (var k = c + 1; k <= Math.min(n, c + 3); k++) url(k).then(function (src) { if (o.warm) new Image().src = src; }, function () {});
+		};
+		var label = function () { o.label(cur, guided && g.panels && !g.whole ? "panel " + (g.at + 1) + "/" + g.panels.length : ""); };
+		async function go(i, byReader, last) {
+			i = Math.min(n, Math.max(1, i));
+			if (i === cur) return;
+			cur = i;
+			slider.value = i;
+			prev.disabled = i === 1;
+			next.disabled = i === n;
+			o.turned(i, !!byReader);
+			label();
+			keepNear(i);
+			try {
+				var src = await url(i);
+				if (!o.alive() || cur !== i) return;
+				if (guided) img.style.visibility = "hidden";
+				img.src = src;
+				img.alt = "Page " + i;
+				if (byReader) window.scrollTo(0, 0);
+				if (guided) await guide(i, last);
+			} catch (e) {
+				if (o.alive() && cur === i && o.fail) o.fail(i, e);
+			}
+		}
+		// Next or previous: a panel in guided view (a page past the first or
+		// last one), else a page.
+		function step(dir) {
+			if (guided && g.panels && !g.whole) {
+				var k = g.at + dir;
+				if (k >= 0 && k < g.panels.length) { g.at = k; place(); return; }
+			}
+			if (guided && g.whole && g.panels) { g.whole = false; if (dir < 0) { place(); return; } }
+			go(cur + dir, true, dir < 0);
+		}
+		async function guide(i, last) {
+			if (!img.complete || !img.naturalWidth) {
+				await new Promise(function (res) { img.onload = img.onerror = function () { img.onload = img.onerror = null; res(); }; });
+			}
+			if (!o.alive() || cur !== i) return;
+			if (!(i in g.found)) g.found[i] = findPanels(img, rtl);
+			g.panels = g.found[i];
+			g.at = g.panels && last ? g.panels.length - 1 : 0;
+			g.whole = false;
+			place();
+			img.style.visibility = "";
+		}
+		// Fit the panel (or the page) to the frame, centered, with a little room.
+		function place() {
+			if (!guided || !img.naturalWidth) { img.style.transform = ""; img.style.width = ""; img.style.height = ""; return; }
+			var W = box.clientWidth, H = box.clientHeight, nw = img.naturalWidth, nh = img.naturalHeight;
+			var r = g.panels && !g.whole ? g.panels[g.at] : { x: 0, y: 0, w: 1, h: 1 };
+			var pad = g.panels && !g.whole ? 0.012 : 0;
+			var rx = Math.max(0, r.x - pad), ry = Math.max(0, r.y - pad), rw = Math.min(1 - rx, r.w + pad * 2), rh = Math.min(1 - ry, r.h + pad * 2);
+			var sc = Math.min(W / (rw * nw), H / (rh * nh));
+			var tx = W / 2 - (rx + rw / 2) * nw * sc, ty = H / 2 - (ry + rh / 2) * nh * sc;
+			img.style.width = nw + "px";
+			img.style.height = nh + "px";
+			img.style.transform = "translate(" + tx + "px," + ty + "px) scale(" + sc + ")";
+			label();
+		}
+		function setGuided(v) {
+			guided = !!v;
+			o.box.classList.toggle("guided", guided);
+			g.found = {};
+			g.whole = false;
+			if (guided) guide(cur, false); else { g.panels = null; place(); label(); }
+		}
+		function fit() { o.box.style.setProperty("--cbz-h", Math.max(200, window.innerHeight - (o.room ? o.room() : 0) - bar.offsetHeight - 24) + "px"); }
+		fit();
+		var frame = 0;
+		on(window, "resize", function () { if (!frame) frame = requestAnimationFrame(function () { frame = 0; fit(); place(); }); });
+		on(box, "click", function (e) {
+			var x = e.clientX / window.innerWidth;
+			if (x < 0.35) step(rtl ? 1 : -1);
+			else if (x > 0.65) step(rtl ? -1 : 1);
+			else if (guided) { if (g.panels) { g.whole = !g.whole; place(); } }
+			else { var w = o.box.classList.toggle("fitw"); if (o.fitChanged) o.fitChanged(w); }
+		});
+		var swipe = null;
+		on(box, "touchstart", function (e) {
+			var t = e.touches[0], zoomed = window.visualViewport && window.visualViewport.scale > 1.05;
+			swipe = e.touches.length === 1 && !zoomed && t.clientX > 24 && t.clientX < window.innerWidth - 24 ? { x: t.clientX, y: t.clientY, at: Date.now() } : null;
+		}, { passive: true });
+		on(box, "touchend", function (e) {
+			if (!swipe) return;
+			var t = e.changedTouches[0], dx = t.clientX - swipe.x, dy = t.clientY - swipe.y, quick = Date.now() - swipe.at < 700;
+			swipe = null;
+			if (!quick || Math.abs(dx) < 50 || Math.abs(dx) < 2 * Math.abs(dy)) return;
+			e.preventDefault();
+			step((dx < 0) !== rtl ? 1 : -1);
+		});
+		on(box, "touchcancel", function () { swipe = null; }, { passive: true });
+		on(document, "keydown", function (e) {
+			if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || (o.keysOff && o.keysOff())) return;
+			if (e.target.closest && e.target.closest("input, textarea, select, [contenteditable]")) return;
+			var dir = e.key === "j" || e.key === "PageDown" ? 1 : e.key === "k" || e.key === "PageUp" ? -1
+				: e.key === "ArrowRight" ? (rtl ? -1 : 1) : e.key === "ArrowLeft" ? (rtl ? 1 : -1) : 0;
+			if (!dir) return;
+			e.preventDefault();
+			step(dir);
+		});
+		return {
+			go: go,
+			setGuided: setGuided,
+			stop: function () {
+				offs.forEach(function (f) { f(); });
+				if (o.drop) Object.keys(urls).forEach(function (k) { urls[k].then(o.drop, function () {}); });
+			}
+		};
+	}
+
+	return { pdfjs: pdfjs, pdfOpen: pdfOpen, pdfPages: pdfPages, findPanels: findPanels, comicStrip: comicStrip, comicPages: comicPages };
 })();`;
 
 // The reader parts' look, the same in both pages (with PLAYER_CSS). How dark
@@ -8705,6 +8997,19 @@ const READER_CSS = String.raw`
 	/* Positioned, so a drawn page covers its number. */
 	.pdfpage canvas { position: relative; display: block; width: 100%; height: 100%; }
 	.pdfpage .pn { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); color: var(--muted); font-size: 14px; }
+	/* Comics: one page at a time (cbzpage, with cbzbar under it) or a strip (scroll). */
+	.cbz { display: flex; flex-direction: column; align-items: center; padding: 8px 0 24px; -webkit-user-select: none; user-select: none; }
+	.cbzpage { width: 100%; min-height: 40vh; display: flex; align-items: center; justify-content: center; cursor: pointer; touch-action: pan-y pinch-zoom; }
+	.cbzpage img { display: block; width: 100%; height: var(--cbz-h, 80vh); object-fit: contain; }
+	.cbz.fitw .cbzpage img { height: auto; max-width: 1100px; }
+	.cbz.guided .cbzpage { position: relative; height: var(--cbz-h, 80vh); overflow: hidden; touch-action: pan-y; }
+	.cbz.guided .cbzpage img { position: absolute; left: 0; top: 0; max-width: none; object-fit: fill; transform-origin: 0 0; transition: transform .3s ease; }
+	@media (prefers-reduced-motion: reduce) { .cbz.guided .cbzpage img { transition: none; } }
+	.cbz.scroll { padding: 0 0 24px; }
+	.cbzstrip { width: 100%; max-width: 800px; }
+	.cbzstrip img { display: block; width: 100%; height: 100%; }
+	.cbzbar { display: flex; align-items: center; gap: 10px; width: 100%; max-width: 640px; padding: 10px 16px 0; font-family: var(--sans); }
+	.cbzbar input { flex: 1; min-width: 0; }
 `;
 
 // The player bar's look, the same in both pages (the __PLAYER_CSS__ line in
@@ -8977,11 +9282,17 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	.pvtext hr { border: 0; margin: 34px 0; text-align: center; height: 1em; }
 	.pvtext hr::before { content: "\2042"; color: var(--muted); font-size: 18px; }
 	.pvpages { display: flex; flex-direction: column; align-items: center; gap: 14px; }
-	.pvpages img, .pvpages .pvpdf { display: block; width: 100%; max-width: 720px; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.22); border-radius: 2px; }
+	.pvpages .pvpdf { display: block; width: 100%; max-width: 720px; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.22); border-radius: 2px; }
 	/* A PDF page's box, canvas and number are the shared reader parts (READER_CSS), as in the app. */
 	.pvpages .pvpdf { background: var(--card); }
-	/* A page not loaded yet holds a comic page's usual shape, so the place can be found before the pages above it load. */
-	.pvpages img { height: auto; aspect-ratio: auto 2 / 3; max-width: 600px; }
+	/* A comic: the shared view (READER_CSS), with the page's own buttons. */
+	.pvcomic { margin: 0 -16px; }
+	.cbzbar button { appearance: none; border: 1px solid var(--line); background: var(--card); color: var(--fg); border-radius: 10px; min-width: 44px; min-height: 40px; font: 20px/1 var(--sans); cursor: pointer; }
+	.cbzbar button:disabled { opacity: .4; cursor: default; }
+	.cbzbar input { accent-color: var(--accent); }
+	.cbzstrip { margin: 0 auto; }
+	:root[data-theme=dark] .cbz img { filter: brightness(.88); }
+	@media (prefers-color-scheme: dark) { :root:not([data-theme]) .cbz img { filter: brightness(.88); } }
 	.linkbtn { appearance: none; border: 0; background: none; padding: 0; color: var(--accent); font: inherit; text-decoration: underline; cursor: pointer; }
 	.pvmore { text-align: center; font-size: 14px; margin: 22px 0; min-height: 1em; }
 	/* Listening to an audiobook, laid out like the app's player page: a square cover, the chapter playing and a slider across it, the controls, then every chapter. */
@@ -9114,9 +9425,7 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	:root[data-theme=sepia], :root:has(body.landing) { --bg: #f4ecd8; --fg: #3b3024; --muted: #7b6c58; --line: #e2d6bb; --card: #f9f2e2; --sel: #eadfc4; --accent: #8a4b14; --on-accent: #fff; color-scheme: light; }
 	:root[data-theme=light] { --bg: #fbfaf7; --fg: #1f1d1a; --muted: #6b665e; --line: #e4e0d8; --card: #ffffff; --sel: #ece8df; --accent: #8a4b14; --on-accent: #fff; }
 	:root[data-theme=dark] { --bg: #1b1814; --fg: #e9e1d3; --muted: #a69a87; --line: #3a332a; --card: #241f1a; --sel: #3a3128; --accent: #e0a066; --on-accent: #1b1814; color-scheme: dark; }
-	/* Dark and Moon dim a comic's pages, and flip a PDF's paper pages dark while art keeps its colours (as in the app); Sepia tints them. */
-	:root[data-theme=dark] .pvpages img { filter: brightness(.88); }
-	@media (prefers-color-scheme: dark) { :root:not([data-theme]) .pvpages img { filter: brightness(.88); } }
+	/* Dark and Moon flip a PDF's paper pages dark while art keeps its colours (as in the app); Sepia tints them. */
 	:root[data-theme=dark] .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); }
 	@media (prefers-color-scheme: dark) { :root:not([data-theme]) .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); } }
 	:root[data-theme=sepia] .pdfpage canvas { filter: sepia(.5) brightness(.96); }
@@ -9380,6 +9689,9 @@ __PLAYER_CSS__
 		<div class="seg" role="group" aria-label="Page turn"><button type="button" data-k="turn" data-v="slide">Slide</button><button type="button" data-k="turn" data-v="off">Off</button></div>
 		<p class="dhint muted">Tap the right or left side, or swipe, to turn. Off turns at once, and is used anyway when your device is set to reduce motion.</p>
 	</div>
+	<h3>Comics</h3>
+	<div class="seg" role="group" aria-label="Comics"><button type="button" data-k="comic" data-v="whole">Whole page</button><button type="button" data-k="comic" data-v="panels">Panel by panel</button></div>
+	<p class="dhint muted">Panel by panel (guided view) moves through a page's panels in order, as in the app; the middle of the page pulls back to the whole page. Pages without clear panels show whole.</p>
 	<h3>Keep screen on</h3>
 	<div class="seg" role="group" aria-label="Keep screen on"><button type="button" data-k="awake" data-v="on">On</button><button type="button" data-k="awake" data-v="off">Off</button></div>
 	<p class="dhint muted">While a book is open to read or listen to, so it doesn't dim and lock. Car mode always keeps it on.</p>
@@ -10294,7 +10606,8 @@ var disp = {
 	margin: DISP_MARGINS[read("dispMargin")] ? read("dispMargin") : "normal",
 	awake: read("dispAwake") !== "off",
 	pages: read("dispPages") === "pages" ? "pages" : "scroll",
-	turn: read("dispTurn") === "off" ? "off" : "slide"
+	turn: read("dispTurn") === "off" ? "off" : "slide",
+	comic: read("dispComic") === "panels" ? "panels" : "whole"
 };
 function applyTheme() {
 	var root = document.documentElement;
@@ -10321,11 +10634,12 @@ function applyText() {
 }
 function setDisp(k, v) {
 	disp[k] = v;
-	store({ theme: "dispTheme", size: "dispSize", font: "dispFont", line: "dispLine", margin: "dispMargin", awake: "dispAwake", pages: "dispPages", turn: "dispTurn" }[k],
+	store({ theme: "dispTheme", size: "dispSize", font: "dispFont", line: "dispLine", margin: "dispMargin", awake: "dispAwake", pages: "dispPages", turn: "dispTurn", comic: "dispComic" }[k],
 		k === "awake" ? (v ? "on" : "off") : String(v));
 	if (k === "theme") applyTheme();
 	else if (k === "awake") keepAwake();
 	else if (k === "pages") { if (v === "pages") pager.start(); else pager.stop(); }
+	else if (k === "comic" && pv && pv.comic) pv.comic.setGuided(v === "panels");
 	applyText();
 }
 function paintDisp() {
@@ -11752,24 +12066,54 @@ function pagePlace(b, pages) {
 	var n = Number(read("read:" + b.id));
 	return Number.isInteger(n) && n > 1 && n <= pages.length ? pages[n - 1] : null;
 }
-function previewComic(sess, b, d) {
-	var box = h("div", "pvpages"), pages = [];
-	store("pages:" + b.id, String(d.pages));
-	for (var i = 0; i < d.pages; i++) {
-		var img = h("img");
-		img.alt = "Page " + (i + 1);
-		img.loading = "lazy";
-		img.decoding = "async";
-		img.dataset.place = String(i + 1);
-		img.src = "/api/family/books/" + b.id + "/preview/page/" + i;
-		pages.push(img);
-		box.append(img);
-	}
+// A comic, as in the app (RR.comicPages and RR.comicStrip, the shared
+// reader parts): one page at a time, right to left for manga, or one long
+// strip for a webtoon, as the app has it (or a strip when its first pages
+// are much taller than wide). Each page comes from the server on its own.
+async function previewComic(sess, b, d) {
+	var n = d.pages, page = function (i) { return "/api/family/books/" + b.id + "/preview/page/" + (i - 1); };
+	store("pages:" + b.id, String(n));
+	$("pvNote").textContent = n === 1 ? "1 page" : n + " pages";
+	var layout = d.layout || await comicShape(n, page);
+	if (!sess.alive) return;
+	var box = h("div", "pvcomic"), saved = Number(read("read:" + b.id));
+	saved = Number.isInteger(saved) && saved > 1 && saved <= n ? saved : 1;
 	$("pvBody").append(box);
-	$("pvNote").textContent = d.pages === 1 ? "1 page" : d.pages + " pages";
 	previewEnd(b, "That's the end.");
-	goToPlace(pagePlace(b, pages));
-	keepPlace(sess, b, box);
+	var common = { box: box, n: n, url: function (i) { return Promise.resolve(page(i)); }, alive: function () { return sess.alive; },
+		fail: function (i) { $("pvNote").textContent = "Couldn't show page " + i + "."; } };
+	if (layout === "scroll") {
+		var strip = RR.comicStrip(common);
+		sess.cleanup.push(strip.stop);
+		strip.strips.forEach(function (x) { x.dataset.place = x.dataset.n; });
+		goToPlace(saved > 1 ? strip.strips[saved - 1] : null);
+		keepPlace(sess, b, box);
+		return;
+	}
+	var view = sess.comic = RR.comicPages(Object.assign(common, {
+		rtl: layout === "rtl", warm: true, guided: disp.comic === "panels", fitw: read("dispComicFit") === "width",
+		fitChanged: function (w) { store("dispComicFit", w ? "width" : "page"); },
+		turned: function (i, byReader) { if (byReader) store("read:" + b.id, String(i)); },
+		label: function (i, panel) { $("pvNote").textContent = "Page " + i + " of " + n + (panel ? " · " + panel : ""); },
+		// The Display bar stays pinned at the top once scrolled to the page.
+		room: function () { return $("pvTools").offsetHeight; },
+		keysOff: function () { return $("disp").open; }
+	}));
+	sess.cleanup.push(view.stop);
+	view.go(saved, false);
+}
+// Much taller than wide (about 1:2 or more) is a webtoon's strips. The cover
+// is skipped when there are pages enough, since it's often a normal shape.
+function comicShape(n, page) {
+	var look = n > 3 ? [2, 3, 4] : [1], tall = 0;
+	return Promise.all(look.map(function (i) {
+		return new Promise(function (ok) {
+			var img = new Image();
+			img.onload = function () { if (img.naturalHeight >= 1.9 * img.naturalWidth) tall++; ok(); };
+			img.onerror = function () { ok(); };
+			img.src = page(i);
+		});
+	})).then(function () { return tall * 2 > look.length ? "scroll" : "pages"; });
 }
 // pdf.js and the pages are the shared reader parts (RR, READER_JS), as in the app.
 function loadPdfJs() { return RR.pdfjs(PDFJS); }
@@ -12800,18 +13144,7 @@ const PAGE = String.raw`<!doctype html>
 	:root[data-theme=dark] .pdfpage canvas:not(.art), :root[data-theme=moon] .pdfpage canvas:not(.art), :root[data-theme=dracula] .pdfpage canvas:not(.art), :root[data-theme=kanagawa] .pdfpage canvas:not(.art), :root[data-theme=tokyonight] .pdfpage canvas:not(.art), :root[data-theme=gruvbox] .pdfpage canvas:not(.art), :root[data-theme=monokai] .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); }
 	@media (prefers-color-scheme: dark) { :root:not([data-theme]) .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); } }
 	:root[data-theme=sepia] .pdfpage canvas { filter: sepia(.5) brightness(.96); }
-	.cbz { display: flex; flex-direction: column; align-items: center; padding: 8px 0 24px; -webkit-user-select: none; user-select: none; }
-	.cbzpage { width: 100%; min-height: 40vh; display: flex; align-items: center; justify-content: center; cursor: pointer; touch-action: pan-y pinch-zoom; }
-	.cbzpage img { display: block; width: 100%; height: var(--cbz-h, 80vh); object-fit: contain; }
-	.cbz.fitw .cbzpage img { height: auto; max-width: 1100px; }
-	.cbz.guided .cbzpage { position: relative; height: var(--cbz-h, 80vh); overflow: hidden; touch-action: pan-y; }
-	.cbz.guided .cbzpage img { position: absolute; left: 0; top: 0; max-width: none; object-fit: fill; transform-origin: 0 0; transition: transform .3s ease; }
-	@media (prefers-reduced-motion: reduce) { .cbz.guided .cbzpage img { transition: none; } }
-	.cbz.scroll { padding: 0 0 24px; }
-	.cbzstrip { width: 100%; max-width: 800px; }
-	.cbzstrip img { display: block; width: 100%; height: 100%; }
-	.cbzbar { display: flex; align-items: center; gap: 10px; width: 100%; max-width: 640px; padding: 10px 16px 0; font-family: var(--sans); }
-	.cbzbar input { flex: 1; min-width: 0; }
+	/* A comic's pages, strip and bar are the shared reader parts (READER_CSS). */
 	.loading { color: var(--muted); text-align: center; padding: 40px 16px; font-family: var(--sans); }
 
 	/* Podcasts: the shows' artwork, a drawn tile where a show has none, each
@@ -22991,73 +23324,8 @@ async function zipEntryBlob(u8, e) {
 	var out = await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();
 	return new Blob([out], { type: e.type });
 }
-// Guided view: panel by panel. Comic files carry no panel data, so the
-// panels are found here: the page's margin color (white or black) is taken
-// as the gutter color, then the page is cut along rows, then columns, that
-// are all gutter, over and over (an "XY cut"). That finds classic grids with
-// clean gutters; splash pages, bleeds and overlapping or borderless panels
-// find one panel or a mess, and those pages are shown whole.
 var GUIDED_KEY = "readerComicGuided";
 function guidedOn() { return read(GUIDED_KEY) === "on"; }
-function findPanels(img, rtl) {
-	var nw = img.naturalWidth, nh = img.naturalHeight;
-	if (!nw || !nh) return null;
-	var sc = Math.min(1, 480 / Math.max(nw, nh)), w = Math.max(1, Math.round(nw * sc)), hgt = Math.max(1, Math.round(nh * sc));
-	var cv = document.createElement("canvas");
-	cv.width = w; cv.height = hgt;
-	var cx = cv.getContext("2d", { willReadFrequently: true });
-	cx.drawImage(img, 0, 0, w, hgt);
-	var px;
-	try { px = cx.getImageData(0, 0, w, hgt).data; } catch (e) { return null; }
-	var g = new Uint8Array(w * hgt);
-	for (var i = 0, j = 0; i < g.length; i++, j += 4) g[i] = (px[j] * 299 + px[j + 1] * 587 + px[j + 2] * 114) / 1000;
-	// Gutter color from the page's outer edge.
-	var sum = 0, cnt = 0;
-	for (var x = 0; x < w; x++) { sum += g[x] + g[(hgt - 1) * w + x]; cnt += 2; }
-	for (var y = 0; y < hgt; y++) { sum += g[y * w] + g[y * w + w - 1]; cnt += 2; }
-	var bg = sum / cnt;
-	if (bg > 60 && bg < 195) return null;
-	var white = bg >= 195;
-	var gut = function (v) { return white ? v > 215 : v < 45; };
-	var rowClear = function (y, x0, x1) {
-		var bad = 0, allow = Math.max(1, (x1 - x0) * 0.012);
-		for (var x = x0; x < x1; x++) if (!gut(g[y * w + x]) && ++bad > allow) return false;
-		return true;
-	};
-	var colClear = function (x, y0, y1) {
-		var bad = 0, allow = Math.max(1, (y1 - y0) * 0.012);
-		for (var y = y0; y < y1; y++) if (!gut(g[y * w + x]) && ++bad > allow) return false;
-		return true;
-	};
-	// Runs of not-gutter along one direction, gutters at least minGap thick.
-	var runs = function (from, to, clear) {
-		var out = [], start = -1, gap = 0, minGap = 2;
-		for (var k = from; k < to; k++) {
-			if (clear(k)) { gap++; if (start >= 0 && gap >= minGap) { out.push([start, k - gap + 1]); start = -1; } }
-			else { if (start < 0) start = k; gap = 0; }
-		}
-		if (start >= 0) out.push([start, to - (gap < minGap ? 0 : gap)]);
-		return out;
-	};
-	var minW = w * 0.08, minH = hgt * 0.05;
-	var cut = function (r, depth) {
-		var ys = runs(r.y, r.y + r.h, function (y) { return rowClear(y, r.x, r.x + r.w); })
-			.filter(function (s) { return s[1] - s[0] >= minH; });
-		if (!ys.length) return [];
-		if (ys.length > 1 && depth < 6) return [].concat.apply([], ys.map(function (s) { return cut({ x: r.x, y: s[0], w: r.w, h: s[1] - s[0] }, depth + 1); }));
-		var y0 = ys[0][0], y1 = ys[0][1];
-		var xs = runs(r.x, r.x + r.w, function (x) { return colClear(x, y0, y1); })
-			.filter(function (s) { return s[1] - s[0] >= minW; });
-		if (!xs.length) return [];
-		if (rtl) xs.reverse();
-		if (xs.length > 1 && depth < 6) return [].concat.apply([], xs.map(function (s) { return cut({ x: s[0], y: y0, w: s[1] - s[0], h: y1 - y0 }, depth + 1); }));
-		return [{ x: xs[0][0], y: y0, w: xs[0][1] - xs[0][0], h: y1 - y0 }];
-	};
-	var found = cut({ x: 0, y: 0, w: w, h: hgt }, 0);
-	var area = found.reduce(function (a, r) { return a + r.w * r.h; }, 0);
-	if (found.length < 2 || found.length > 16 || area < w * hgt * 0.4) return null;
-	return found.map(function (r) { return { x: r.x / w, y: r.y / hgt, w: r.w / w, h: r.h / hgt }; });
-}
 // A comic's layout: "pages" (one at a time), "scroll" (webtoon: every page
 // in one long strip) or "rtl" (one at a time, right to left, for manga).
 // Saved on the book (migration 0009). A comic that has none yet gets one
@@ -23168,6 +23436,9 @@ function imageSize(b) {
 // header before anything is shown, so a saved place lands where it should;
 // pages are unpacked as they come near the screen and let go far from it,
 // the way PDF pages are drawn. The place is a page and how far into it.
+// The strip and the one-page view are the shared reader parts (RR, READER_JS),
+// as in the family library; the pages come out of the zip here.
+function cbzUrl(u8, pages) { return function (i) { return zipEntryBlob(u8, pages[i - 1]).then(function (b) { return URL.createObjectURL(b); }); }; }
 async function openCbzScroll(sess, pos, buf, u8, pages) {
 	var n = pages.length, sizes = [];
 	for (var k = 0; k < n; k += 16) {
@@ -23175,53 +23446,16 @@ async function openCbzScroll(sess, pos, buf, u8, pages) {
 		if (!sess.alive) return;
 		sizes = sizes.concat(batch);
 	}
-	var body = $("bookBody"), strips = [], ratio = "2 / 3";
+	var body = $("bookBody");
 	body.textContent = "";
-	body.className = "cbz scroll";
-	for (var i = 0; i < n; i++) {
-		var sz = sizes[i];
-		if (sz && sz.w > 0 && sz.h > 0) ratio = sz.w + " / " + sz.h;
-		var d = h("div", "cbzstrip"), img = h("img");
-		img.alt = "Page " + (i + 1);
-		img.decoding = "async";
-		d.style.aspectRatio = ratio;
-		d.dataset.n = i + 1;
-		d.append(img);
-		strips.push(d);
-		body.appendChild(d);
-	}
-	var urls = {};
-	function show(d) {
-		var i = Number(d.dataset.n), img = d.firstChild;
-		if (urls[i]) return;
-		urls[i] = zipEntryBlob(u8, pages[i - 1]).then(function (b) { return URL.createObjectURL(b); });
-		urls[i].then(function (src) {
-			if (!sess.alive || !d.want) return;
-			img.onload = function () {
-				// A page whose size wasn't in its header (or was turned by its
-				// EXIF) gets its real shape now.
-				var r = img.naturalWidth + " / " + img.naturalHeight;
-				if (img.naturalWidth && d.style.aspectRatio !== r && Math.abs(img.naturalWidth / img.naturalHeight - d.clientWidth / d.clientHeight) > 0.01) d.style.aspectRatio = r;
-			};
-			img.src = src;
-		}, function (e) { if (sess.alive) toast("Couldn't show page " + i + ": " + e.message); });
-	}
-	function hide(d) {
-		var i = Number(d.dataset.n);
-		if (!urls[i]) return;
-		urls[i].then(URL.revokeObjectURL, function () {});
-		delete urls[i];
-		d.firstChild.removeAttribute("src");
-	}
-	var io = new IntersectionObserver(function (entries) {
-		entries.forEach(function (e) {
-			e.target.want = e.isIntersecting;
-			if (e.isIntersecting) show(e.target); else hide(e.target);
-		});
-	}, { rootMargin: "200% 0px" });
-	strips.forEach(function (d) { io.observe(d); });
-	sess.cleanup.push(function () { io.disconnect(); strips.forEach(hide); });
-	var list = { pages: strips };
+	body.className = "";
+	var shown = RR.comicStrip({
+		box: body, n: n, ratios: sizes, url: cbzUrl(u8, pages), drop: URL.revokeObjectURL,
+		alive: function () { return sess.alive; },
+		fail: function (i, e) { toast("Couldn't show page " + i + ": " + e.message); }
+	});
+	sess.cleanup.push(shown.stop);
+	var strips = shown.strips, list = { pages: strips };
 	var track = function () {
 		if (sess.restoring) return;
 		var c = pdfCurrent(list);
@@ -23243,160 +23477,28 @@ async function openCbzScroll(sess, pos, buf, u8, pages) {
 	if (page > 1 || pos.pf > 0) sess.jump(pos);
 }
 async function openCbzPages(sess, pos, buf, u8, pages, rtl) {
-	var n = pages.length;
-	var body = $("bookBody");
+	var n = pages.length, body = $("bookBody");
 	body.textContent = "";
-	body.className = "cbz" + (read("readerComicFit") === "width" ? " fitw" : "") + (guidedOn() ? " guided" : "");
-	var box = h("div", "cbzpage"), img = h("img");
-	img.alt = "";
-	box.append(img);
-	// Right to left: the bar is mirrored (so the next page's button is on
-	// the left, its arrow turned by the browser, and the slider starts on
-	// the right), and taps, swipes and
-	// arrow keys turn the other way.
-	var prev = button("‹", "btn", function () { step(-1); }), next = button("›", "btn", function () { step(1); });
-	prev.setAttribute("aria-label", "Previous page");
-	next.setAttribute("aria-label", "Next page");
-	var slider = h("input");
-	slider.type = "range";
-	slider.min = 1;
-	slider.max = n;
-	slider.setAttribute("aria-label", "Page");
-	slider.addEventListener("change", function () { go(Number(slider.value), true); });
-	var bar = h("div", "cbzbar");
-	if (rtl) bar.dir = "rtl";
-	bar.append(prev, slider, next);
-	body.append(box, bar);
-	var urls = {}, cur = 0;
-	// Guided view: the panels of the page showing (null: shown whole), which
-	// one is on screen, and whether a middle tap pulled back to the page.
-	var g = { panels: null, at: 0, whole: false, found: {} };
-	function url(i) {
-		if (!urls[i]) urls[i] = zipEntryBlob(u8, pages[i - 1]).then(function (b) { return URL.createObjectURL(b); });
-		return urls[i];
-	}
-	function comicLabel(i) { return posLabel(sess, { page: i, pages: n, f: i / n }); }
-	// Keeps two pages back and three ahead unpacked; lets the rest go.
-	function keepNear(c) {
-		Object.keys(urls).forEach(function (k) {
-			if (k < c - 2 || k > c + 3) { urls[k].then(URL.revokeObjectURL, function () {}); delete urls[k]; }
-		});
-		for (var k = c + 1; k <= Math.min(n, c + 3); k++) url(k).catch(function () {});
-	}
-	// byReader: a turn the reader made (saved, and can mark the comic finished),
-	// not the saved place being put back.
-	async function go(i, byReader, last) {
-		i = clamp(i, 1, n);
-		if (i === cur) return;
-		cur = i;
-		slider.value = i;
-		prev.disabled = i === 1;
-		next.disabled = i === n;
-		setProgress(comicLabel(i));
-		if (byReader) {
+	body.className = "";
+	var view = RR.comicPages({
+		box: body, n: n, rtl: rtl, url: cbzUrl(u8, pages), drop: URL.revokeObjectURL, btn: "btn",
+		guided: guidedOn(), fitw: read("readerComicFit") === "width",
+		fitChanged: function (w) { store("readerComicFit", w ? "width" : null); },
+		alive: function () { return sess.alive; },
+		fail: function (i, e) { toast("Couldn't show page " + i + ": " + e.message); },
+		turned: function (i, byReader) {
+			if (!byReader) return;
 			savePosition(sess, { page: i, pages: n, f: Math.round(i / n * 1e4) / 1e4 });
 			if (i === n) reachedEnd(sess);
-		}
-		keepNear(i);
-		try {
-			var src = await url(i);
-			if (!sess.alive || cur !== i) return;
-			if (guidedOn()) img.style.visibility = "hidden";
-			img.src = src;
-			img.alt = "Page " + i;
-			if (byReader) window.scrollTo(0, 0);
-			if (guidedOn()) await guide(i, last);
-		} catch (e) {
-			if (sess.alive && cur === i) toast("Couldn't show page " + i + ": " + e.message);
-		}
-	}
-	// Next or previous: a panel in guided view (a page past the first or
-	// last one), else a page.
-	function step(dir) {
-		if (guidedOn() && g.panels && !g.whole) {
-			var k = g.at + dir;
-			if (k >= 0 && k < g.panels.length) { g.at = k; place(); return; }
-		}
-		if (guidedOn() && g.whole && g.panels) { g.whole = false; if (dir < 0) { place(); return; } }
-		go(cur + dir, true, dir < 0);
-	}
-	async function guide(i, last) {
-		if (!img.complete || !img.naturalWidth) {
-			await new Promise(function (res) { img.onload = img.onerror = function () { img.onload = img.onerror = null; res(); }; });
-		}
-		if (!sess.alive || cur !== i) return;
-		if (!(i in g.found)) g.found[i] = findPanels(img, rtl);
-		g.panels = g.found[i];
-		g.at = g.panels && last ? g.panels.length - 1 : 0;
-		g.whole = false;
-		place();
-		img.style.visibility = "";
-	}
-	// Fit the panel (or the page) to the frame, centered, with a little room.
-	function place() {
-		if (!guidedOn() || !img.naturalWidth) { img.style.transform = ""; img.style.width = ""; img.style.height = ""; return; }
-		var W = box.clientWidth, H = box.clientHeight, nw = img.naturalWidth, nh = img.naturalHeight;
-		var r = g.panels && !g.whole ? g.panels[g.at] : { x: 0, y: 0, w: 1, h: 1 };
-		var pad = g.panels && !g.whole ? 0.012 : 0;
-		var rx = Math.max(0, r.x - pad), ry = Math.max(0, r.y - pad), rw = Math.min(1 - rx, r.w + pad * 2), rh = Math.min(1 - ry, r.h + pad * 2);
-		var s = Math.min(W / (rw * nw), H / (rh * nh));
-		var tx = W / 2 - (rx + rw / 2) * nw * s, ty = H / 2 - (ry + rh / 2) * nh * s;
-		img.style.width = nw + "px";
-		img.style.height = nh + "px";
-		img.style.transform = "translate(" + tx + "px," + ty + "px) scale(" + s + ")";
-		setProgress(comicLabel(cur) + (g.panels && !g.whole ? " · panel " + (g.at + 1) + "/" + g.panels.length : ""));
-	}
-	function setGuided(on) {
-		store(GUIDED_KEY, on ? "on" : null);
-		body.classList.toggle("guided", on);
-		g.found = {};
-		g.whole = false;
-		if (on) guide(cur, false); else { g.panels = null; place(); }
-	}
-	sess.cbz = { n: n, buf: buf, go: go, setGuided: setGuided };
-	sess.jump = function (s) { go(s.page || Math.round(s.f * n) || 1, false); window.scrollTo(0, 0); };
-	function fit() { body.style.setProperty("--cbz-h", Math.max(200, window.innerHeight - headerBottom() - bar.offsetHeight - 24) + "px"); }
-	fit();
-	listen(sess, window, "resize", onScrollFrame(function () { fit(); place(); }));
-	// Tap the left or right side to turn; the middle switches between the
-	// whole page on screen and page width (scroll down for the rest).
-	listen(sess, box, "click", function (e) {
-		var x = e.clientX / window.innerWidth;
-		if (x < 0.35) step(rtl ? 1 : -1);
-		else if (x > 0.65) step(rtl ? -1 : 1);
-		else if (guidedOn()) {
-			// In guided view the middle pulls back to the whole page, and back in.
-			if (g.panels) { g.whole = !g.whole; place(); }
-		} else {
-			var w = body.classList.toggle("fitw");
-			store("readerComicFit", w ? "width" : null);
-		}
+		},
+		label: function (i, panel) { setProgress(posLabel(sess, { page: i, pages: n, f: i / n }) + (panel ? " · " + panel : "")); },
+		room: headerBottom,
+		keysOff: function () { return !$("bookMenu").hidden || !$("settings").hidden; }
 	});
-	var swipe = null;
-	listen(sess, box, "touchstart", function (e) {
-		var t = e.touches[0], zoomed = window.visualViewport && window.visualViewport.scale > 1.05;
-		swipe = e.touches.length === 1 && !zoomed && t.clientX > 24 && t.clientX < window.innerWidth - 24 ? { x: t.clientX, y: t.clientY, at: Date.now() } : null;
-	}, { passive: true });
-	listen(sess, box, "touchend", function (e) {
-		if (!swipe) return;
-		var t = e.changedTouches[0], dx = t.clientX - swipe.x, dy = t.clientY - swipe.y, quick = Date.now() - swipe.at < 700;
-		swipe = null;
-		if (!quick || Math.abs(dx) < 50 || Math.abs(dx) < 2 * Math.abs(dy)) return;
-		e.preventDefault();
-		step((dx < 0) !== rtl ? 1 : -1);
-	});
-	listen(sess, box, "touchcancel", function () { swipe = null; }, { passive: true });
-	listen(sess, document, "keydown", function (e) {
-		if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !$("bookMenu").hidden || !$("settings").hidden) return;
-		if (e.target.closest && e.target.closest("input, textarea, select, [contenteditable]")) return;
-		var dir = e.key === "j" || e.key === "PageDown" ? 1 : e.key === "k" || e.key === "PageUp" ? -1
-			: e.key === "ArrowRight" ? (rtl ? -1 : 1) : e.key === "ArrowLeft" ? (rtl ? 1 : -1) : 0;
-		if (!dir) return;
-		e.preventDefault();
-		step(dir);
-	});
-	sess.cleanup.push(function () { Object.keys(urls).forEach(function (k) { urls[k].then(URL.revokeObjectURL, function () {}); }); });
-	await go(pos.page || 1, false);
+	sess.cleanup.push(view.stop);
+	sess.cbz = { n: n, buf: buf, go: view.go, setGuided: function (on) { store(GUIDED_KEY, on ? "on" : null); view.setGuided(on); } };
+	sess.jump = function (s) { view.go(s.page || Math.round(s.f * n) || 1, false); window.scrollTo(0, 0); };
+	await view.go(pos.page || 1, false);
 }
 
 // ---------- .epub reader
