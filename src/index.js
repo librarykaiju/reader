@@ -2776,6 +2776,7 @@ async function addBookFile(env, filename, ext, key, size, uploadTags) {
 			}
 			delete book.r2_key;
 			await env.BOOKS.delete(old.r2_key);
+			await catalogReaderSync(env, old.id);
 			return json({ book, replaced: true });
 		} catch (err) {
 			await env.BOOKS.delete(key);
@@ -2798,6 +2799,7 @@ async function addBookFile(env, filename, ext, key, size, uploadTags) {
 			delete book.r2_key;
 			await uploadGenres(env, book, key);
 		}
+		await catalogReaderSync(env, book.id);
 		return json({ book }, 201);
 	} catch (err) {
 		await env.BOOKS.delete(key);
@@ -3112,6 +3114,7 @@ async function updateBook(request, env, id) {
 	}
 	const { results } = await env.DB.prepare("SELECT tag_id FROM book_tag_links WHERE book_id = ?").bind(id).all();
 	book.tags = results.map((r) => r.tag_id);
+	if (["title", "author", "series", "volume", "tags"].some((k) => body[k] !== undefined)) await catalogReaderSync(env, id);
 	return json({ book });
 }
 
@@ -3502,6 +3505,7 @@ async function tagGenres(request, env, id) {
 	const row = await env.DB.prepare(`SELECT ${BOOK_COLUMNS} FROM books WHERE id = ?`).bind(id).first();
 	const { results } = await env.DB.prepare("SELECT tag_id FROM book_tag_links WHERE book_id = ?").bind(id).all();
 	row.tags = results.map((r) => r.tag_id);
+	await catalogReaderSync(env, id);
 	return json({ book: row, added, from });
 }
 // book: a books row (with r2_key). -> {added: [tag names], from: "file" | "online" | ""}
@@ -3545,6 +3549,7 @@ async function deleteBook(env, id) {
 	if (book.abs_ebook) throw new HttpError(409, "This book comes from Audiobookshelf. Remove it there and it leaves Reader at the next sync.");
 	await env.BOOKS.delete([book.r2_key, coverKey(id), previewKey(id)]);
 	await env.DB.prepare("DELETE FROM books WHERE id = ?").bind(id).run();
+	await catalogReaderGone(env, id);
 	return json({ ok: true });
 }
 
@@ -4725,6 +4730,7 @@ async function absSync(env, { cron = false } = {}) {
 	}
 	for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
 	const ebookSync = await absSyncEbooks(env, ebooks);
+	if (added || ebookSync?.added) await catalogLinkHoldings(env);
 	// Each item's cover file in ABS and when ABS last changed it, for absWarmCovers to tell a new or changed cover.
 	const coverPaths = new Map(items.filter((it) => it.id).map((it) => [it.id, { path: String(it.media?.coverPath || ""), at: Number(it.updatedAt) || 0 }]));
 	return { added, updated, gone, total: seen.size, ebooks: ebookSync, genres: await absGenreTags(env, items), coverPaths, mark };
@@ -6067,6 +6073,7 @@ async function catalogPutEntries(request, env) {
 		return r.cover && (!h || ((!h.cover_key || h.cover_src !== r.cover) && !catEdited(h).includes("cover")));
 	}).map((r) => r.source_id);
 	await catFacetsClear(env);
+	if (source === "abs") await catalogLinkHoldings(env);
 	return json({ saved: rows.length, covers });
 }
 
@@ -6192,6 +6199,93 @@ async function catalogFacets(env) {
 		.sort((a, b) => b.n - a.n || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)).slice(0, CATALOG_GENRES_SHOWN);
 	return { genres, look };
 }
+// ---------------------------------------------------------------------------
+// Holdings and the catalog (migration 0031)
+//
+// A catalog entry is the record of a thing you own; a row in books is a copy
+// Reader can open (a file in R2, or an audiobook or ebook from Audiobookshelf).
+// books.catalog_id links the copy to its record:
+//   * From Audiobookshelf: the agent's entry for the same item (source 'abs',
+//     source_id = abs_id, or abs_ebook up to its ':' for one issue of a folder).
+//     catalogLinkHoldings fills in what isn't linked yet, after each agent
+//     batch for Audiobookshelf and each Reader sync that adds books.
+//   * Uploaded to Reader: an entry of its own, source 'reader', source_id =
+//     the book's id, kept in step by catalogReaderSync whenever the book's
+//     title, author, series, volume or tags change. Fields edited in the
+//     catalog stay as edited, the same as for the agent's entries.
+// Nothing reads the link yet; the Library on the catalog (phase 2) will.
+
+const READER_ABS_REF = "COALESCE(books.abs_id, CASE WHEN instr(books.abs_ebook, ':') > 0 THEN substr(books.abs_ebook, 1, instr(books.abs_ebook, ':') - 1) ELSE books.abs_ebook END)";
+function catalogLinkHoldings(env) {
+	// books_unlinked (a partial index) keeps this to the rows without a link.
+	return env.DB.prepare(
+		`UPDATE books SET catalog_id = (SELECT c.id FROM catalog_entries c WHERE c.source = 'abs' AND c.source_id = ${READER_ABS_REF})
+		WHERE catalog_id IS NULL AND (abs_id IS NOT NULL OR abs_ebook IS NOT NULL)`,
+	).run().catch((err) => console.warn("catalog links", err));
+}
+
+// The catalog entry an uploaded book gives (null for one from Audiobookshelf).
+function readerEntryOf(b) {
+	if (!b || b.abs_id || b.abs_ebook) return null;
+	let year = null;
+	try { year = catYear(JSON.parse(b.catalog || "{}").year); } catch {}
+	const tags = (() => { try { return JSON.parse(b.tags || "[]"); } catch { return []; } })();
+	return {
+		type: /\.cbz$/i.test(b.filename || "") ? "comic" : "book",
+		title: b.title || "Untitled",
+		sort_title: null,
+		creators: b.author ? [{ role: "Author", name: b.author }] : [],
+		series: b.series || null,
+		series_no: catNum(b.volume),
+		year,
+		genres: [...new Set(tags.filter((t) => typeof t === "string" && t.toLowerCase() !== HIDE_TAG.toLowerCase()))].slice(0, 20),
+		blurb: b.blurb || null,
+		call_override: null,
+	};
+}
+async function catalogReaderSync(env, id) {
+	try {
+		const b = await env.DB.prepare(
+			`SELECT id, title, filename, author, series, volume, blurb, catalog, created_at, abs_id, abs_ebook, catalog_id,
+				(SELECT json_group_array(t.name) FROM book_tag_links l JOIN book_tags t ON t.id = l.tag_id WHERE l.book_id = books.id) AS tags
+			FROM books WHERE id = ?`,
+		).bind(id).first();
+		const app = readerEntryOf(b);
+		if (!app) return;
+		const cur = await env.DB.prepare("SELECT * FROM catalog_entries WHERE source = 'reader' AND source_id = ?").bind(String(id)).first();
+		// What's been edited in the catalog stays; the rest follows the book.
+		const edited = new Set(cur ? catEdited(cur) : []);
+		const r = { ...app };
+		if (cur) {
+			const was = { ...cur, creators: JSON.parse(cur.creators || "[]"), genres: JSON.parse(cur.genres || "[]") };
+			for (const f of CATALOG_EDIT_FIELDS) if (edited.has(f)) r[f] = was[f];
+		}
+		r.source_library = "Reader";
+		const now = Date.now();
+		const row = await env.DB.prepare(
+			`INSERT INTO catalog_entries (source, source_id, source_library, type, title, sort_title, creators, series, series_no, year, genres, blurb,
+				call_override, cover_key, cover_src, search, added_at, updated_at)
+			VALUES ('reader', ?1, 'Reader', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'book', 'reader', ?12, ?13, ?14)
+			ON CONFLICT (source, source_id) DO UPDATE SET type = excluded.type, title = excluded.title, sort_title = excluded.sort_title,
+				creators = excluded.creators, series = excluded.series, series_no = excluded.series_no, year = excluded.year, genres = excluded.genres,
+				blurb = excluded.blurb, call_override = excluded.call_override, search = excluded.search, gone_at = NULL, updated_at = excluded.updated_at
+			RETURNING id`,
+		).bind(String(id), r.type, r.title, r.sort_title, JSON.stringify(r.creators), r.series, r.series_no, r.year, JSON.stringify(r.genres), r.blurb,
+			r.call_override, catSearch(r), b.created_at || now, now).first();
+		if (row && b.catalog_id !== row.id) await env.DB.prepare("UPDATE books SET catalog_id = ? WHERE id = ?").bind(row.id, id).run();
+		await catFacetsEdit(env, cur || { gone_at: 1 }, { ...r, gone_at: null, edited: null, origin: null });
+	} catch (err) {
+		// The book's own change already went through; the entry catches up on its next change.
+		console.warn("catalog entry for book", id, err);
+	}
+}
+async function catalogReaderGone(env, id) {
+	const cur = await env.DB.prepare("SELECT * FROM catalog_entries WHERE source = 'reader' AND source_id = ? AND gone_at IS NULL").bind(String(id)).first().catch(() => null);
+	if (!cur) return;
+	await env.DB.prepare("UPDATE catalog_entries SET gone_at = ?, updated_at = ? WHERE id = ?").bind(Date.now(), Date.now(), cur.id).run();
+	await catFacetsEdit(env, cur, { ...cur, gone_at: Date.now() });
+}
+
 // An agent batch or run changed entries: count again on the next visit.
 function catFacetsClear(env) {
 	return env.DB.prepare("DELETE FROM sync_state WHERE k = 'catalog_genres' OR k LIKE 'catalog_look:%'").run().catch(() => {});
@@ -6229,6 +6323,7 @@ async function catalogGet(env, id) {
 	for (const k of ["creators", "genres", "details", "children"]) entry[k] = JSON.parse(entry[k] || (k === "details" ? "{}" : "[]"));
 	entry.cover = !!entry.cover_key;
 	entry.v = entry.updated_at;
+	if (entry.source === "reader") entry.link = libraryAppUrl(env) + "/#/book/" + entry.source_id;
 	delete entry.cover_key;
 	// "checked" in edited is the owner's Looks fine (no field), which also takes it off Needs a look.
 	const ed = catEdited(r);
@@ -6247,7 +6342,12 @@ async function catalogGet(env, id) {
 // GET /api/catalog-entries/:id/cover -> the image. The page fetches it with the token and shows it from a blob.
 async function catalogCover(env, id) {
 	const obj = await env.BOOKS.get(`catalog/covers/${id}`);
-	if (!obj) return json({ error: "No cover" }, 404);
+	if (!obj) {
+		// An uploaded book's entry shows the book's own cover until one is set in the catalog.
+		const e = await env.DB.prepare("SELECT source, source_id FROM catalog_entries WHERE id = ?").bind(id).first();
+		if (e?.source === "reader") return bookCover(env, toId(e.source_id));
+		return json({ error: "No cover" }, 404);
+	}
 	return new Response(obj.body, { headers: { "Content-Type": obj.httpMetadata?.contentType || "image/jpeg", "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff" } });
 }
 
@@ -6384,6 +6484,8 @@ async function catalogUnlockCover(env, id) {
 	const row = await env.DB.prepare("SELECT id, source, edited, origin, gone_at FROM catalog_entries WHERE id = ?").bind(id).first();
 	if (!row) throw new HttpError(404, "No such entry");
 	const edited = catEdited(row).filter((f) => f !== "cover"), now = Date.now();
+	// An uploaded book's entry has no app to send a cover back: the book's own shows again.
+	if (row.source === "reader") await env.BOOKS.delete(`catalog/covers/${id}`);
 	await env.DB.batch([
 		env.DB.prepare("UPDATE catalog_entries SET edited = ?, cover_src = NULL, source_updated = NULL, updated_at = ? WHERE id = ?")
 			.bind(edited.length ? JSON.stringify(edited) : null, now, id),
@@ -6841,8 +6943,8 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	paintTheme();
 	var TYPES = [["", "All"], ["movie", "Movies"], ["tv", "TV"], ["music", "Music"], ["video", "Videos"], ["book", "Books"], ["audiobook", "Audiobooks"], ["comic", "Comics"]];
 	var KIND = { movie: "Movie", tv: "TV series", music: "Album", video: "Video", book: "Ebook", audiobook: "Audiobook", comic: "Comic series" };
-	var SOURCE = { plex: "Plex", abs: "Audiobookshelf", komga: "Komga" };
-	var OPEN = { plex: "Open in Plex", abs: "Open in Audiobookshelf", komga: "Open in Komga" };
+	var SOURCE = { plex: "Plex", abs: "Audiobookshelf", komga: "Komga", reader: "Reader" };
+	var OPEN = { plex: "Open in Plex", abs: "Open in Audiobookshelf", komga: "Open in Komga", reader: "Open in Reader" };
 	var INSIDE = { tv: "Seasons", music: "Tracks", audiobook: "Chapters", comic: "Issues", video: "Parts" };
 	// Drawn covers in Rosé Pine Dawn's colors (love, pine, foam, iris, rose, text, subtle), deep enough for light lettering in both themes.
 	var CLOTH = ["#b4637a", "#286983", "#3e7d87", "#7d6898", "#b86f6b", "#575279", "#6d6890", "#3e8fb0", "#9a5468", "#56949f"];

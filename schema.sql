@@ -145,8 +145,13 @@ CREATE TABLE IF NOT EXISTS books (
 	-- An ebook from Audiobookshelf (migration 0019): its item id, or
 	-- "<item id>:<file ino>" for one issue in a folder of comics (absSyncEbooks).
 	-- Its r2_key starts "absbook/", and its file is read from there, not R2.
-	abs_ebook TEXT
+	abs_ebook TEXT,
+	-- The catalog entry this book is a copy of (migration 0031; see "Holdings
+	-- and the catalog" in src/index.js).
+	catalog_id INTEGER
 );
+CREATE INDEX IF NOT EXISTS books_catalog ON books (catalog_id);
+CREATE INDEX IF NOT EXISTS books_unlinked ON books (id) WHERE catalog_id IS NULL;
 
 CREATE UNIQUE INDEX IF NOT EXISTS books_abs_id ON books (abs_id) WHERE abs_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS books_abs_ebook ON books (abs_ebook) WHERE abs_ebook IS NOT NULL;
