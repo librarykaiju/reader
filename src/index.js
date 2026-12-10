@@ -9522,11 +9522,10 @@ ART.comics = ["#9b3a2f", (function () {
 		+ '<g stroke="#9b3a2f" stroke-width="2.2" stroke-linecap="round"><path d="M16 18h20M14 23h24M18 28h14"/></g>'
 		+ '<path d="M10 52h60" stroke="' + INK + '" stroke-width="1.5" opacity=".5"/>';
 })()];
-// Literary Fiction: a fountain pen nib, with a line of ink from its tip.
-ART.literary = ["#4a3b5e", '<path d="M30 2h20v9H30z" fill="' + INK + '" opacity=".85"/><path d="M28 11h24v3c0 11-6 21-12 34-6-13-12-23-12-34z" fill="' + GOLD + '"/>'
-	+ '<path d="M28 14h24" stroke="#4a3b5e" stroke-width="1.2" opacity=".45"/><path d="M40 30v18" stroke="#4a3b5e" stroke-width="1.6"/><circle cx="40" cy="29" r="2.6" fill="#4a3b5e"/>'
-	+ '<path d="M33 18c1 7 3 12 5 17" fill="none" stroke="' + INK + '" stroke-width="1.4" stroke-linecap="round" opacity=".55"/>'
-	+ '<path d="M40 50c-4 3-10 5-16 3s-10 1-12 3M40 50c5 2 12 2 18 0" fill="none" stroke="' + INK + '" stroke-width="1.6" stroke-linecap="round" opacity=".75"/>'];
+// Literary Fiction: a fountain pen, its body as wide as its nib.
+ART.literary = ["#4a3b5e", '<path d="M28 0h24v13H28z" fill="' + INK + '" opacity=".85"/><path d="M28 13h24v1c0 11-6 21-12 34-6-13-12-23-12-34z" fill="' + GOLD + '"/>'
+	+ '<path d="M40 30v18" stroke="#4a3b5e" stroke-width="1.6"/><circle cx="40" cy="29" r="2.6" fill="#4a3b5e"/>'
+	+ '<path d="M33 19c1 7 3 12 5 17" fill="none" stroke="' + INK + '" stroke-width="1.4" stroke-linecap="round" opacity=".55"/>'];
 // Thriller: a lit fuse on a stick of dynamite.
 ART.thriller = ["#7a2f2a", '<rect x="18" y="30" width="40" height="14" rx="3" fill="' + INK + '"/><g fill="#7a2f2a" opacity=".5"><rect x="26" y="30" width="2" height="14"/><rect x="48" y="30" width="2" height="14"/></g>'
 	+ '<path d="M58 34c6-2 7-8 3-12" fill="none" stroke="' + INK + '" stroke-width="2" stroke-linecap="round" stroke-dasharray="3 2"/>'
@@ -9554,12 +9553,13 @@ ART.gear = ["#2f6b5f", (function () {
 ART.globe = ["#3b5a7a", '<circle cx="40" cy="29" r="17" fill="' + INK + '"/>'
 	+ '<path d="M30 18c3 2 2 5 5 6s3 4 1 6-5 1-6 4 1 5-1 6M45 13c-1 3 1 5 4 5s5 3 4 6-4 3-3 6 4 4 3 7" fill="none" stroke="#3b5a7a" stroke-width="3" stroke-linecap="round" opacity=".55"/>'
 	+ '<ellipse cx="40" cy="29" rx="17" ry="17" fill="none" stroke="' + GOLD + '" stroke-width="2"/><path d="M40 46v4M30 52h20" stroke="' + GOLD + '" stroke-width="3" stroke-linecap="round"/>'];
-// Science Fiction & Fantasy: a flying saucer over a castle.
+// Science Fiction & Fantasy: a flying saucer tilted down, beaming up a castle.
 ART.sff = ["#3b4a6e", '<g fill="' + INK + '" opacity=".7"><circle cx="10" cy="10" r="1"/><circle cx="30" cy="6" r="1.1"/><circle cx="72" cy="40" r="1"/><circle cx="20" cy="26" r=".9"/></g>'
-	+ '<defs><linearGradient id="ufoBeam" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="' + GOLD + '" stop-opacity=".7"/><stop offset="1" stop-color="' + GOLD + '" stop-opacity="0"/></linearGradient></defs><path d="M52 24l-8 24h28l-8-24z" fill="url(#ufoBeam)"/>'
-	+ '<path d="M50 17a8 7 0 0 1 16 0z" fill="#9fc3d9"/><path d="M53 13.5a5 3 0 0 1 5-2.5" fill="none" stroke="' + INK + '" stroke-width="1.2" stroke-linecap="round" opacity=".8"/>'
+	+ '<defs><linearGradient id="ufoBeam" x1="1" y1="0" x2=".3" y2="1"><stop offset="0" stop-color="' + GOLD + '" stop-opacity=".75"/><stop offset="1" stop-color="' + GOLD + '" stop-opacity=".08"/></linearGradient></defs>'
+	+ '<path d="M52 25l14-5-16 33H12z" fill="url(#ufoBeam)"/>'
+	+ '<g transform="rotate(-20 58 19)"><path d="M50 17a8 7 0 0 1 16 0z" fill="#9fc3d9"/><path d="M53 13.5a5 3 0 0 1 5-2.5" fill="none" stroke="' + INK + '" stroke-width="1.2" stroke-linecap="round" opacity=".8"/>'
 	+ '<ellipse cx="58" cy="19.5" rx="15" ry="4.5" fill="' + INK + '"/><ellipse cx="58" cy="22.5" rx="8" ry="2" fill="#8a93a8"/>'
-	+ '<g fill="' + GOLD + '"><circle cx="48" cy="19.5" r="1.3"/><circle cx="54.5" cy="20.5" r="1.3"/><circle cx="61.5" cy="20.5" r="1.3"/><circle cx="68" cy="19.5" r="1.3"/></g>'
+	+ '<g fill="' + GOLD + '"><circle cx="48" cy="19.5" r="1.3"/><circle cx="54.5" cy="20.5" r="1.3"/><circle cx="61.5" cy="20.5" r="1.3"/><circle cx="68" cy="19.5" r="1.3"/></g></g>'
 	+ '<g fill="' + INK + '"><rect x="14" y="36" width="8" height="16"/><path d="M13 36l5-8 5 8z"/><rect x="38" y="36" width="8" height="16"/><path d="M37 36l5-8 5 8z"/>'
 	+ '<path d="M22 40h3v-3h3v3h3v-3h3v3h4v12H22z"/></g><path d="M18 28v-5l5 1.6-5 1.6" fill="' + EMBER + '"/><path d="M28 52v-5a2 2 0 0 1 4 0v5z" fill="#3b4a6e"/>'];
 // Short Stories: three little books fanned out.
