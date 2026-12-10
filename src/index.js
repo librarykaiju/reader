@@ -9523,7 +9523,7 @@ ART.comics = ["#9b3a2f", (function () {
 		+ '<path d="M10 52h60" stroke="' + INK + '" stroke-width="1.5" opacity=".5"/>';
 })()];
 // Literary Fiction: a fountain pen, nib up, its body as wide as its nib.
-ART.literary = ["#4a3b5e", '<g transform="rotate(180 40 30)"><path d="M28 0h24v13H28z" fill="' + INK + '" opacity=".85"/><path d="M28 13h24v1c0 11-6 21-12 34-6-13-12-23-12-34z" fill="' + GOLD + '"/>'
+ART.literary = ["#4a3b5e", '<g transform="rotate(180 40 30)"><path d="M28 0h24v13H28z" fill="#1c1a22"/><path d="M28 13h24v1c0 11-6 21-12 34-6-13-12-23-12-34z" fill="' + GOLD + '"/>'
 	+ '<path d="M40 30v18" stroke="#4a3b5e" stroke-width="1.6"/><circle cx="40" cy="29" r="2.6" fill="#4a3b5e"/>'
 	+ '<path d="M33 19c1 7 3 12 5 17" fill="none" stroke="' + INK + '" stroke-width="1.4" stroke-linecap="round" opacity=".55"/></g>'];
 // Thriller: a lit fuse on a stick of dynamite.
@@ -9555,9 +9555,9 @@ ART.globe = ["#3b5a7a", '<circle cx="40" cy="29" r="17" fill="' + INK + '"/>'
 	+ '<ellipse cx="40" cy="29" rx="17" ry="17" fill="none" stroke="' + GOLD + '" stroke-width="2"/><path d="M40 46v4M30 52h20" stroke="' + GOLD + '" stroke-width="3" stroke-linecap="round"/>'];
 // Science Fiction & Fantasy: a flying saucer tilted down, beaming up a castle.
 ART.sff = ["#3b4a6e", '<g fill="' + INK + '" opacity=".7"><circle cx="10" cy="10" r="1"/><circle cx="30" cy="6" r="1.1"/><circle cx="72" cy="40" r="1"/><circle cx="20" cy="26" r=".9"/></g>'
-	+ '<defs><linearGradient id="ufoBeam" x1=".9" y1="0" x2=".2" y2="1"><stop offset="0" stop-color="' + GOLD + '" stop-opacity=".75"/><stop offset="1" stop-color="' + GOLD + '" stop-opacity=".08"/></linearGradient></defs>'
-	+ '<path d="M49 20l15 5-18 28H8z" fill="url(#ufoBeam)"/>'
-	+ '<g transform="rotate(20 58 19)"><path d="M50 17a8 7 0 0 1 16 0z" fill="#9fc3d9"/><path d="M53 13.5a5 3 0 0 1 5-2.5" fill="none" stroke="' + INK + '" stroke-width="1.2" stroke-linecap="round" opacity=".8"/>'
+	+ '<defs><linearGradient id="ufoBeam" gradientUnits="userSpaceOnUse" x1="50" y1="18" x2="26" y2="52"><stop offset="0" stop-color="' + GOLD + '" stop-opacity=".75"/><stop offset="1" stop-color="' + GOLD + '" stop-opacity=".08"/></linearGradient></defs>'
+	+ '<path d="M41.8 12.1L58.2 23.6 38.3 52H20l-2.1-5.7z" fill="url(#ufoBeam)"/>'
+	+ '<g transform="translate(-6 -4) rotate(35 58 19)"><path d="M50 17a8 7 0 0 1 16 0z" fill="#9fc3d9"/><path d="M53 13.5a5 3 0 0 1 5-2.5" fill="none" stroke="' + INK + '" stroke-width="1.2" stroke-linecap="round" opacity=".8"/>'
 	+ '<ellipse cx="58" cy="19.5" rx="15" ry="4.5" fill="' + INK + '"/><ellipse cx="58" cy="22.5" rx="8" ry="2" fill="#8a93a8"/>'
 	+ '<g fill="' + GOLD + '"><circle cx="48" cy="19.5" r="1.3"/><circle cx="54.5" cy="20.5" r="1.3"/><circle cx="61.5" cy="20.5" r="1.3"/><circle cx="68" cy="19.5" r="1.3"/></g></g>'
 	+ '<g fill="' + INK + '"><rect x="14" y="36" width="8" height="16"/><path d="M13 36l5-8 5 8z"/><rect x="38" y="36" width="8" height="16"/><path d="M37 36l5-8 5 8z"/>'
