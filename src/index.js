@@ -9690,7 +9690,26 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	.shelfbtn:hover, .shelfbtn:focus-visible { border-color: var(--accent); color: var(--accent); }
 	.shelfbtn[hidden] { display: none; }
 	#themeBtn svg { width: 20px; height: 20px; fill: none; stroke: currentColor; }
-	@media (max-width: 560px) { .headrow { flex-wrap: wrap; } .headrow .logo { width: 52px; height: 52px; border-radius: 12px; } .headtext { order: 1; flex-basis: 100%; } .headrow .logo { margin-right: auto; } }
+	/* On a phone the three buttons fold into one menu, and the title shrinks to stay beside the mark. */
+	#headMenuBtn, .headmenu-pop { display: none; }
+	.headmenu { position: relative; flex: none; }
+	.headmenu-pop { position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; min-width: 190px; padding: 6px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); box-shadow: 0 6px 24px rgba(0,0,0,.18); }
+	.headmenu-pop a, .headmenu-pop button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 0 12px; border: 0; border-radius: 8px; background: none; color: var(--fg); font: 500 15px/1 var(--sans); text-align: left; text-decoration: none; cursor: pointer; }
+	.headmenu-pop a:hover, .headmenu-pop button:hover, .headmenu-pop a:focus-visible, .headmenu-pop button:focus-visible { background: var(--sel); outline: none; }
+	.headmenu-pop svg { width: 20px; height: 20px; flex: none; }
+	.headmenu-pop [hidden] { display: none; }
+	.headmenu-pop .hmi-shelf svg, .headmenu-pop .hmi-theme svg { fill: none; stroke: currentColor; }
+	.headmenu-pop .hmi-gear svg { fill: currentColor; }
+	#headMenuBtn svg { width: 22px; height: 22px; fill: currentColor; }
+	@media (max-width: 560px) {
+		.headrow { gap: 10px; align-items: center; }
+		.headrow .logo { width: 48px; height: 48px; border-radius: 11px; }
+		.headtext h1 { font-size: clamp(19px, 6.2vw, 26px); line-height: 1.1; }
+		.headtext .sub { font-size: 13px; }
+		.headrow > #shelfBtn, .headrow > #themeBtn, .headrow > #gear { display: none; }
+		#headMenuBtn { display: grid; }
+		.headmenu-pop:not([hidden]) { display: block; }
+	}
 	.gear { flex: none; appearance: none; width: 44px; height: 44px; margin-top: 2px; border: 1px solid var(--line); border-radius: 50%; background: var(--card); color: var(--fg); display: grid; place-items: center; cursor: pointer; }
 	.gear svg { width: 22px; height: 22px; fill: currentColor; }
 	.gear:hover, .gear:focus-visible { border-color: var(--accent); color: var(--accent); }
@@ -10060,6 +10079,14 @@ __PLAYER_CSS__
 	<p id="sub" class="sub muted" hidden></p>
 	</div>
 	<a id="shelfBtn" class="shelfbtn" href="#shelf" hidden>Your shelf</a>
+	<div class="headmenu">
+		<button id="headMenuBtn" class="gear" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="headMenu" aria-label="Menu: your shelf, light or dark, settings" title="Menu"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
+		<div id="headMenu" class="headmenu-pop" hidden>
+			<a id="hmShelf" class="hmi-shelf" href="#shelf"><svg viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h4v16H5zM11 4h4v16h-4zM16.5 5.2l3.8-1 3.7 15.5-3.8 1z" transform="translate(-1 0)"/></svg>Your shelf</a>
+			<button id="hmTheme" class="hmi-theme" type="button"></button>
+			<button id="hmGear" class="hmi-gear" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.4 13a7.5 7.5 0 0 0 0-2l2-1.6-2-3.4-2.4 1a7.4 7.4 0 0 0-1.7-1L15 3.5h-4L10.7 6a7.4 7.4 0 0 0-1.7 1l-2.4-1-2 3.4 2 1.6a7.5 7.5 0 0 0 0 2l-2 1.6 2 3.4 2.4-1c.5.4 1.1.7 1.7 1l.3 2.5h4l.3-2.5c.6-.3 1.2-.6 1.7-1l2.4 1 2-3.4zM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z"/></svg>Settings</button>
+		</div>
+	</div>
 	<button id="themeBtn" class="gear" type="button" aria-label="Switch to dark theme" title="Dark theme"></button>
 	<button id="gear" class="gear" type="button" aria-haspopup="dialog" aria-label="Settings: colors, text size, font and page turns" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.4 13a7.5 7.5 0 0 0 0-2l2-1.6-2-3.4-2.4 1a7.4 7.4 0 0 0-1.7-1L15 3.5h-4L10.7 6a7.4 7.4 0 0 0-1.7 1l-2.4-1-2 3.4 2 1.6a7.5 7.5 0 0 0 0 2l-2 1.6 2 3.4 2.4-1c.5.4 1.1.7 1.7 1l.3 2.5h4l.3-2.5c.6-.3 1.2-.6 1.7-1l2.4 1 2-3.4zM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z"/></svg></button>
 	</div>
@@ -10596,7 +10623,7 @@ function render() {
 	});
 	var ul = $("books");
 	ul.textContent = "";
-	$("shelfBtn").hidden = !shelf.on;
+	$("shelfBtn").hidden = $("hmShelf").hidden = !shelf.on;
 	$("up").hidden = series == null;
 	$("recs").hidden = series != null || !anyRecs;
 	if ($("welcome").hidden) $("head").textContent = series != null ? (shown[0] ? shown[0].series : series) : "The Back Alley Library";
@@ -10859,9 +10886,23 @@ function paintThemeBtn() {
 	b.innerHTML = dark ? SUN_SVG : MOON_SVG;
 	b.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
 	b.title = dark ? "Light theme" : "Dark theme";
+	var m = $("hmTheme");
+	if (m) m.innerHTML = (dark ? SUN_SVG : MOON_SVG) + (dark ? "Light theme" : "Dark theme");
 }
 applyTheme();
 $("themeBtn").addEventListener("click", function () { setDisp("theme", pageDark() ? "dawn" : "moon"); paintDisp(); });
+// The phone's one menu for the heading's three buttons.
+function headMenu(open) {
+	$("headMenu").hidden = !open;
+	$("headMenuBtn").setAttribute("aria-expanded", String(open));
+	if (open) { var first = $("headMenu").querySelector("a:not([hidden]), button"); if (first) first.focus(); }
+}
+$("headMenuBtn").addEventListener("click", function () { headMenu($("headMenu").hidden); });
+$("hmShelf").addEventListener("click", function () { headMenu(false); });
+$("hmTheme").addEventListener("click", function () { setDisp("theme", pageDark() ? "dawn" : "moon"); paintDisp(); });
+$("hmGear").addEventListener("click", function () { headMenu(false); openDisp(); });
+document.addEventListener("click", function (e) { if (!$("headMenu").hidden && !e.target.closest(".headmenu")) headMenu(false); });
+document.addEventListener("keydown", function (e) { if (e.key === "Escape" && !$("headMenu").hidden) { headMenu(false); $("headMenuBtn").focus(); } });
 // The paragraph (or page) a third of the way down, so a change to the text can keep it there.
 function placeOnScreen() {
 	var box = document.querySelector("#pvBody .pvtext");
