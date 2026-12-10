@@ -380,6 +380,17 @@ CREATE TABLE IF NOT EXISTS catalog_entries (
 
 CREATE UNIQUE INDEX IF NOT EXISTS catalog_entries_source ON catalog_entries (source, source_id);
 CREATE INDEX IF NOT EXISTS catalog_entries_added ON catalog_entries (added_at DESC, id DESC) WHERE gone_at IS NULL;
+CREATE INDEX IF NOT EXISTS catalog_entries_updated ON catalog_entries (updated_at, id);
+
+-- The Library's shelves: one row per entry, shelf and subgenre ('' for none named), kept by the Worker
+-- (see "Shelves" in src/index.js).
+CREATE TABLE IF NOT EXISTS catalog_shelves (
+	entry_id INTEGER NOT NULL,
+	shelf TEXT NOT NULL,
+	sub TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (entry_id, shelf, sub)
+);
+CREATE INDEX IF NOT EXISTS catalog_shelves_sub ON catalog_shelves (shelf, sub, entry_id);
 
 -- Metadata edits made in the catalog, for the agent to write back to the app
 -- (status 'queued', 'applied', 'failed' or 'undone'). Not used yet.

@@ -362,6 +362,8 @@ export default {
 		if (absOn(env)) ctx.waitUntil(absCron(env).catch((err) => console.warn("audiobooks", err)));
 		if ((env.NTFY_TOPIC || "").trim()) ctx.waitUntil(episodeAlerts(env).catch((err) => console.warn("episode alerts", err)));
 		ctx.waitUntil(adsCleanup(env).catch((err) => console.warn("ad copies", err)));
+		// The Library's shelves for catalog entries that changed (see "Shelves").
+		ctx.waitUntil(catalogShelvesUpdate(env));
 	},
 };
 
@@ -6112,6 +6114,7 @@ async function catalogFinish(request, env) {
 	const body = await readJSON(request);
 	const source = catalogSource(body.source), run = catalogRun(body.run);
 	if (source === "komga") await catalogLinkComics(env);
+	await catalogShelvesUpdate(env);
 	// The agent sends every id the app has (ids): what isn't among them is hidden. Two passes over the
 	// source's rows, and writes only for what's gone, instead of marking every unchanged row each run
 	// (D1's free tier counts every row read and written).
@@ -6144,6 +6147,15 @@ async function catalogList(env, url) {
 	const folders = JSON.stringify(catalogLookFolders(env));
 	if (url.searchParams.get("look") === "1") { where.push("edited IS NULL AND origin IN (SELECT value FROM json_each(?))"); args.push(folders); }
 	if (CATALOG_TYPES.has(type)) { where.push("type = ?"); args.push(type); }
+	// types=book,audiobook: more than one type (the app's Library cards).
+	const types = (url.searchParams.get("types") || "").split(",").filter((t) => CATALOG_TYPES.has(t));
+	if (!CATALOG_TYPES.has(type) && types.length) { where.push(`type IN (${types.map(() => "?").join(",")})`); args.push(...types); }
+	// shelf= and sub=: a shelf, and one subgenre (or Lazy Classification class) on it (see "Shelves").
+	const shelf = str(url.searchParams.get("shelf"), 60), sub = str(url.searchParams.get("sub"), 80);
+	if (shelf) {
+		where.push(`id IN (SELECT entry_id FROM catalog_shelves WHERE shelf = ?${sub ? " AND sub = ?" : ""})`);
+		args.push(shelf, ...(sub ? [sub] : []));
+	}
 	if (genre) { where.push("EXISTS (SELECT 1 FROM json_each(catalog_entries.genres) WHERE value = ?)"); args.push(genre); }
 	const words = q.split(/\s+/).filter(Boolean).slice(0, 8);
 	for (const w of words) { where.push("search LIKE ? ESCAPE '\\'"); args.push("%" + w.replace(/[\\%_]/g, (c) => "\\" + c) + "%"); }
@@ -6157,17 +6169,24 @@ async function catalogList(env, url) {
 	const facets = url.searchParams.get("facets") === "1";
 	const lookOnly = url.searchParams.get("look") === "1" && where.length === 2;
 	const fc = facets || (lookOnly && !offset) ? await catalogFacets(env) : null;
-	// copies: whether Reader has a copy to open (one index lookup per listed entry, through books_catalog).
+	// The copies Reader can open (index lookups per listed entry, through books_catalog): read_id, the first
+	// ebook or issue, and listen_id, the first audiobook; copy_series, the read copy's series (a comic's
+	// issues open in the Library's series view). copies: whether there's either.
+	const COPY = "FROM books WHERE books.catalog_id = catalog_entries.id AND books.gone_at IS NULL";
+	const FIRST = "ORDER BY volume IS NULL, CAST(volume AS REAL), volume, title, id LIMIT 1";
 	const stmts = [env.DB.prepare(`SELECT id, type, title, creators, year, source_library, cover_key IS NOT NULL AS cover, updated_at AS v,
-		EXISTS (SELECT 1 FROM books WHERE books.catalog_id = catalog_entries.id AND books.gone_at IS NULL) AS copies
+		(SELECT id ${COPY} AND filename NOT LIKE '%.audiobook' ${FIRST}) AS read_id,
+		(SELECT id ${COPY} AND filename LIKE '%.audiobook' ${FIRST}) AS listen_id,
+		(SELECT series ${COPY} AND filename NOT LIKE '%.audiobook' ${FIRST}) AS copy_series
 		FROM catalog_entries WHERE ${w} ORDER BY ${order} LIMIT ? OFFSET ?`)
 		.bind(...args, ...orderArgs, CATALOG_PAGE_SIZE, offset)];
 	if (!offset && !lookOnly) stmts.push(env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE ${w}`).bind(...args));
 	const [list, total] = await env.DB.batch(stmts);
-	const out = { entries: list.results.map((r) => ({ ...r, creators: JSON.parse(r.creators || "[]"), cover: !!r.cover, copies: !!r.copies })) };
+	const out = { entries: list.results.map((r) => ({ ...r, creators: JSON.parse(r.creators || "[]"), cover: !!r.cover, copies: !!(r.read_id || r.listen_id) })) };
 	if (total) out.total = total.results[0].n;
 	else if (lookOnly && !offset) out.total = fc.look;
 	if (facets) { out.genres = fc.genres; out.genresByType = fc.byType; out.look = fc.look; }
+	if (url.searchParams.get("shelves") === "1") out.shelves = await catalogShelfCounts(env);
 	return json(out);
 }
 
@@ -6212,6 +6231,181 @@ async function catalogFacets(env) {
 	}
 	return { genres: catTopGenres(all), byType, look };
 }
+// ---------------------------------------------------------------------------
+// Shelves (migration 0032)
+//
+// The Library's genre cards. A catalog entry's genres are whatever its app
+// said (Library of Congress subjects, Audible categories, about 600 AllMusic
+// styles), far too many for a card each, so each kind of thing has a short,
+// fixed row of shelves, and each shelf a few subgenres:
+//   * Reading (books, audiobooks, comics): the genre names Tag genres uses
+//     (genresOf), gathered onto shelves; Audible's "Science Fiction & Fantasy"
+//     and "Mystery, Thriller & Suspense", which genresOf leaves out, still put
+//     a book on the shelf that holds both. Nonfiction's subgenres are the ten
+//     Lazy Classification classes (nonfictionTags).
+//   * Watching (movies, TV, videos): Plex's genres, which are few and clean.
+//   * Listening (music): AllMusic's styles, by pattern.
+// catalog_shelves holds one row per entry, shelf and subgenre ('' when the
+// entry is on the shelf by no named subgenre). It's worked out in the cron,
+// and after an edit or an agent run, for the entries changed since the last
+// time (catalogShelvesUpdate); changing the rules below means bumping
+// CAT_SHELVES_V, which works every entry out again over the next few runs.
+const CAT_SHELVES_V = 1;
+const CAT_FAMILY = { book: "read", audiobook: "read", comic: "read", movie: "watch", tv: "watch", video: "watch", music: "hear" };
+// [shelf, genre names from genresOf that put a book on it]
+const SHELVES_READ = [
+	["Science Fiction & Fantasy", ["Fantasy", "Science Fiction", "Urban Fantasy"]],
+	["Mystery & Thriller", ["Mystery", "Thriller"]],
+	["Horror", ["Horror"]],
+	["Romance", ["Romance"]],
+	["Literary & General", ["Literary Fiction", "Historical Fiction", "Fiction", "Drama"]],
+	["Classics", ["Classics", "Poetry", "Mythology & Folklore"]],
+	["Short Stories", ["Short Fiction"]],
+	["Westerns", ["Westerns"]],
+	["Humor", ["Humor"]],
+	["Young Readers", ["Young Adult", "Middle Grade"]],
+	["Comics", ["Comics", "Superheroes"]],
+	["Nonfiction", []],
+];
+// [shelf, exact genre names (lower case)]
+const SHELVES_WATCH = [
+	["Action & Adventure", ["action", "adventure", "martial arts", "action/adventure"]],
+	["Sci-Fi & Fantasy", ["science fiction", "fantasy", "sci-fi & fantasy"]],
+	["Comedy", ["comedy"]],
+	["Drama", ["drama", "romance"]],
+	["Thriller & Mystery", ["thriller", "mystery", "crime", "suspense"]],
+	["Horror", ["horror"]],
+	["Family & Animation", ["family", "animation", "children", "kids", "anime"]],
+	["Music & Musicals", ["music", "musical"]],
+	["True Stories", ["documentary", "history", "biography", "war", "war & politics"]],
+	["Westerns", ["western"]],
+	["Sport", ["sport"]],
+];
+// [shelf, pattern on the style (lower case)]; a style goes on the first shelf whose pattern it matches.
+const SHELVES_HEAR = [
+	["Holiday", /christmas|holiday|halloween/],
+	["Soundtracks & Stage", /soundtrack|score|stage & screen|cast recording|show tunes|musical|film music|movie themes|video game|game music|tv music/],
+	["Gospel & Christian", /gospel|christian|\bccm\b|praise|worship|religious/],
+	["Metal", /metal/],
+	["Punk & Emo", /punk|emo\b|screamo|hardcore|post-hardcore/],
+	["Hip Hop", /\brap\b|hip hop|hip-hop|g-funk|dirty south|turntablism|grime/],
+	["R&B & Soul", /r&b|soul|funk|motown|quiet storm|new jack swing|disco|urban\b/],
+	["Country", /country|americana|bluegrass|honky tonk|bakersfield|nashville|western swing|red dirt|cowboy/],
+	["Folk", /folk|singer\/songwriter|celtic/],
+	["Electronic", /electronic|electronica|dance|house|techno|trance|trip-hop|ambient|synth|edm|idm|dubstep|chillout|chillwave|downtempo|breakbeat|big beat|chiptune|8-bit|industrial/],
+	["Jazz & Blues", /jazz|blues|swing|bop|big band|dixieland|ragtime|standards|torch songs/],
+	["Classical", /classical|orchestral|baroque(?! pop)|opera|chamber music/],
+	["Reggae & Ska", /reggae|\bska\b|ska |dub\b|rocksteady/],
+	["Rock", /rock|grunge|britpop|new wave|psychedelic|garage|shoegaze|jam bands|british invasion|merseybeat|surf|mod\b|madchester|post-punk|lo-fi|neo-psychedelia|noise pop|college/],
+	["Pop", /pop|vocal|adult contemporary|easy listening|teen idols|girl groups|doo wop|novelty/],
+	["Comedy", /comedy|spoken|parody|stories/],
+	["Children's", /children|nursery|sing-along|kids/],
+];
+const CAT_SHELF_ORDER = { read: SHELVES_READ.map((x) => x[0]), watch: SHELVES_WATCH.map((x) => x[0]), hear: SHELVES_HEAR.map((x) => x[0]) };
+const BROAD_SHELF = new Map([[" science fiction & fantasy ", "Science Fiction & Fantasy"], [" mystery thriller & suspense ", "Mystery & Thriller"]]);
+// An entry ({type, genres}) -> [[shelf, sub], ...].
+function catShelvesOf(r) {
+	let genres = [];
+	try { genres = (Array.isArray(r.genres) ? r.genres : JSON.parse(r.genres || "[]")).filter((g) => typeof g === "string" && g.trim()); } catch {}
+	if (!genres.length) return [];
+	const out = new Map(), put = (shelf, sub) => out.set(shelf + "\t" + sub, [shelf, sub]);
+	const family = CAT_FAMILY[r.type];
+	if (family === "read") {
+		const names = genresOf(genres, 8);
+		for (const [shelf, members] of SHELVES_READ) for (const n of names) if (members.includes(n)) put(shelf, n);
+		for (const g of genres) { const b = BROAD_SHELF.get(subjectKey(g)); if (b) put(b, ""); }
+		const nf = nonfictionTags(genres, names);
+		if (nf.length) {
+			const classes = nf.filter((t) => t !== "Nonfiction");
+			if (classes.length) classes.forEach((c) => put("Nonfiction", c)); else put("Nonfiction", "");
+		}
+	} else if (family === "watch") {
+		for (const g of genres) {
+			const k = g.trim().toLowerCase(), hit = SHELVES_WATCH.find(([, names]) => names.includes(k));
+			if (hit) put(hit[0], g.trim());
+		}
+	} else if (family === "hear") {
+		for (const g of genres) {
+			const k = g.trim().toLowerCase(), hit = SHELVES_HEAR.find(([, re]) => re.test(k));
+			if (hit) put(hit[0], g.trim());
+		}
+	}
+	// A shelf with a named subgenre doesn't need its '' row too.
+	for (const [k, [shelf, sub]] of out) if (!sub && [...out.values()].some(([s2, sub2]) => s2 === shelf && sub2)) out.delete(k);
+	return [...out.values()];
+}
+// Works out the shelves of the entries changed since the last time (all of them, a few thousand
+// a run, after CAT_SHELVES_V changes). sync_state 'catalog_shelves_at' is {v, at, id}: how far it got.
+const CAT_SHELVES_CHUNK = 2500;
+async function catalogShelvesUpdate(env) {
+	try {
+		let mark = null;
+		try { mark = JSON.parse(await env.DB.prepare("SELECT v FROM sync_state WHERE k = 'catalog_shelves_at'").first("v") || "null"); } catch {}
+		if (!mark || mark.v !== CAT_SHELVES_V) mark = { v: CAT_SHELVES_V, at: 0, id: 0 };
+		const { results } = await env.DB.prepare(
+			`SELECT id, type, genres, updated_at FROM catalog_entries WHERE updated_at > ? OR (updated_at = ? AND id > ?)
+			ORDER BY updated_at, id LIMIT ?`,
+		).bind(mark.at, mark.at, mark.id, CAT_SHELVES_CHUNK).all();
+		if (!results.length) return 0;
+		const stmts = [];
+		const ids = results.map((r) => r.id);
+		for (let i = 0; i < ids.length; i += 90) {
+			const part = ids.slice(i, i + 90);
+			stmts.push(env.DB.prepare(`DELETE FROM catalog_shelves WHERE entry_id IN (${part.map(() => "?").join(",")})`).bind(...part));
+		}
+		const rows = results.flatMap((r) => catShelvesOf(r).map(([shelf, sub]) => [r.id, shelf, sub]));
+		for (let i = 0; i < rows.length; i += 30) {
+			const part = rows.slice(i, i + 30);
+			stmts.push(env.DB.prepare(`INSERT OR IGNORE INTO catalog_shelves (entry_id, shelf, sub) VALUES ${part.map(() => "(?, ?, ?)").join(", ")}`).bind(...part.flat()));
+		}
+		const last = results[results.length - 1];
+		stmts.push(env.DB.prepare("INSERT INTO sync_state (k, v) VALUES ('catalog_shelves_at', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v")
+			.bind(JSON.stringify({ v: CAT_SHELVES_V, at: last.updated_at, id: last.id })));
+		stmts.push(env.DB.prepare("DELETE FROM sync_state WHERE k = 'catalog_shelf_counts'"));
+		for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+		return results.length;
+	} catch (err) {
+		console.warn("catalog shelves", err);
+		return 0;
+	}
+}
+// {type: [{name, n, subs: [{name, n}]}]}, shelves in their fixed order and subgenres by count; kept in
+// sync_state 'catalog_shelf_counts' until shelves or entries change.
+async function catalogShelfCounts(env) {
+	const raw = await env.DB.prepare("SELECT v FROM sync_state WHERE k = 'catalog_shelf_counts'").first("v").catch(() => null);
+	try { if (raw) return JSON.parse(raw); } catch {}
+	const { results } = await env.DB.prepare(
+		`SELECT e.type AS type, s.shelf AS shelf, s.sub AS sub, COUNT(*) AS n FROM catalog_shelves s
+		JOIN catalog_entries e ON e.id = s.entry_id WHERE e.gone_at IS NULL GROUP BY e.type, s.shelf, s.sub`,
+	).all();
+	const { results: whole } = await env.DB.prepare(
+		`SELECT e.type AS type, s.shelf AS shelf, COUNT(DISTINCT s.entry_id) AS n FROM catalog_shelves s
+		JOIN catalog_entries e ON e.id = s.entry_id WHERE e.gone_at IS NULL GROUP BY e.type, s.shelf`,
+	).all();
+	const out = {};
+	for (const r of whole) {
+		const order = CAT_SHELF_ORDER[CAT_FAMILY[r.type]] || [];
+		// at: the shelf's place in its row, so the Library can put shelves from more than one type in order.
+		(out[r.type] ||= []).push({ name: r.shelf, n: r.n, at: order.indexOf(r.shelf), subs: [] });
+	}
+	for (const r of results) {
+		if (!r.sub) continue;
+		const sh = (out[r.type] || []).find((x) => x.name === r.shelf);
+		if (sh) sh.subs.push({ name: r.sub, n: r.n });
+	}
+	for (const list of Object.values(out)) {
+		list.sort((a, b) => a.at - b.at);
+		for (const sh of list) {
+			// Lazy Classification classes go 000 to 900; other subgenres biggest first.
+			sh.subs.sort(sh.name === "Nonfiction" ? (a, b) => (a.name < b.name ? -1 : 1) : (a, b) => b.n - a.n || (a.name < b.name ? -1 : 1));
+			sh.subs = sh.subs.slice(0, 30);
+		}
+	}
+	await env.DB.prepare("INSERT INTO sync_state (k, v) VALUES ('catalog_shelf_counts', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v")
+		.bind(JSON.stringify(out)).run().catch(() => {});
+	return out;
+}
+
 // ---------------------------------------------------------------------------
 // Holdings and the catalog (migration 0031)
 //
@@ -6354,7 +6548,7 @@ async function catalogReaderGone(env, id) {
 
 // An agent batch or run changed entries: count again on the next visit.
 function catFacetsClear(env) {
-	return env.DB.prepare("DELETE FROM sync_state WHERE k IN ('catalog_genres', ?) OR k LIKE 'catalog_look:%'").bind(CAT_GENRES_KEY).run().catch(() => {});
+	return env.DB.prepare("DELETE FROM sync_state WHERE k IN ('catalog_genres', 'catalog_shelf_counts', ?) OR k LIKE 'catalog_look:%'").bind(CAT_GENRES_KEY).run().catch(() => {});
 }
 // One entry changed from before to after ({gone_at, edited, origin, type, genres}): move the kept counts to match.
 // A count that isn't kept stays missing and is counted on the next visit.
@@ -6512,6 +6706,7 @@ async function catalogEdit(request, env, id) {
 	}
 	await env.DB.batch(stmts);
 	await catFacetsEdit(env, row, { ...row, edited: edited.size ? "x" : null, genres: cur.genres });
+	if (changes.some((c) => c.f === "genres")) await catalogShelvesUpdate(env);
 	return catalogGet(env, id);
 }
 
@@ -11925,6 +12120,55 @@ const PAGE = String.raw`<!doctype html>
 	.covers .ct { font-weight: 600; font-size: 14px; line-height: 1.25; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 	.covers .ca { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 	.covers .bar-prog { margin-top: 3px; }
+	/* The Library on the catalog: category cards, the shelf river, subgenres (see "The Library's cards"). */
+	.libbrowse { display: flex; flex-direction: column; gap: 16px; margin: 4px 0 14px; }
+	.libcats { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 10px; }
+	.libcat { position: relative; appearance: none; font: inherit; cursor: pointer; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; min-height: 104px; padding: 12px; border-radius: 14px; text-align: left; color: var(--fg); border: 1px solid var(--line); background: var(--card); }
+	.libcat[aria-pressed="true"] { border: 2px solid var(--accent); padding: 11px; background: color-mix(in srgb, var(--accent) 9%, var(--card)); }
+	.libcat .art { display: flex; align-items: center; justify-content: center; width: 50px; height: 50px; border-radius: 12px; color: var(--tint); background: color-mix(in srgb, var(--tint) 12%, transparent); }
+	.libcat .art svg { width: 40px; height: 40px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+	.libcat .lc { font-weight: 700; font-size: 15px; }
+	.libcat .chk { position: absolute; top: 9px; right: 9px; width: 20px; height: 20px; border-radius: 50%; background: var(--accent); display: none; align-items: center; justify-content: center; }
+	.libcat[aria-pressed="true"] .chk { display: flex; }
+	.libcat .chk svg { width: 12px; height: 12px; fill: none; stroke: var(--on-accent); stroke-width: 2; stroke-linecap: round; }
+	.shelvesh { margin: 0 0 8px; font: 700 12px/1 var(--sans); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+	.riverrow { display: flex; align-items: flex-start; gap: 8px; }
+	.river { flex: 1 1 auto; min-width: 0; display: flex; gap: 12px; overflow-x: auto; scroll-behavior: smooth; scrollbar-width: none; }
+	.river::-webkit-scrollbar { display: none; }
+	.rarrow { flex: none; width: 38px; height: 38px; margin-top: 26px; border-radius: 50%; border: 1px solid var(--line); background: var(--card); color: var(--fg); display: flex; align-items: center; justify-content: center; cursor: pointer; }
+	.rarrow svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+	.rarrow:disabled { opacity: .35; cursor: default; }
+	.shelfcard { appearance: none; font: inherit; cursor: pointer; flex: 0 0 136px; display: flex; flex-direction: column; gap: 4px; padding: 0; border: 0; background: none; text-align: left; color: var(--fg); }
+	.shelfcard .sc { position: relative; display: block; height: 88px; border-radius: 9px; overflow: hidden; }
+	.shelfcard .sc::before { content: ""; position: absolute; inset: 7px; border: 1px solid rgba(255,255,255,.45); border-radius: 6px; }
+	.shelfcard .sl { position: absolute; right: 10px; bottom: -2px; font: italic 600 44px/1.1 var(--display); color: rgba(255,255,255,.55); }
+	.shelfcard[aria-pressed="true"] .sc { outline: 3px solid var(--accent); outline-offset: 2px; }
+	.shelfcard .sn { font: 600 15px/1.2 var(--display); }
+	.shelfcard .sk { font-size: 12px; color: var(--muted); }
+	.libsubs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+	.libsubs.lcs { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+	.subchip { appearance: none; font: inherit; cursor: pointer; min-height: 36px; padding: 0 14px; border-radius: 999px; font-size: 14px; border: 1px solid var(--line); background: var(--card); color: var(--fg); }
+	.subchip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+	.lcscard { appearance: none; font: inherit; cursor: pointer; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-height: 88px; padding: 12px; border-radius: 12px; text-align: left; border: 1px solid var(--line); background: var(--card); color: var(--fg); }
+	.lcscard[aria-pressed="true"] { border: 2px solid var(--accent); padding: 11px; background: color-mix(in srgb, var(--accent) 9%, var(--card)); }
+	.lcscard .ln { font: 600 28px/1 var(--display); color: var(--tint); }
+	.lcscard .lt { font-weight: 700; font-size: 14px; line-height: 1.25; }
+	.lcscard .lk { font-size: 12px; color: var(--muted); }
+	.libentries .acts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+	#libMore { margin: 16px auto 0; display: block; }
+	/* On a phone the category cards are one row that scrolls, so the shelves stay in view. */
+	@media (max-width: 560px) {
+		.libcats { grid-auto-flow: column; grid-auto-columns: 106px; grid-template-columns: none; overflow-x: auto; scrollbar-width: none; padding: 2px; margin: -2px; }
+		.libcats::-webkit-scrollbar { display: none; }
+		.libcat { min-height: 92px; padding: 10px; }
+		.libcat[aria-pressed="true"] { padding: 9px; }
+		.libcat .art { width: 42px; height: 42px; }
+		.libcat .art svg { width: 32px; height: 32px; }
+		.libcat .lc { font-size: 14px; }
+	}
+	/* Arrows for a mouse; a finger swipes the row, as in the family library. */
+	@media (hover: none) and (pointer: coarse) { .rarrow { display: none; } }
+	#libMore[hidden] { display: none; }
 	.uploads { list-style: none; margin: 8px 0 0; padding: 0; font-size: 14px; }
 	.uploads li { padding: 4px 0; overflow-wrap: anywhere; }
 	.books .child > .row > a { flex-direction: column; align-items: stretch; gap: 2px; padding-left: 8px; }
@@ -12488,6 +12732,18 @@ const PAGE = String.raw`<!doctype html>
 	</div>
 	<p id="libNote" class="hint" hidden>You're offline. These are the books downloaded on this device; your place syncs when you're back online.</p>
 	<div id="libShelf" class="shelfbox" hidden></div>
+	<div id="libBrowse" class="libbrowse" hidden>
+		<div id="libCats" class="libcats" role="group" aria-label="What to show"></div>
+		<section id="libShelves" class="libshelves" aria-labelledby="libShelvesH" hidden>
+			<h3 id="libShelvesH" class="shelvesh">Shelves</h3>
+			<div class="riverrow">
+				<button id="libRiverL" class="rarrow" type="button" aria-label="Earlier shelves"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M11 3.5L5.5 9l5.5 5.5"/></svg></button>
+				<div id="libRiver" class="river"></div>
+				<button id="libRiverR" class="rarrow" type="button" aria-label="More shelves"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M7 3.5L12.5 9 7 14.5"/></svg></button>
+			</div>
+			<div id="libSubs" class="libsubs" hidden></div>
+		</section>
+	</div>
 	<div id="bookTags" class="tagbar" hidden></div>
 	<div class="libfind">
 		<label class="vh" for="bookSearch">Search the Library</label>
@@ -12519,6 +12775,9 @@ const PAGE = String.raw`<!doctype html>
 		<button id="libSelDel" class="btn small danger" type="button">Delete</button>
 	</div>
 	<ul id="books" class="tree books flat"></ul>
+	<ul id="libEntries" class="covers libentries" hidden></ul>
+	<p id="libEntriesNote" class="empty" hidden></p>
+	<button id="libMore" class="btn" type="button" hidden>More</button>
 	<p id="booksEmpty" class="empty" hidden>No books yet. Upload a .txt, .pdf, .epub or .cbz to start.</p>
 </section>
 
@@ -19444,6 +19703,25 @@ function renderBooks() {
 	$("libUp").href = libHash(sel);
 	$("libUp").textContent = "‹ " + (sel.length ? "Library · " + tagNames : "Library");
 	show($("libUp"), !!one);
+	// The Library on the catalog (category cards and shelves) unless editing, offline, in a series or a tag.
+	var browse = libBrowsing();
+	["libBrowse", "libEntries"].forEach(function (id) { show($(id), browse); });
+	["bookSort", "bookFormat"].forEach(function (id) { show($(id), !browse); });
+	show($("books"), !browse);
+	if (browse) {
+		show($("bookTags"), false);
+		show($("libLayout"), false);
+		show($("booksEmpty"), false);
+		show($("libNote"), false);
+		show($("libUpload"), true);
+		show($("editBooks"), true);
+		$("editBooks").textContent = "Edit";
+		state.libShown = [];
+		renderLibSel();
+		return renderLibBrowse();
+	}
+	show($("libEntriesNote"), false);
+	show($("libMore"), false);
 	// Sorted by series (and not searching or editing), each series is one
 	// entry that opens to its volumes; books in no series follow as they are.
 	if (!one && state.libSort === "series" && !edit && !state.libSearch.trim()) {
@@ -19471,6 +19749,180 @@ function renderBooks() {
 	show($("libUpload"), !off);
 	show($("editBooks"), !off);
 	$("editBooks").textContent = edit ? "Done" : "Edit";
+}
+// ---------- The Library's cards
+// The Library opens on the catalog: category cards (Books and Audiobooks
+// picked at first; more than one can be), then the shelves of what's picked
+// in a row with arrows, then, for the shelf picked, its subgenres (for
+// Nonfiction, the ten Lazy Classification classes as cards). The list is
+// catalog entries (/api/catalog-entries with types, shelf and sub; see
+// "Shelves" on the server). An entry Reader has a copy of opens that copy's
+// Record, with Read or Listen under it; a comic series opens its issues; the
+// rest open their record on the catalog page. Edit, a tag, a series or being
+// offline shows the list of books as before.
+var LIB_CATS = [
+	["book", "Books", "#3d6b4f", '<path d="M8 9h11a4 4 0 0 1 4 4v23a3 3 0 0 0-3-3H8z"/><path d="M36 9H25a4 4 0 0 0-2 4v23a3 3 0 0 1 3-3h10z"/>'],
+	["audiobook", "Audiobooks", "#8a4b14", '<path d="M9 27v-5a13 13 0 0 1 26 0v5"/><rect x="7" y="26" width="7" height="10" rx="2.5"/><rect x="30" y="26" width="7" height="10" rx="2.5"/>'],
+	["comic", "Comics", "#a1364a", '<rect x="7" y="7" width="30" height="30" rx="3"/><path d="M7 22h14M21 7v30M21 18h16"/><path d="M27 26l3 3 4-6"/>'],
+	["movie", "Movies", "#2f5fd0", '<rect x="7" y="15" width="30" height="21" rx="2.5"/><path d="M7 15l28-7 1.5 5.5L8.5 20.5z"/><path d="M15 12l3 5M23 10l3 5"/>'],
+	["tv", "TV", "#5b4a9e", '<rect x="6" y="13" width="32" height="22" rx="3"/><path d="M16 6l6 6 6-6M16 39h12"/>'],
+	["music", "Music", "#1f7a80", '<circle cx="22" cy="22" r="15"/><circle cx="22" cy="22" r="5"/>'],
+	["video", "Videos", "#6d6a64", '<rect x="6" y="10" width="32" height="24" rx="6"/><path d="M19 16.5v11l9-5.5z"/>'],
+];
+var LIB_FAMILY = { book: 0, audiobook: 0, comic: 0, movie: 1, tv: 1, video: 1, music: 2 };
+var SHELF_TINTS = ["#b4637a", "#7f6a9e", "#3d8fb0", "#3f7a80", "#575279", "#56949f", "#286983", "#9b5367"];
+var CHECK_SVG = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 6.2l2.3 2.3 4.7-5"/></svg>';
+var lib = { cats: readJSON("readerLibCats") || ["book", "audiobook"], shelf: null, sub: null, shelves: null, entries: [], total: 0, key: "", seq: 0, covers: {}, timer: null };
+function libBrowsing() { return !state.editBooks && !state.libOffline && !state.libSeries && !state.libTags.length; }
+// The shelves of the types picked, merged by name: [{name, n, subs: [{name, n}]}].
+function libShelfList() {
+	var out = [], by = {};
+	LIB_CATS.forEach(function (c) {
+		if (lib.cats.indexOf(c[0]) < 0) return;
+		((lib.shelves || {})[c[0]] || []).forEach(function (sh) {
+			var m = by[sh.name];
+			if (!m) { m = by[sh.name] = { name: sh.name, n: 0, subs: [], subBy: {}, rank: LIB_FAMILY[c[0]] * 100 + (sh.at || 0) }; out.push(m); }
+			m.n += sh.n;
+			sh.subs.forEach(function (x) {
+				if (m.subBy[x.name]) m.subBy[x.name].n += x.n;
+				else m.subs.push(m.subBy[x.name] = { name: x.name, n: x.n });
+			});
+		});
+	});
+	// Reading's shelves first, then watching's, then listening's, each row in its own order.
+	out.sort(function (a, b) { return a.rank - b.rank; });
+	out.forEach(function (m) {
+		if (m.name === "Nonfiction") m.subs.sort(function (a, b) { return a.name < b.name ? -1 : 1; });
+		else m.subs.sort(function (a, b) { return b.n - a.n; });
+	});
+	return out;
+}
+function renderLibBrowse() {
+	var cats = $("libCats");
+	cats.textContent = "";
+	LIB_CATS.forEach(function (c) {
+		var on = lib.cats.indexOf(c[0]) >= 0, b = h("button", "libcat");
+		b.type = "button";
+		b.setAttribute("aria-pressed", String(on));
+		b.style.setProperty("--tint", c[2]);
+		var art = h("span", "art");
+		art.innerHTML = '<svg viewBox="0 0 44 44" aria-hidden="true">' + c[3] + "</svg>";
+		var chk = h("span", "chk");
+		chk.innerHTML = CHECK_SVG;
+		b.append(art, h("span", "lc", c[1]), chk);
+		b.onclick = function () {
+			lib.cats = on ? lib.cats.filter(function (x) { return x !== c[0]; }) : lib.cats.concat([c[0]]);
+			store("readerLibCats", JSON.stringify(lib.cats));
+			renderLibBrowse();
+		};
+		cats.append(b);
+	});
+	var list = libShelfList(), cur = null;
+	list.forEach(function (m) { if (m.name === lib.shelf) cur = m; });
+	if (!cur) { lib.shelf = null; lib.sub = null; }
+	if (cur && lib.sub && !cur.subs.some(function (x) { return x.name === lib.sub; })) lib.sub = null;
+	show($("libShelves"), !!list.length);
+	var river = $("libRiver");
+	river.textContent = "";
+	list.forEach(function (m, i) {
+		var b = h("button", "shelfcard"), sc = h("span", "sc");
+		b.type = "button";
+		b.setAttribute("aria-pressed", String(m === cur));
+		sc.style.background = SHELF_TINTS[i % SHELF_TINTS.length];
+		sc.setAttribute("aria-hidden", "true");
+		sc.append(h("span", "sl", m.name.charAt(0)));
+		b.append(sc, h("span", "sn", m.name), h("span", "sk", m.n.toLocaleString() + " on the shelf"));
+		b.onclick = function () { lib.shelf = m === cur ? null : m.name; lib.sub = null; renderLibBrowse(); };
+		river.append(b);
+	});
+	riverArrows();
+	var subs = $("libSubs");
+	subs.textContent = "";
+	subs.className = "libsubs" + (cur && cur.name === "Nonfiction" ? " lcs" : "");
+	show(subs, !!(cur && cur.subs.length));
+	if (cur) cur.subs.forEach(function (x, i) {
+		var on = lib.sub === x.name, b;
+		if (cur.name === "Nonfiction" && /^\d00 /.test(x.name)) {
+			b = h("button", "lcscard");
+			b.style.setProperty("--tint", SHELF_TINTS[i % SHELF_TINTS.length]);
+			b.append(h("span", "ln", x.name.slice(0, 3)), h("span", "lt", x.name.slice(4)), h("span", "lk", x.n.toLocaleString()));
+		} else b = h("button", "subchip", x.name);
+		b.type = "button";
+		b.setAttribute("aria-pressed", String(on));
+		b.onclick = function () { lib.sub = on ? null : x.name; renderLibBrowse(); };
+		subs.append(b);
+	});
+	loadLibEntries(false);
+}
+function riverArrows() {
+	var r = $("libRiver");
+	$("libRiverL").disabled = r.scrollLeft <= 2;
+	$("libRiverR").disabled = r.scrollLeft + r.clientWidth >= r.scrollWidth - 2;
+}
+function libQuery(offset) {
+	return "/api/catalog-entries?types=" + encodeURIComponent(lib.cats.join(",")) + "&q=" + encodeURIComponent(state.libSearch.trim())
+		+ (lib.shelf ? "&shelf=" + encodeURIComponent(lib.shelf) : "") + (lib.sub ? "&sub=" + encodeURIComponent(lib.sub) : "")
+		+ "&offset=" + offset + (lib.shelves ? "" : "&shelves=1");
+}
+async function loadLibEntries(more) {
+	var key = JSON.stringify([lib.cats, lib.shelf, lib.sub, state.libSearch.trim()]);
+	if (!more && key === lib.key && lib.shelves) return paintLibEntries();
+	if (!lib.cats.length) { lib.key = key; lib.entries = []; lib.total = 0; return paintLibEntries(); }
+	var mine = ++lib.seq;
+	if (!more) { lib.key = key; lib.entries = []; lib.total = 0; }
+	$("libEntriesNote").textContent = "Loading…";
+	show($("libEntriesNote"), !lib.entries.length);
+	try {
+		var d = await apiJSON(libQuery(more ? lib.entries.length : 0));
+		if (mine !== lib.seq) return;
+		var first = !lib.shelves && d.shelves;
+		if (d.shelves) lib.shelves = d.shelves;
+		lib.entries = lib.entries.concat(d.entries || []);
+		if (d.total != null) lib.total = d.total;
+		// The shelves arrived with the first page: draw them (that loads nothing new, the key being the same).
+		if (first) return renderLibBrowse();
+		paintLibEntries();
+	} catch (e) {
+		if (mine !== lib.seq || e.message === UNAUTH) return;
+		$("libEntriesNote").textContent = "Couldn't load the Library: " + e.message;
+		show($("libEntriesNote"), true);
+	}
+}
+function paintLibEntries() {
+	var ul = $("libEntries");
+	ul.textContent = "";
+	lib.entries.forEach(function (e) { ul.append(libEntryCard(e)); });
+	var q = state.libSearch.trim();
+	$("libEntriesNote").textContent = !lib.cats.length ? "Pick what to show." : q ? "Nothing matches “" + q + "”." : "Nothing on this shelf yet.";
+	show($("libEntriesNote"), !lib.entries.length);
+	show($("libMore"), lib.entries.length < lib.total);
+}
+function libEntryCard(e) {
+	var li = h("li"), a = h("a"), cov = h("div", "cover");
+	var lead = (e.creators || [])[0], by = lead ? lead.name : e.year ? String(e.year) : "";
+	cov.append(drawnCover({ title: e.title, author: by, type: e.type }));
+	if (e.cover) libCover(e, cov);
+	// A comic series opens its issues; a copy opens its Record; the rest, the catalog's record.
+	if (e.type === "comic" && e.copy_series) a.href = "#/library?series=" + encodeURIComponent(e.copy_series);
+	else if (e.read_id || e.listen_id) a.href = "#/record/" + (e.read_id || e.listen_id);
+	else { a.href = "/catalog#entry-" + e.id; a.target = "_blank"; a.rel = "noopener"; }
+	a.append(cov, h("span", "ct", e.title));
+	if (by) a.append(h("span", "ca", by));
+	li.append(a);
+	var acts = h("div", "acts");
+	if (e.listen_id) acts.append(button("Listen", "btn small primary", function () { location.hash = "#/listen/" + e.listen_id; }));
+	if (e.read_id) acts.append(button(e.type === "comic" ? "Read #1" : "Read", e.listen_id ? "btn small" : "btn small primary", function () { location.hash = "#/book/" + e.read_id; }));
+	if (acts.children.length) li.append(acts);
+	return li;
+}
+// A catalog cover, fetched with the token (the address needs it) and kept for the visit.
+function libCover(e, cov) {
+	var k = e.id + ":" + (e.v || "");
+	if (!lib.covers[k]) lib.covers[k] = api("/api/catalog-entries/" + e.id + "/cover?v=" + encodeURIComponent(e.v || "")).then(function (res) {
+		if (!res.ok) throw new Error();
+		return res.blob();
+	}).then(function (b) { return URL.createObjectURL(b); });
+	lib.covers[k].then(function (url) { showCover(cov, url); }).catch(function () {});
 }
 // Search: every word typed has to turn up in the title, author, series or
 // file name, ignoring case and accents.
@@ -23369,7 +23821,17 @@ function fitScreen() {
 }
 fitScreen();
 window.addEventListener("resize", fitScreen);
-$("bookSearch").addEventListener("input", function () { state.libSearch = this.value; if (state.books) renderBooks(); });
+$("bookSearch").addEventListener("input", function () {
+	state.libSearch = this.value;
+	// The catalog is asked again once typing stops; the book list filters as you type.
+	if (libBrowsing()) { clearTimeout(lib.timer); lib.timer = setTimeout(function () { loadLibEntries(false); }, 250); return; }
+	if (state.books) renderBooks();
+});
+$("libRiverL").addEventListener("click", function () { var r = $("libRiver"); r.scrollBy({ left: -r.clientWidth * 0.8, behavior: "smooth" }); });
+$("libRiverR").addEventListener("click", function () { var r = $("libRiver"); r.scrollBy({ left: r.clientWidth * 0.8, behavior: "smooth" }); });
+$("libRiver").addEventListener("scroll", riverArrows, { passive: true });
+window.addEventListener("resize", function () { if (!$("libShelves").hidden) riverArrows(); });
+$("libMore").addEventListener("click", function () { loadLibEntries(true); });
 $("bookSort").value = state.libSort;
 $("bookSort").addEventListener("change", function () { state.libSort = this.value; store("readerBookSort", this.value === "recent" ? null : this.value); if (state.books) renderBooks(); });
 $("bookFormat").value = state.libFormat;
