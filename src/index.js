@@ -8570,6 +8570,8 @@ const PLAYER_JS = String.raw`var RP = (function () {
 // either page and calls no API: each page loads the file its own way and
 // keeps its own place.
 const READER_JS = String.raw`var RR = (function () {
+	function get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+	function put(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
 	// pdf.js, loaded once, only when a PDF is opened. base: where it lives
 	// (cdnjs); data: its CMaps and fonts (jsDelivr).
 	var pdfjsLoading = null;
@@ -8987,7 +8989,363 @@ const READER_JS = String.raw`var RR = (function () {
 		};
 	}
 
-	return { pdfjs: pdfjs, pdfOpen: pdfOpen, pdfPages: pdfPages, findPanels: findPanels, comicStrip: comicStrip, comicPages: comicPages };
+
+	// Pages mode (a setting, per device; Scroll is the default) shows the book a
+	// screen at a time instead of as one long scroll. The book is still laid
+	// out as one column, and the window still scrolls, so everything that
+	// tracks the place by scrolling keeps working; a turn scrolls by exactly a
+	// page, cut at a line so no line is split, and a cover the color of the
+	// page hides the part of the next line below the cut. Turn by tapping the
+	// left or right third, swiping, the wheel, or the arrow, Page Up/Down and
+	// space keys. With Slide (the default) the page slides out and the next in;
+	// Off turns at once, as it does when the device asks for reduced motion.
+	// o: box() the element the book is in, top() where the page starts on screen
+	// now, stuckTop() where it starts once scrolled, bottom() where it must end,
+	// slide() whether to animate, edge(dir) at the first or last page.
+	function pager(o) {
+		var pg = { active: false, busy: false, offs: [] }, mask = null, foot = null, touch = null, wheelAt = 0;
+		var BLOCKS = "p,h1,h2,h3,h4,h5,h6,blockquote,li,pre,dd,dt,figcaption,td";
+		function blockAt(y) {
+			var b = o.box();
+			if (!b) return null;
+			var r = b.getBoundingClientRect(), xs = [0.5, 0.3, 0.7];
+			for (var i = 0; i < xs.length; i++) {
+				var el = document.elementFromPoint(r.left + r.width * xs[i], y);
+				if (el && b.contains(el) && el !== b) return el.closest(BLOCKS) || el;
+			}
+			return null;
+		}
+		function lines(el) {
+			var rg = document.createRange();
+			rg.selectNodeContents(el);
+			return Array.prototype.filter.call(rg.getClientRects(), function (r) { return r.height > 0 && r.width > 0; });
+		}
+		// Where this page ends: the top of the first line that doesn't fit.
+		function cutAt() {
+			var bottom = o.bottom(), el = blockAt(bottom - 1), cut = bottom;
+			if (el) lines(el).forEach(function (l) { if (l.bottom > bottom + 0.5 && l.top < cut) cut = l.top; });
+			return Math.max(o.top() + 40, Math.min(bottom, cut));
+		}
+		function refresh() {
+			if (!pg.active) return;
+			var b = o.box();
+			if (!b) return;
+			var r = b.getBoundingClientRect(), cut = cutAt(), bg = getComputedStyle(b).backgroundColor;
+			if (!bg || bg === "transparent" || bg === "rgba(0, 0, 0, 0)") bg = getComputedStyle(document.body).backgroundColor;
+			mask.style.cssText = "top:" + cut + "px;height:" + Math.max(0, innerHeight - cut) + "px;left:" + Math.max(0, r.left) + "px;width:" + Math.min(innerWidth, r.width) + "px;background:" + bg;
+			var h = Math.max(1, o.bottom() - o.stuckTop()), all = document.documentElement.scrollHeight - innerHeight;
+			var n = Math.round(window.scrollY / h) + 1, of = Math.max(n, Math.ceil(all / h) + 1);
+			foot.textContent = n + " / " + of;
+			foot.hidden = !!o.noFoot;
+			foot.style.top = (o.bottom() + 4) + "px";
+			foot.style.left = (r.left + r.width / 2) + "px";
+		}
+		function motion() { return o.slide() && !(window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches); }
+		// After turning back: a line cut at the top of the page is shown whole.
+		function alignTop() {
+			var top = o.top(), b = o.box(), el = blockAt(top + 1);
+			if (!el || !b || b.getBoundingClientRect().top >= top) return;
+			lines(el).forEach(function (l) { if (l.top < top - 0.5 && l.bottom > top + 0.5) window.scrollBy(0, l.top - top); });
+		}
+		function go(y, dir, align) {
+			var b = o.box(), jump = function () {
+				window.scrollTo(0, y);
+				if (align) alignTop();
+				refresh();
+			};
+			if (!motion() || !b) return jump();
+			pg.busy = true;
+			b.style.transition = "transform .13s ease-in, opacity .13s ease-in";
+			b.style.transform = "translateX(" + (dir > 0 ? -48 : 48) + "px)";
+			b.style.opacity = "0";
+			mask.style.opacity = "0";
+			setTimeout(function () {
+				b.style.transition = "none";
+				b.style.transform = "translateX(" + (dir > 0 ? 48 : -48) + "px)";
+				jump();
+				void b.offsetWidth;
+				b.style.transition = "transform .17s ease-out, opacity .17s ease-out";
+				b.style.transform = "";
+				b.style.opacity = "";
+				mask.style.opacity = "";
+				setTimeout(function () { b.style.transition = ""; pg.busy = false; refresh(); }, 190);
+			}, 130);
+		}
+		function turn(dir) {
+			if (!pg.active || pg.busy) return;
+			var y0 = window.scrollY, max = document.documentElement.scrollHeight - innerHeight, y;
+			if (dir > 0) y = y0 + cutAt() - o.stuckTop();
+			else y = y0 - (o.bottom() - o.stuckTop());
+			y = Math.max(0, Math.min(max, Math.round(y)));
+			if (Math.abs(y - y0) < 2) { if (o.edge) o.edge(dir); return; }
+			go(y, dir, dir < 0);
+		}
+		// Bring an element onto the page (read aloud moving on): a turn, or a jump if it's further.
+		function reveal(el) {
+			if (!pg.active || pg.busy || !el) return;
+			var r = el.getBoundingClientRect(), cut = cutAt();
+			if (r.top >= o.top() - 1 && r.top < cut - 4) return;
+			if (r.top >= cut - 4 && r.top < cut + (o.bottom() - o.stuckTop())) return turn(1);
+			go(Math.max(0, Math.round(window.scrollY + r.top - o.stuckTop())), r.top > 0 ? 1 : -1, false);
+		}
+		function on(el, type, fn, opts) { el.addEventListener(type, fn, opts); pg.offs.push(function () { el.removeEventListener(type, fn, opts); }); }
+		function skip(target) {
+			var sel = window.getSelection();
+			return (sel && !sel.isCollapsed) || (target.closest && target.closest("a, button, input, textarea, select, mark, summary, label"));
+		}
+		function start() {
+			if (pg.active || !o.box()) return;
+			pg.active = true;
+			if (!mask) {
+				mask = document.createElement("div");
+				mask.className = "pgmask";
+				foot = document.createElement("div");
+				foot.className = "pgfoot";
+				foot.setAttribute("aria-hidden", "true");
+				document.body.append(mask, foot);
+			}
+			mask.hidden = foot.hidden = false;
+			document.documentElement.classList.add("paged");
+			var box = o.box();
+			box.classList.add("pgbox");
+			on(box, "click", function (e) {
+				if (skip(e.target)) return;
+				var r = box.getBoundingClientRect(), x = (e.clientX - r.left) / r.width;
+				if (x < 1 / 3) turn(-1); else if (x > 2 / 3) turn(1);
+			});
+			on(box, "touchstart", function (e) {
+				touch = e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY, at: Date.now() } : null;
+			}, { passive: true });
+			on(box, "touchend", function (e) {
+				var t = touch, c = e.changedTouches[0];
+				touch = null;
+				if (!t || !c || Date.now() - t.at > 700 || skip(e.target)) return;
+				var dx = c.clientX - t.x, dy = c.clientY - t.y;
+				if (Math.abs(dx) > 40 && Math.abs(dx) > 1.5 * Math.abs(dy)) turn(dx < 0 ? 1 : -1);
+				else if (Math.abs(dy) > 50 && Math.abs(dy) > 1.5 * Math.abs(dx)) turn(dy < 0 ? 1 : -1);
+			}, { passive: true });
+			// No scrolling by hand. The page stays scrollable for the code (an
+			// overflow: hidden page gets its scroll reset by phones on the next touch).
+			on(document, "touchmove", function (e) {
+				if (e.touches.length === 1 && !(e.target.closest && e.target.closest("dialog"))) e.preventDefault();
+			}, { passive: false });
+			on(window, "wheel", function (e) {
+				if (e.ctrlKey || Math.abs(e.deltaY) < 4 || document.querySelector("dialog[open]")) return;
+				e.preventDefault();
+				var now = Date.now();
+				if (now - wheelAt < 450) return;
+				wheelAt = now;
+				turn(e.deltaY > 0 ? 1 : -1);
+			}, { passive: false });
+			on(document, "keydown", function (e) {
+				if (e.altKey || e.ctrlKey || e.metaKey || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable || document.querySelector("dialog[open]")) return;
+				var k = e.key, dir = k === "ArrowRight" || k === "ArrowDown" || k === "PageDown" || (k === " " && !e.shiftKey) ? 1
+					: k === "ArrowLeft" || k === "ArrowUp" || k === "PageUp" || (k === " " && e.shiftKey) ? -1 : 0;
+				if (!dir || (k === " " && e.target.closest && e.target.closest("button, a"))) return;
+				e.preventDefault();
+				turn(dir);
+			});
+			var later = function () { requestAnimationFrame(refresh); };
+			on(window, "scroll", later, { passive: true });
+			on(window, "resize", later);
+			requestAnimationFrame(function () { alignTop(); refresh(); });
+		}
+		function stop() {
+			if (!pg.active) return;
+			pg.active = false;
+			pg.offs.forEach(function (f) { f(); });
+			pg.offs = [];
+			var box = o.box();
+			if (box) { box.classList.remove("pgbox"); box.style.transform = box.style.opacity = box.style.transition = ""; }
+			document.documentElement.classList.remove("paged");
+			if (mask) mask.hidden = foot.hidden = true;
+			pg.busy = false;
+		}
+		return { start: start, stop: stop, turn: turn, reveal: reveal, refresh: refresh, active: function () { return pg.active; } };
+	}
+
+	// Read aloud: the device's own voices (speechSynthesis), a paragraph at a
+	// time from where the reader is, a sentence at a time (some browsers cut
+	// off long utterances), the paragraph being read tinted (class speaking)
+	// and kept in view unless they've scrolled away from it. Pausing cancels
+	// and remembers the sentence, since pause() and resume() are unreliable
+	// on phones. The speed is kept per device (o.rateKey).
+	// o.voice(): the voice chosen, or null; o.say(msg); o.visible(el, whole);
+	// o.started(), o.stopped(), o.paint(): the page's bar and buttons.
+	// A source: {count(), text(i), el(i), follow(el), more()}: more (optional)
+	// is a promise of more paragraphs (false at the end).
+	// -> {src, on, rate, i, start(src, i), play(), pause(), stop(), step(by), nextRate()}.
+	var TTS_RATES = [0.8, 1, 1.2, 1.5, 1.75, 2];
+	function speechOK() { return "speechSynthesis" in window && typeof SpeechSynthesisUtterance === "function"; }
+	// A paragraph cut into sentences, joined back up to about 220 characters.
+	function speechPieces(text) {
+		var s = text.replace(/\s+/g, " ").trim(), out = [], parts;
+		if (!s) return out;
+		if (window.Intl && Intl.Segmenter) parts = Array.from(new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(s), function (x) { return x.segment; });
+		else parts = s.match(/[^.!?…]+[.!?…]+["'”’)\]]*\s*|[^.!?…]+$/g) || [s];
+		parts.forEach(function (p) {
+			// A run-on "sentence" is cut at commas or spaces.
+			while (p.length > 300) {
+				var cut = p.lastIndexOf(", ", 220);
+				if (cut < 80) cut = p.lastIndexOf(" ", 220);
+				if (cut < 80) cut = 220;
+				out.push(p.slice(0, cut + 1));
+				p = p.slice(cut + 1);
+			}
+			var last = out[out.length - 1];
+			if (last != null && last.length + p.length <= 220) out[out.length - 1] = last + p; else out.push(p);
+		});
+		return out.map(function (x) { return x.trim(); }).filter(function (x) { return /[\p{L}\p{N}]/u.test(x); });
+	}
+	function speaker(o) {
+		var saved = Number(get(o.rateKey));
+		var t = { src: null, i: 0, k: 0, pieces: null, on: false, run: 0, el: null, rate: TTS_RATES.indexOf(saved) >= 0 ? saved : 1 };
+		var finish = function () { t.stop(); o.say("Finished reading aloud."); };
+		var mark = function () {
+			var el = t.src.el(t.i);
+			if (el === t.el) return;
+			var was = t.el, follow = !was || o.visible(was);
+			if (was) was.classList.remove("speaking");
+			t.el = el;
+			if (!el) return;
+			el.classList.add("speaking");
+			if (follow && !o.visible(el, true)) t.src.follow(el);
+		};
+		t.start = function (src, i) {
+			if (!speechOK()) { o.say("This browser can't read aloud."); return; }
+			t.stop();
+			t.src = src;
+			t.i = Math.max(0, i || 0);
+			t.k = 0;
+			t.pieces = null;
+			o.started();
+			t.play();
+		};
+		t.play = function () {
+			var src = t.src;
+			if (!src) return;
+			t.on = true;
+			var run = ++t.run;
+			speechSynthesis.cancel();
+			// Past empty paragraphs (an EPUB's pictures) to one with words.
+			while (!t.pieces || t.k >= t.pieces.length) {
+				if (t.pieces) { t.i++; t.k = 0; t.pieces = null; }
+				if (t.i >= src.count()) {
+					if (!src.more) return finish();
+					// The end of what's loaded: the next piece of the book, then on.
+					o.paint();
+					src.more().then(function (any) {
+						if (run !== t.run || !t.on) return;
+						if (any) t.play(); else finish();
+					}, function () { if (run === t.run) { t.on = false; o.paint(); } });
+					return;
+				}
+				t.pieces = speechPieces(src.text(t.i));
+				if (!t.pieces.length) { t.pieces = null; t.i++; }
+			}
+			mark();
+			var u = new SpeechSynthesisUtterance(t.pieces[t.k]), v = o.voice && o.voice();
+			if (v) { u.voice = v; u.lang = v.lang; } else u.lang = document.documentElement.lang || navigator.language || "en";
+			u.rate = t.rate;
+			u.onend = function () {
+				if (run !== t.run || !t.on) return;
+				t.k++;
+				t.play();
+			};
+			u.onerror = function (e) {
+				if (run !== t.run || e.error === "interrupted" || e.error === "canceled") return;
+				t.on = false;
+				o.paint();
+				o.say("Reading aloud stopped: " + (e.error || "the voice failed") + ".");
+			};
+			speechSynthesis.speak(u);
+			o.paint();
+		};
+		t.pause = function () {
+			t.on = false;
+			t.run++;
+			speechSynthesis.cancel();
+			o.paint();
+		};
+		t.stop = function () {
+			if (!t.src) return;
+			t.run++;
+			t.on = false;
+			if (speechOK()) speechSynthesis.cancel();
+			if (t.el) t.el.classList.remove("speaking");
+			t.el = t.src = t.pieces = null;
+			o.stopped();
+		};
+		// Back: to this paragraph's start, or the one before when it's only just begun.
+		t.step = function (by) {
+			if (!t.src) return;
+			var n = t.src.count();
+			if (by < 0 && t.k > 0) t.k = 0;
+			else { t.i = Math.max(0, Math.min(n - 1, t.i + by)); t.k = 0; }
+			t.pieces = null;
+			if (t.on) t.play(); else if (t.src.el(t.i)) mark();
+		};
+		// The new speed starts with the sentence being read.
+		t.nextRate = function () {
+			t.rate = TTS_RATES[(TTS_RATES.indexOf(t.rate) + 1) % TTS_RATES.length];
+			put(o.rateKey, String(t.rate));
+			o.paint();
+			if (t.on) t.play();
+		};
+		return t;
+	}
+
+	// Looking up a word: a short selection (a word, a name, a few words).
+	function lookable(text) { return text.length <= 60 && text.split(/\s+/).length <= 4 && /[\p{L}]/u.test(text); }
+	// What the lookup found, into body: the dictionary's senses (with Say it
+	// when there's a recording; btn: its class), Wikipedia's summary, and the
+	// AI's guess from the passage.
+	function lookRender(body, data, btn) {
+		var mk = function (tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+		var link = function (text, href) { var a = mk("a", null, text); a.href = href; a.target = "_blank"; a.rel = "noopener"; return a; };
+		var d = data.dict, w = data.wiki;
+		if (d) {
+			var head = mk("p", "lookph");
+			if (d.word && d.word.toLowerCase() !== data.q.toLowerCase()) head.append(mk("b", null, d.word + " "));
+			if (d.phonetic) head.append(d.phonetic + " ");
+			if (d.audio) {
+				var say = mk("button", btn || null, "▶");
+				say.type = "button";
+				say.setAttribute("aria-label", "Say it");
+				say.addEventListener("click", function () { new Audio(d.audio).play().catch(function () {}); });
+				head.append(say);
+			}
+			if (head.childNodes.length) body.append(head);
+			d.meanings.forEach(function (m) {
+				if (m.pos) body.append(mk("p", "lookpos", m.pos));
+				var ol = mk("ol", "lookdefs");
+				m.defs.forEach(function (x) {
+					var li = mk("li", null, x.d);
+					if (x.ex) li.append(mk("span", "lookex", "“" + x.ex + "”"));
+					ol.append(li);
+				});
+				body.append(ol);
+			});
+		}
+		if (w && !(w.disambiguation && d)) {
+			var box = mk("div", "lookwiki");
+			box.append(mk("p", "lookpos", "Wikipedia" + (w.description ? " · " + w.description : "")));
+			if (w.title.toLowerCase() !== data.q.toLowerCase()) box.append(mk("p", "lookt", w.title));
+			box.append(mk("p", null, w.disambiguation ? "Several pages go by this name." : w.extract), link(w.disambiguation ? "See them on Wikipedia" : "Read more on Wikipedia", w.url));
+			body.append(box);
+		}
+		if (data.ai) {
+			var g = mk("div", "lookwiki");
+			g.append(mk("p", "lookpos", "From the passage (a guess by " + data.ai.model + ")"), mk("p", null, data.ai.text));
+			body.append(g);
+		}
+		if (!d && !w && !data.ai) body.append(mk("p", "muted hint", "Nothing found for “" + data.q + "”."), link("Search Wiktionary", "https://en.wiktionary.org/w/index.php?search=" + encodeURIComponent(data.q)));
+	}
+
+	return {
+		pdfjs: pdfjs, pdfOpen: pdfOpen, pdfPages: pdfPages, findPanels: findPanels, comicStrip: comicStrip, comicPages: comicPages,
+		pager: pager, speechOK: speechOK, speaker: speaker, lookable: lookable, lookRender: lookRender
+	};
 })();`;
 
 // The reader parts' look, the same in both pages (with PLAYER_CSS). How dark
@@ -10400,181 +10758,9 @@ function recordDetails(b, rec) {
 	}
 }
 // ---------- pages
-// Pages mode (a setting, per device; Scroll is the default) shows the book a
-// screen at a time instead of as one long scroll. The book is still laid
-// out as one column, and the window still scrolls, so everything that
-// tracks the place by scrolling keeps working; a turn scrolls by exactly a
-// page, cut at a line so no line is split, and a cover the color of the
-// page hides the part of the next line below the cut. Turn by tapping the
-// left or right third, swiping, the wheel, or the arrow, Page Up/Down and
-// space keys. With Slide (the default) the page slides out and the next in;
-// Off turns at once, as it does when the device asks for reduced motion.
-// o: box() the element the book is in, top() where the page starts on screen
-// now, stuckTop() where it starts once scrolled, bottom() where it must end,
-// slide() whether to animate, edge(dir) at the first or last page.
-function makePager(o) {
-	var pg = { active: false, busy: false, offs: [] }, mask = null, foot = null, touch = null, wheelAt = 0;
-	var BLOCKS = "p,h1,h2,h3,h4,h5,h6,blockquote,li,pre,dd,dt,figcaption,td";
-	function blockAt(y) {
-		var b = o.box();
-		if (!b) return null;
-		var r = b.getBoundingClientRect(), xs = [0.5, 0.3, 0.7];
-		for (var i = 0; i < xs.length; i++) {
-			var el = document.elementFromPoint(r.left + r.width * xs[i], y);
-			if (el && b.contains(el) && el !== b) return el.closest(BLOCKS) || el;
-		}
-		return null;
-	}
-	function lines(el) {
-		var rg = document.createRange();
-		rg.selectNodeContents(el);
-		return Array.prototype.filter.call(rg.getClientRects(), function (r) { return r.height > 0 && r.width > 0; });
-	}
-	// Where this page ends: the top of the first line that doesn't fit.
-	function cutAt() {
-		var bottom = o.bottom(), el = blockAt(bottom - 1), cut = bottom;
-		if (el) lines(el).forEach(function (l) { if (l.bottom > bottom + 0.5 && l.top < cut) cut = l.top; });
-		return Math.max(o.top() + 40, Math.min(bottom, cut));
-	}
-	function refresh() {
-		if (!pg.active) return;
-		var b = o.box();
-		if (!b) return;
-		var r = b.getBoundingClientRect(), cut = cutAt(), bg = getComputedStyle(b).backgroundColor;
-		if (!bg || bg === "transparent" || bg === "rgba(0, 0, 0, 0)") bg = getComputedStyle(document.body).backgroundColor;
-		mask.style.cssText = "top:" + cut + "px;height:" + Math.max(0, innerHeight - cut) + "px;left:" + Math.max(0, r.left) + "px;width:" + Math.min(innerWidth, r.width) + "px;background:" + bg;
-		var h = Math.max(1, o.bottom() - o.stuckTop()), all = document.documentElement.scrollHeight - innerHeight;
-		var n = Math.round(window.scrollY / h) + 1, of = Math.max(n, Math.ceil(all / h) + 1);
-		foot.textContent = n + " / " + of;
-		foot.hidden = !!o.noFoot;
-		foot.style.top = (o.bottom() + 4) + "px";
-		foot.style.left = (r.left + r.width / 2) + "px";
-	}
-	function motion() { return o.slide() && !(window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches); }
-	// After turning back: a line cut at the top of the page is shown whole.
-	function alignTop() {
-		var top = o.top(), b = o.box(), el = blockAt(top + 1);
-		if (!el || !b || b.getBoundingClientRect().top >= top) return;
-		lines(el).forEach(function (l) { if (l.top < top - 0.5 && l.bottom > top + 0.5) window.scrollBy(0, l.top - top); });
-	}
-	function go(y, dir, align) {
-		var b = o.box(), jump = function () {
-			window.scrollTo(0, y);
-			if (align) alignTop();
-			refresh();
-		};
-		if (!motion() || !b) return jump();
-		pg.busy = true;
-		b.style.transition = "transform .13s ease-in, opacity .13s ease-in";
-		b.style.transform = "translateX(" + (dir > 0 ? -48 : 48) + "px)";
-		b.style.opacity = "0";
-		mask.style.opacity = "0";
-		setTimeout(function () {
-			b.style.transition = "none";
-			b.style.transform = "translateX(" + (dir > 0 ? 48 : -48) + "px)";
-			jump();
-			void b.offsetWidth;
-			b.style.transition = "transform .17s ease-out, opacity .17s ease-out";
-			b.style.transform = "";
-			b.style.opacity = "";
-			mask.style.opacity = "";
-			setTimeout(function () { b.style.transition = ""; pg.busy = false; refresh(); }, 190);
-		}, 130);
-	}
-	function turn(dir) {
-		if (!pg.active || pg.busy) return;
-		var y0 = window.scrollY, max = document.documentElement.scrollHeight - innerHeight, y;
-		if (dir > 0) y = y0 + cutAt() - o.stuckTop();
-		else y = y0 - (o.bottom() - o.stuckTop());
-		y = Math.max(0, Math.min(max, Math.round(y)));
-		if (Math.abs(y - y0) < 2) { if (o.edge) o.edge(dir); return; }
-		go(y, dir, dir < 0);
-	}
-	// Bring an element onto the page (read aloud moving on): a turn, or a jump if it's further.
-	function reveal(el) {
-		if (!pg.active || pg.busy || !el) return;
-		var r = el.getBoundingClientRect(), cut = cutAt();
-		if (r.top >= o.top() - 1 && r.top < cut - 4) return;
-		if (r.top >= cut - 4 && r.top < cut + (o.bottom() - o.stuckTop())) return turn(1);
-		go(Math.max(0, Math.round(window.scrollY + r.top - o.stuckTop())), r.top > 0 ? 1 : -1, false);
-	}
-	function on(el, type, fn, opts) { el.addEventListener(type, fn, opts); pg.offs.push(function () { el.removeEventListener(type, fn, opts); }); }
-	function skip(target) {
-		var sel = window.getSelection();
-		return (sel && !sel.isCollapsed) || (target.closest && target.closest("a, button, input, textarea, select, mark, summary, label"));
-	}
-	function start() {
-		if (pg.active || !o.box()) return;
-		pg.active = true;
-		if (!mask) {
-			mask = document.createElement("div");
-			mask.className = "pgmask";
-			foot = document.createElement("div");
-			foot.className = "pgfoot";
-			foot.setAttribute("aria-hidden", "true");
-			document.body.append(mask, foot);
-		}
-		mask.hidden = foot.hidden = false;
-		document.documentElement.classList.add("paged");
-		var box = o.box();
-		box.classList.add("pgbox");
-		on(box, "click", function (e) {
-			if (skip(e.target)) return;
-			var r = box.getBoundingClientRect(), x = (e.clientX - r.left) / r.width;
-			if (x < 1 / 3) turn(-1); else if (x > 2 / 3) turn(1);
-		});
-		on(box, "touchstart", function (e) {
-			touch = e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY, at: Date.now() } : null;
-		}, { passive: true });
-		on(box, "touchend", function (e) {
-			var t = touch, c = e.changedTouches[0];
-			touch = null;
-			if (!t || !c || Date.now() - t.at > 700 || skip(e.target)) return;
-			var dx = c.clientX - t.x, dy = c.clientY - t.y;
-			if (Math.abs(dx) > 40 && Math.abs(dx) > 1.5 * Math.abs(dy)) turn(dx < 0 ? 1 : -1);
-			else if (Math.abs(dy) > 50 && Math.abs(dy) > 1.5 * Math.abs(dx)) turn(dy < 0 ? 1 : -1);
-		}, { passive: true });
-		// No scrolling by hand. The page stays scrollable for the code (an
-		// overflow: hidden page gets its scroll reset by phones on the next touch).
-		on(document, "touchmove", function (e) {
-			if (e.touches.length === 1 && !(e.target.closest && e.target.closest("dialog"))) e.preventDefault();
-		}, { passive: false });
-		on(window, "wheel", function (e) {
-			if (e.ctrlKey || Math.abs(e.deltaY) < 4 || document.querySelector("dialog[open]")) return;
-			e.preventDefault();
-			var now = Date.now();
-			if (now - wheelAt < 450) return;
-			wheelAt = now;
-			turn(e.deltaY > 0 ? 1 : -1);
-		}, { passive: false });
-		on(document, "keydown", function (e) {
-			if (e.altKey || e.ctrlKey || e.metaKey || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable || document.querySelector("dialog[open]")) return;
-			var k = e.key, dir = k === "ArrowRight" || k === "ArrowDown" || k === "PageDown" || (k === " " && !e.shiftKey) ? 1
-				: k === "ArrowLeft" || k === "ArrowUp" || k === "PageUp" || (k === " " && e.shiftKey) ? -1 : 0;
-			if (!dir || (k === " " && e.target.closest && e.target.closest("button, a"))) return;
-			e.preventDefault();
-			turn(dir);
-		});
-		var later = function () { requestAnimationFrame(refresh); };
-		on(window, "scroll", later, { passive: true });
-		on(window, "resize", later);
-		requestAnimationFrame(function () { alignTop(); refresh(); });
-	}
-	function stop() {
-		if (!pg.active) return;
-		pg.active = false;
-		pg.offs.forEach(function (f) { f(); });
-		pg.offs = [];
-		var box = o.box();
-		if (box) { box.classList.remove("pgbox"); box.style.transform = box.style.opacity = box.style.transition = ""; }
-		document.documentElement.classList.remove("paged");
-		if (mask) mask.hidden = foot.hidden = true;
-		pg.busy = false;
-	}
-	return { start: start, stop: stop, turn: turn, reveal: reveal, refresh: refresh, active: function () { return pg.active; } };
-}
+// Pages mode is RR.pager, the shared reader parts (READER_JS), the same in the app and the family library.
 
-var pager = makePager({
+var pager = RR.pager({
 	box: function () { return document.querySelector("#pvBody .pvtext"); },
 	top: function () { return Math.max(0, $("pvTools").getBoundingClientRect().bottom); },
 	stuckTop: function () { return $("pvTools").offsetHeight; },
@@ -10708,134 +10894,39 @@ window.addEventListener("hashchange", keepAwake);
 // remembers the sentence, since pause() and resume() are unreliable on
 // phones. The speed is kept on the device. It stops on leaving the book or
 // when an audiobook plays.
-var TTS_RATES = [0.8, 1, 1.2, 1.5, 1.75, 2];
-var tts = { src: null, i: 0, k: 0, pieces: null, on: false, run: 0, el: null,
-	rate: TTS_RATES.indexOf(Number(read("ttsRate"))) >= 0 ? Number(read("ttsRate")) : 1 };
-function ttsOK() { return "speechSynthesis" in window && typeof SpeechSynthesisUtterance === "function"; }
-function ttsPieces(text) {
-	var s = text.replace(/\s+/g, " ").trim(), out = [], parts;
-	if (!s) return out;
-	if (window.Intl && Intl.Segmenter) parts = Array.from(new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(s), function (x) { return x.segment; });
-	else parts = s.match(/[^.!?…]+[.!?…]+["'”’)\]]*\s*|[^.!?…]+$/g) || [s];
-	parts.forEach(function (p) {
-		while (p.length > 300) {
-			var cut = p.lastIndexOf(", ", 220);
-			if (cut < 80) cut = p.lastIndexOf(" ", 220);
-			if (cut < 80) cut = 220;
-			out.push(p.slice(0, cut + 1));
-			p = p.slice(cut + 1);
-		}
-		var last = out[out.length - 1];
-		if (last != null && last.length + p.length <= 220) out[out.length - 1] = last + p; else out.push(p);
-	});
-	return out.map(function (x) { return x.trim(); }).filter(function (x) { return /[\p{L}\p{N}]/u.test(x); });
-}
-// src: {els(): the paragraphs there now, more(): a promise of more (false at the end)}.
-function ttsStart(src, start) {
-	if (!ttsOK()) { $("pvNote").textContent = "This browser can't read aloud."; return; }
-	ttsStop();
-	if (nowPlaying && !nowPlaying.paused()) nowPlaying.toggle();
-	tts.src = src;
-	tts.i = Math.max(0, start);
-	tts.k = 0;
-	tts.pieces = null;
-	document.body.classList.add("has-tts");
-	$("ttsBar").hidden = false;
-	pager.refresh();
-	ttsPlay();
-}
-function ttsPlay() {
-	var src = tts.src;
-	if (!src) return;
-	tts.on = true;
-	var run = ++tts.run;
-	speechSynthesis.cancel();
-	var els = src.els();
-	while (!tts.pieces || tts.k >= tts.pieces.length) {
-		if (tts.pieces) { tts.i++; tts.k = 0; tts.pieces = null; }
-		if (tts.i >= els.length) {
-			// The end of what's loaded: the next piece of the book, then on.
-			ttsPaint();
-			src.more().then(function (any) {
-				if (run !== tts.run || !tts.on) return;
-				if (any) ttsPlay(); else ttsStop();
-			}, function () { if (run === tts.run) { tts.on = false; ttsPaint(); } });
-			return;
-		}
-		tts.pieces = ttsPieces(els[tts.i].textContent);
-		if (!tts.pieces.length) { tts.pieces = null; tts.i++; }
+// The speaking itself is RR.speaker, the shared reader parts, as in the app.
+var tts = RR.speaker({
+	rateKey: "ttsRate",
+	say: function (msg) { $("pvNote").textContent = msg; },
+	visible: function (el, whole) {
+		var r = el.getBoundingClientRect(), bottom = window.innerHeight - 140;
+		return whole ? r.top >= 0 && r.top < bottom - 40 : r.bottom > 0 && r.top < bottom;
+	},
+	started: function () {
+		if (nowPlaying && !nowPlaying.paused()) nowPlaying.toggle();
+		document.body.classList.add("has-tts");
+		$("ttsBar").hidden = false;
+		pager.refresh();
+	},
+	stopped: function () {
+		document.body.classList.remove("has-tts");
+		$("ttsBar").hidden = true;
+		$("pvAloud").setAttribute("aria-pressed", "false");
+	},
+	paint: function () {
+		$("pvAloud").setAttribute("aria-pressed", "true");
+		$("ttsPlay").innerHTML = tts.on ? SVG_PAUSE : SVG_PLAY;
+		$("ttsPlay").setAttribute("aria-label", tts.on ? "Pause" : "Play");
+		$("ttsRate").textContent = tts.rate + "×";
 	}
-	ttsMark(els[tts.i]);
-	var u = new SpeechSynthesisUtterance(tts.pieces[tts.k]);
-	u.lang = document.documentElement.lang || navigator.language || "en";
-	u.rate = tts.rate;
-	u.onend = function () {
-		if (run !== tts.run || !tts.on) return;
-		tts.k++;
-		ttsPlay();
-	};
-	u.onerror = function (e) {
-		if (run !== tts.run || e.error === "interrupted" || e.error === "canceled") return;
-		tts.on = false;
-		ttsPaint();
-	};
-	speechSynthesis.speak(u);
-	ttsPaint();
-}
-function ttsPause() {
-	tts.on = false;
-	tts.run++;
-	speechSynthesis.cancel();
-	ttsPaint();
-}
-function ttsStop() {
-	if (!tts.src) return;
-	tts.run++;
-	tts.on = false;
-	if (ttsOK()) speechSynthesis.cancel();
-	if (tts.el) tts.el.classList.remove("speaking");
-	tts.el = tts.src = tts.pieces = null;
-	document.body.classList.remove("has-tts");
-	$("ttsBar").hidden = true;
-	$("pvAloud").setAttribute("aria-pressed", "false");
-}
-function ttsMark(el) {
-	if (el === tts.el) return;
-	var was = tts.el, follow = !was || ttsVisible(was);
-	if (was) was.classList.remove("speaking");
-	tts.el = el;
-	el.classList.add("speaking");
-	if (pager.active()) pager.reveal(el);
-	else if (follow && !ttsVisible(el, true)) goToPlace(el);
-}
-function ttsVisible(el, whole) {
-	var r = el.getBoundingClientRect(), bottom = window.innerHeight - 140;
-	return whole ? r.top >= 0 && r.top < bottom - 40 : r.bottom > 0 && r.top < bottom;
-}
-function ttsPaint() {
-	$("pvAloud").setAttribute("aria-pressed", "true");
-	$("ttsPlay").innerHTML = tts.on ? SVG_PAUSE : SVG_PLAY;
-	$("ttsPlay").setAttribute("aria-label", tts.on ? "Pause" : "Play");
-	$("ttsRate").textContent = tts.rate + "×";
-}
-function ttsStep(by) {
-	if (!tts.src) return;
-	var n = tts.src.els().length;
-	if (by < 0 && tts.k > 0) tts.k = 0;
-	else { tts.i = Math.max(0, Math.min(n - 1, tts.i + by)); tts.k = 0; }
-	tts.pieces = null;
-	if (tts.on) ttsPlay(); else if (tts.src.els()[tts.i]) ttsMark(tts.src.els()[tts.i]);
-}
-$("ttsPlay").addEventListener("click", function () { if (tts.on) ttsPause(); else ttsPlay(); });
-$("ttsPrev").addEventListener("click", function () { ttsStep(-1); });
-$("ttsNext").addEventListener("click", function () { ttsStep(1); });
-$("ttsClose").addEventListener("click", ttsStop);
-$("ttsRate").addEventListener("click", function () {
-	tts.rate = TTS_RATES[(TTS_RATES.indexOf(tts.rate) + 1) % TTS_RATES.length];
-	store("ttsRate", String(tts.rate));
-	ttsPaint();
-	if (tts.on) ttsPlay();
 });
+function ttsOK() { return RR.speechOK(); }
+function ttsStop() { tts.stop(); }
+$("ttsPlay").addEventListener("click", function () { if (tts.on) tts.pause(); else tts.play(); });
+$("ttsPrev").addEventListener("click", function () { tts.step(-1); });
+$("ttsNext").addEventListener("click", function () { tts.step(1); });
+$("ttsClose").addEventListener("click", ttsStop);
+$("ttsRate").addEventListener("click", function () { tts.nextRate(); });
 
 // ---------- looking up a word (EPUB and text)
 // Selecting a word, a name or a few words in a book shows Look up at the
@@ -10843,7 +10934,7 @@ $("ttsRate").addEventListener("click", function () {
 // knows it, an AI guess from the paragraph it's in (/api/family/lookup, the
 // same lookup as the app's). Answers are kept while the page is open.
 var lookCache = {}, lookSel = null;
-function lookable(text) { return text.length <= 60 && text.split(/\s+/).length <= 4 && /[\p{L}]/u.test(text); }
+var lookable = RR.lookable;
 document.addEventListener("selectionchange", function () {
 	var sel = window.getSelection(), box = document.querySelector("#pvBody .pvtext"), text = sel ? String(sel).trim() : "";
 	var node = sel && sel.rangeCount ? sel.getRangeAt(0).commonAncestorContainer : null;
@@ -10882,44 +10973,8 @@ function lookUp(q, context) {
 		body.append(h("p", "muted", "Couldn't look it up: " + e.message));
 	});
 }
-function lookLink(text, href) {
-	var a = h("a", null, text);
-	a.href = href;
-	a.target = "_blank";
-	a.rel = "noopener";
-	return a;
-}
-function lookRender(body, data) {
-	var d = data.dict, w = data.wiki;
-	if (d) {
-		if (d.word && d.word.toLowerCase() !== data.q.toLowerCase() || d.phonetic) body.append(h("p", "lookph", [d.word && d.word.toLowerCase() !== data.q.toLowerCase() ? d.word : "", d.phonetic].filter(Boolean).join(" ")));
-		d.meanings.forEach(function (m) {
-			if (m.pos) body.append(h("p", "lookpos", m.pos));
-			var ol = h("ol", "lookdefs");
-			m.defs.forEach(function (x) {
-				var li = h("li", null, x.d);
-				if (x.ex) li.append(h("span", "lookex", "“" + x.ex + "”"));
-				ol.append(li);
-			});
-			body.append(ol);
-		});
-	}
-	if (w && !(w.disambiguation && d)) {
-		var box = h("div", "lookwiki");
-		box.append(h("p", "lookpos", "Wikipedia" + (w.description ? " · " + w.description : "")));
-		if (w.title.toLowerCase() !== data.q.toLowerCase()) box.append(h("p", "lookt", w.title));
-		box.append(h("p", null, w.disambiguation ? "Several pages go by this name." : w.extract), lookLink(w.disambiguation ? "See them on Wikipedia" : "Read more on Wikipedia", w.url));
-		body.append(box);
-	}
-	if (data.ai) {
-		var g = h("div", "lookwiki");
-		g.append(h("p", "lookpos", "From the passage (a guess by " + data.ai.model + ")"), h("p", null, data.ai.text));
-		body.append(g);
-	}
-	if (!d && !w && !data.ai) {
-		body.append(h("p", "muted", "Nothing found for “" + data.q + "”."), lookLink("Search Wiktionary", "https://en.wiktionary.org/w/index.php?search=" + encodeURIComponent(data.q)));
-	}
-}
+// What it found: RR.lookRender, the shared reader parts, as in the app.
+function lookRender(body, data) { RR.lookRender(body, data, "linkbtn"); }
 
 // ---------- car mode (audiobooks)
 // The Listen page full screen, as in the app: the chapter's name in big
@@ -12037,7 +12092,13 @@ function previewText(sess, b, d) {
 		if (tts.src) return ttsStop();
 		var els = function () { return box.querySelectorAll("p[data-place], h2[data-place], blockquote[data-place]"); };
 		var here = placeOnScreen(), list = Array.prototype.indexOf.call(els(), here);
-		ttsStart({ els: els, more: loadNext }, list < 0 ? 0 : list);
+		tts.start({
+			count: function () { return els().length; },
+			text: function (i) { return els()[i].textContent; },
+			el: function (i) { return els()[i]; },
+			follow: function (el) { if (pager.active()) pager.reveal(el); else goToPlace(el); },
+			more: loadNext
+		}, list < 0 ? 0 : list);
 	};
 	add(d);
 	$("pvBody").append(box, more);
@@ -21870,181 +21931,9 @@ function listen(sess, target, type, fn, opts) {
 }
 
 // ---------- pages
-// Pages mode (a setting, per device; Scroll is the default) shows the book a
-// screen at a time instead of as one long scroll. The book is still laid
-// out as one column, and the window still scrolls, so everything that
-// tracks the place by scrolling keeps working; a turn scrolls by exactly a
-// page, cut at a line so no line is split, and a cover the color of the
-// page hides the part of the next line below the cut. Turn by tapping the
-// left or right third, swiping, the wheel, or the arrow, Page Up/Down and
-// space keys. With Slide (the default) the page slides out and the next in;
-// Off turns at once, as it does when the device asks for reduced motion.
-// o: box() the element the book is in, top() where the page starts on screen
-// now, stuckTop() where it starts once scrolled, bottom() where it must end,
-// slide() whether to animate, edge(dir) at the first or last page.
-function makePager(o) {
-	var pg = { active: false, busy: false, offs: [] }, mask = null, foot = null, touch = null, wheelAt = 0;
-	var BLOCKS = "p,h1,h2,h3,h4,h5,h6,blockquote,li,pre,dd,dt,figcaption,td";
-	function blockAt(y) {
-		var b = o.box();
-		if (!b) return null;
-		var r = b.getBoundingClientRect(), xs = [0.5, 0.3, 0.7];
-		for (var i = 0; i < xs.length; i++) {
-			var el = document.elementFromPoint(r.left + r.width * xs[i], y);
-			if (el && b.contains(el) && el !== b) return el.closest(BLOCKS) || el;
-		}
-		return null;
-	}
-	function lines(el) {
-		var rg = document.createRange();
-		rg.selectNodeContents(el);
-		return Array.prototype.filter.call(rg.getClientRects(), function (r) { return r.height > 0 && r.width > 0; });
-	}
-	// Where this page ends: the top of the first line that doesn't fit.
-	function cutAt() {
-		var bottom = o.bottom(), el = blockAt(bottom - 1), cut = bottom;
-		if (el) lines(el).forEach(function (l) { if (l.bottom > bottom + 0.5 && l.top < cut) cut = l.top; });
-		return Math.max(o.top() + 40, Math.min(bottom, cut));
-	}
-	function refresh() {
-		if (!pg.active) return;
-		var b = o.box();
-		if (!b) return;
-		var r = b.getBoundingClientRect(), cut = cutAt(), bg = getComputedStyle(b).backgroundColor;
-		if (!bg || bg === "transparent" || bg === "rgba(0, 0, 0, 0)") bg = getComputedStyle(document.body).backgroundColor;
-		mask.style.cssText = "top:" + cut + "px;height:" + Math.max(0, innerHeight - cut) + "px;left:" + Math.max(0, r.left) + "px;width:" + Math.min(innerWidth, r.width) + "px;background:" + bg;
-		var h = Math.max(1, o.bottom() - o.stuckTop()), all = document.documentElement.scrollHeight - innerHeight;
-		var n = Math.round(window.scrollY / h) + 1, of = Math.max(n, Math.ceil(all / h) + 1);
-		foot.textContent = n + " / " + of;
-		foot.hidden = !!o.noFoot;
-		foot.style.top = (o.bottom() + 4) + "px";
-		foot.style.left = (r.left + r.width / 2) + "px";
-	}
-	function motion() { return o.slide() && !(window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches); }
-	// After turning back: a line cut at the top of the page is shown whole.
-	function alignTop() {
-		var top = o.top(), b = o.box(), el = blockAt(top + 1);
-		if (!el || !b || b.getBoundingClientRect().top >= top) return;
-		lines(el).forEach(function (l) { if (l.top < top - 0.5 && l.bottom > top + 0.5) window.scrollBy(0, l.top - top); });
-	}
-	function go(y, dir, align) {
-		var b = o.box(), jump = function () {
-			window.scrollTo(0, y);
-			if (align) alignTop();
-			refresh();
-		};
-		if (!motion() || !b) return jump();
-		pg.busy = true;
-		b.style.transition = "transform .13s ease-in, opacity .13s ease-in";
-		b.style.transform = "translateX(" + (dir > 0 ? -48 : 48) + "px)";
-		b.style.opacity = "0";
-		mask.style.opacity = "0";
-		setTimeout(function () {
-			b.style.transition = "none";
-			b.style.transform = "translateX(" + (dir > 0 ? 48 : -48) + "px)";
-			jump();
-			void b.offsetWidth;
-			b.style.transition = "transform .17s ease-out, opacity .17s ease-out";
-			b.style.transform = "";
-			b.style.opacity = "";
-			mask.style.opacity = "";
-			setTimeout(function () { b.style.transition = ""; pg.busy = false; refresh(); }, 190);
-		}, 130);
-	}
-	function turn(dir) {
-		if (!pg.active || pg.busy) return;
-		var y0 = window.scrollY, max = document.documentElement.scrollHeight - innerHeight, y;
-		if (dir > 0) y = y0 + cutAt() - o.stuckTop();
-		else y = y0 - (o.bottom() - o.stuckTop());
-		y = Math.max(0, Math.min(max, Math.round(y)));
-		if (Math.abs(y - y0) < 2) { if (o.edge) o.edge(dir); return; }
-		go(y, dir, dir < 0);
-	}
-	// Bring an element onto the page (read aloud moving on): a turn, or a jump if it's further.
-	function reveal(el) {
-		if (!pg.active || pg.busy || !el) return;
-		var r = el.getBoundingClientRect(), cut = cutAt();
-		if (r.top >= o.top() - 1 && r.top < cut - 4) return;
-		if (r.top >= cut - 4 && r.top < cut + (o.bottom() - o.stuckTop())) return turn(1);
-		go(Math.max(0, Math.round(window.scrollY + r.top - o.stuckTop())), r.top > 0 ? 1 : -1, false);
-	}
-	function on(el, type, fn, opts) { el.addEventListener(type, fn, opts); pg.offs.push(function () { el.removeEventListener(type, fn, opts); }); }
-	function skip(target) {
-		var sel = window.getSelection();
-		return (sel && !sel.isCollapsed) || (target.closest && target.closest("a, button, input, textarea, select, mark, summary, label"));
-	}
-	function start() {
-		if (pg.active || !o.box()) return;
-		pg.active = true;
-		if (!mask) {
-			mask = document.createElement("div");
-			mask.className = "pgmask";
-			foot = document.createElement("div");
-			foot.className = "pgfoot";
-			foot.setAttribute("aria-hidden", "true");
-			document.body.append(mask, foot);
-		}
-		mask.hidden = foot.hidden = false;
-		document.documentElement.classList.add("paged");
-		var box = o.box();
-		box.classList.add("pgbox");
-		on(box, "click", function (e) {
-			if (skip(e.target)) return;
-			var r = box.getBoundingClientRect(), x = (e.clientX - r.left) / r.width;
-			if (x < 1 / 3) turn(-1); else if (x > 2 / 3) turn(1);
-		});
-		on(box, "touchstart", function (e) {
-			touch = e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY, at: Date.now() } : null;
-		}, { passive: true });
-		on(box, "touchend", function (e) {
-			var t = touch, c = e.changedTouches[0];
-			touch = null;
-			if (!t || !c || Date.now() - t.at > 700 || skip(e.target)) return;
-			var dx = c.clientX - t.x, dy = c.clientY - t.y;
-			if (Math.abs(dx) > 40 && Math.abs(dx) > 1.5 * Math.abs(dy)) turn(dx < 0 ? 1 : -1);
-			else if (Math.abs(dy) > 50 && Math.abs(dy) > 1.5 * Math.abs(dx)) turn(dy < 0 ? 1 : -1);
-		}, { passive: true });
-		// No scrolling by hand. The page stays scrollable for the code (an
-		// overflow: hidden page gets its scroll reset by phones on the next touch).
-		on(document, "touchmove", function (e) {
-			if (e.touches.length === 1 && !(e.target.closest && e.target.closest("dialog"))) e.preventDefault();
-		}, { passive: false });
-		on(window, "wheel", function (e) {
-			if (e.ctrlKey || Math.abs(e.deltaY) < 4 || document.querySelector("dialog[open]")) return;
-			e.preventDefault();
-			var now = Date.now();
-			if (now - wheelAt < 450) return;
-			wheelAt = now;
-			turn(e.deltaY > 0 ? 1 : -1);
-		}, { passive: false });
-		on(document, "keydown", function (e) {
-			if (e.altKey || e.ctrlKey || e.metaKey || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable || document.querySelector("dialog[open]")) return;
-			var k = e.key, dir = k === "ArrowRight" || k === "ArrowDown" || k === "PageDown" || (k === " " && !e.shiftKey) ? 1
-				: k === "ArrowLeft" || k === "ArrowUp" || k === "PageUp" || (k === " " && e.shiftKey) ? -1 : 0;
-			if (!dir || (k === " " && e.target.closest && e.target.closest("button, a"))) return;
-			e.preventDefault();
-			turn(dir);
-		});
-		var later = function () { requestAnimationFrame(refresh); };
-		on(window, "scroll", later, { passive: true });
-		on(window, "resize", later);
-		requestAnimationFrame(function () { alignTop(); refresh(); });
-	}
-	function stop() {
-		if (!pg.active) return;
-		pg.active = false;
-		pg.offs.forEach(function (f) { f(); });
-		pg.offs = [];
-		var box = o.box();
-		if (box) { box.classList.remove("pgbox"); box.style.transform = box.style.opacity = box.style.transition = ""; }
-		document.documentElement.classList.remove("paged");
-		if (mask) mask.hidden = foot.hidden = true;
-		pg.busy = false;
-	}
-	return { start: start, stop: stop, turn: turn, reveal: reveal, refresh: refresh, active: function () { return pg.active; } };
-}
+// Pages mode is RR.pager, the shared reader parts (READER_JS), the same in the app and the family library.
 
-var pager = makePager({
+var pager = RR.pager({
 	box: function () { return session && session.txt ? $("bookBody") : null; },
 	top: headerBottom,
 	stuckTop: headerBottom,
@@ -22479,9 +22368,7 @@ window.addEventListener("online", function () { if (hlPending.length && token())
 // are kept for as long as the page is open.
 
 var lookCache = {};
-function lookable(text) {
-	return text.length <= 60 && text.split(/\s+/).length <= 4 && /[\p{L}]/u.test(text);
-}
+var lookable = RR.lookable;
 function showLook(on) { show($("lookPop"), on); }
 $("hlLook").addEventListener("pointerdown", function (e) { e.preventDefault(); });
 $("hlLook").addEventListener("mousedown", function (e) { e.preventDefault(); });
@@ -22525,54 +22412,8 @@ async function lookUp(q, context) {
 	body.textContent = "";
 	lookRender(body, data);
 }
-function lookRender(body, data) {
-	var d = data.dict, w = data.wiki;
-	if (d) {
-		var head = h("p", "lookph");
-		if (d.word && d.word.toLowerCase() !== data.q.toLowerCase()) head.append(h("b", null, d.word + " "));
-		if (d.phonetic) head.append(d.phonetic + " ");
-		if (d.audio) {
-			head.append(button("▶", "btn ghost small", function () { new Audio(d.audio).play().catch(function () {}); }));
-			head.lastChild.setAttribute("aria-label", "Say it");
-		}
-		if (head.childNodes.length) body.append(head);
-		d.meanings.forEach(function (m) {
-			if (m.pos) body.append(h("p", "lookpos", m.pos));
-			var ol = h("ol", "lookdefs");
-			m.defs.forEach(function (x) {
-				var li = h("li", null, x.d);
-				if (x.ex) li.append(h("span", "lookex", "“" + x.ex + "”"));
-				ol.append(li);
-			});
-			body.append(ol);
-		});
-	}
-	if (w && !(w.disambiguation && d)) {
-		var box = h("div", "lookwiki");
-		box.append(h("p", "lookpos", "Wikipedia" + (w.description ? " · " + w.description : "")));
-		if (w.title.toLowerCase() !== data.q.toLowerCase()) box.append(h("p", "lookt", w.title));
-		box.append(h("p", null, w.disambiguation ? "Several pages go by this name." : w.extract));
-		var a = h("a", null, w.disambiguation ? "See them on Wikipedia" : "Read more on Wikipedia");
-		a.href = w.url;
-		a.target = "_blank";
-		a.rel = "noopener";
-		box.append(a);
-		body.append(box);
-	}
-	if (data.ai) {
-		var g = h("div", "lookwiki");
-		g.append(h("p", "lookpos", "From the passage (a guess by " + data.ai.model + ")"), h("p", null, data.ai.text));
-		body.append(g);
-	}
-	if (!d && !w && !data.ai) {
-		body.append(h("p", "hint", "Nothing found for “" + data.q + "”."));
-		var s = h("a", null, "Search Wiktionary");
-		s.href = "https://en.wiktionary.org/w/index.php?search=" + encodeURIComponent(data.q);
-		s.target = "_blank";
-		s.rel = "noopener";
-		body.append(s);
-	}
-}
+// What it found: RR.lookRender, the shared reader parts, as in the family library.
+function lookRender(body, data) { RR.lookRender(body, data, "btn ghost small"); }
 $("lookClose").addEventListener("click", function () { showLook(false); });
 
 // The panel for one highlight: its words, its note, Delete.
@@ -22820,139 +22661,45 @@ document.addEventListener("click", function (e) {
 // voice (Settings) and speed are kept per device. It stops when you leave
 // the page.
 
-var TTS_RATES = [0.8, 1, 1.2, 1.5, 1.75, 2];
-var tts = { src: null, i: 0, k: 0, pieces: null, on: false, run: 0, el: null,
-	rate: TTS_RATES.indexOf(Number(read("readerTtsRate"))) >= 0 ? Number(read("readerTtsRate")) : 1 };
-function ttsOK() { return "speechSynthesis" in window && typeof SpeechSynthesisUtterance === "function"; }
-// A paragraph cut into sentences, joined back up to about 220 characters.
-function ttsPieces(text) {
-	var s = text.replace(/\s+/g, " ").trim(), out = [], parts;
-	if (!s) return out;
-	if (window.Intl && Intl.Segmenter) parts = Array.from(new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(s), function (x) { return x.segment; });
-	else parts = s.match(/[^.!?…]+[.!?…]+["'”’)\]]*\s*|[^.!?…]+$/g) || [s];
-	parts.forEach(function (p) {
-		// A run-on "sentence" is cut at commas or spaces.
-		while (p.length > 300) {
-			var cut = p.lastIndexOf(", ", 220);
-			if (cut < 80) cut = p.lastIndexOf(" ", 220);
-			if (cut < 80) cut = 220;
-			out.push(p.slice(0, cut + 1));
-			p = p.slice(cut + 1);
-		}
-		var last = out[out.length - 1];
-		if (last != null && last.length + p.length <= 220) out[out.length - 1] = last + p; else out.push(p);
-	});
-	return out.map(function (x) { return x.trim(); }).filter(function (x) { return /[\p{L}\p{N}]/u.test(x); });
-}
+// The speaking itself is RR.speaker, the shared reader parts, as in the
+// family library.
 function ttsVoice() {
 	var want = read("readerTtsVoice"), vs = speechSynthesis.getVoices();
 	return vs.filter(function (v) { return v.voiceURI === want; })[0] || null;
-}
-// src: {count, text(i), el(i), start, follow(el)}.
-function ttsStart(src) {
-	if (!ttsOK()) { toast("This browser can't read aloud."); return; }
-	ttsStop();
-	if (!$("pAudio").paused) $("pAudio").pause();
-	tts.src = src;
-	tts.i = src.start;
-	tts.k = 0;
-	tts.pieces = null;
-	document.body.classList.add("has-tts");
-	show($("ttsBar"), true);
-	ttsPlay();
-}
-function ttsPlay() {
-	var src = tts.src;
-	if (!src) return;
-	tts.on = true;
-	var run = ++tts.run;
-	speechSynthesis.cancel();
-	// Past empty paragraphs (an EPUB's pictures) to one with words.
-	while (!tts.pieces || tts.k >= tts.pieces.length) {
-		if (tts.pieces) { tts.i++; tts.k = 0; }
-		if (tts.i >= src.count) { ttsStop(); toast("Finished reading aloud."); return; }
-		tts.pieces = ttsPieces(src.text(tts.i));
-		if (!tts.pieces.length) tts.pieces = null, tts.i++;
-		if (tts.i >= src.count) { ttsStop(); toast("Finished reading aloud."); return; }
-	}
-	ttsMark();
-	var u = new SpeechSynthesisUtterance(tts.pieces[tts.k]), v = ttsVoice();
-	if (v) { u.voice = v; u.lang = v.lang; } else u.lang = document.documentElement.lang || navigator.language || "en";
-	u.rate = tts.rate;
-	u.onend = function () {
-		if (run !== tts.run || !tts.on) return;
-		tts.k++;
-		ttsPlay();
-	};
-	u.onerror = function (e) {
-		if (run !== tts.run || e.error === "interrupted" || e.error === "canceled") return;
-		tts.on = false;
-		ttsPaint();
-		toast("Reading aloud stopped: " + (e.error || "the voice failed") + ".");
-	};
-	speechSynthesis.speak(u);
-	ttsPaint();
-}
-function ttsPause() {
-	tts.on = false;
-	tts.run++;
-	speechSynthesis.cancel();
-	ttsPaint();
-}
-function ttsStop() {
-	if (!tts.src) return;
-	tts.run++;
-	tts.on = false;
-	if (ttsOK()) speechSynthesis.cancel();
-	if (tts.el) tts.el.classList.remove("speaking");
-	tts.el = tts.src = tts.pieces = null;
-	document.body.classList.remove("has-tts");
-	show($("ttsBar"), false);
-	$("aAloud").setAttribute("aria-pressed", "false");
-}
-// Tint the paragraph being read; bring it into view when the one before was
-// on screen (so scrolling away to look at something isn't undone).
-function ttsMark() {
-	var el = tts.src.el(tts.i);
-	if (el === tts.el) return;
-	var was = tts.el, follow = !was || onScreen(was);
-	if (was) was.classList.remove("speaking");
-	tts.el = el;
-	if (!el) return;
-	el.classList.add("speaking");
-	if (follow && !onScreen(el, true)) tts.src.follow(el);
 }
 function onScreen(el, whole) {
 	var r = el.getBoundingClientRect(), top = headerBottom(), bottom = window.innerHeight - 90;
 	return whole ? r.top >= top && r.top < bottom - 40 : r.bottom > top && r.top < bottom;
 }
-function ttsPaint() {
-	$("aAloud").setAttribute("aria-pressed", "true");
-	$("ttsPlay").innerHTML = tts.on ? "&#10074;&#10074;" : "&#9654;";
-	$("ttsPlay").setAttribute("aria-label", tts.on ? "Pause" : "Play");
-	$("ttsRate").textContent = tts.rate + "×";
-}
-function ttsStep(by) {
-	if (!tts.src) return;
-	// Back: to this paragraph's start, or the one before when it's only just begun.
-	if (by < 0 && tts.k > 0) tts.k = 0;
-	else tts.i = clamp(tts.i + by, 0, tts.src.count - 1), tts.k = 0;
-	tts.pieces = null;
-	tts.pieces = ttsPieces(tts.src.text(tts.i));
-	if (!tts.pieces.length) tts.pieces = null;
-	if (tts.on) ttsPlay(); else ttsMark();
-}
-$("ttsPlay").addEventListener("click", function () { if (tts.on) ttsPause(); else ttsPlay(); });
-$("ttsPrev").addEventListener("click", function () { ttsStep(-1); });
-$("ttsNext").addEventListener("click", function () { ttsStep(1); });
-$("ttsClose").addEventListener("click", ttsStop);
-$("ttsRate").addEventListener("click", function () {
-	tts.rate = TTS_RATES[(TTS_RATES.indexOf(tts.rate) + 1) % TTS_RATES.length];
-	store("readerTtsRate", String(tts.rate));
-	ttsPaint();
-	// The new speed starts with the sentence being read.
-	if (tts.on) ttsPlay();
+var tts = RR.speaker({
+	rateKey: "readerTtsRate", voice: ttsVoice, say: toast, visible: onScreen,
+	started: function () {
+		if (!$("pAudio").paused) $("pAudio").pause();
+		document.body.classList.add("has-tts");
+		show($("ttsBar"), true);
+	},
+	stopped: function () {
+		document.body.classList.remove("has-tts");
+		show($("ttsBar"), false);
+		$("aAloud").setAttribute("aria-pressed", "false");
+	},
+	paint: function () {
+		$("aAloud").setAttribute("aria-pressed", "true");
+		$("ttsPlay").innerHTML = tts.on ? RP.ICONS.pause : RP.ICONS.play;
+		$("ttsPlay").setAttribute("aria-label", tts.on ? "Pause" : "Play");
+		$("ttsRate").textContent = tts.rate + "×";
+	}
 });
+function ttsOK() { return RR.speechOK(); }
+function ttsStart(src) { tts.start(src, src.start); }
+function ttsPlay() { tts.play(); }
+function ttsPause() { tts.pause(); }
+function ttsStop() { tts.stop(); }
+$("ttsPlay").addEventListener("click", function () { if (tts.on) ttsPause(); else ttsPlay(); });
+$("ttsPrev").addEventListener("click", function () { tts.step(-1); });
+$("ttsNext").addEventListener("click", function () { tts.step(1); });
+$("ttsClose").addEventListener("click", ttsStop);
+$("ttsRate").addEventListener("click", function () { tts.nextRate(); });
 // The audiobook or a podcast starting stops it.
 $("pAudio").addEventListener("play", function () { if (tts.on) ttsPause(); });
 
@@ -22962,7 +22709,7 @@ function readBookAloud() {
 	openBookMenu(false);
 	if (!t || !t.paras.length) return;
 	ttsStart({
-		count: t.paras.length,
+		count: function () { return t.paras.length; },
 		start: paraAt(t, txtFraction(t) * t.total),
 		text: function (i) { return t.paras[i]; },
 		el: function (i) { return paraEl(t, i); },
@@ -22983,7 +22730,7 @@ function readArticleAloud() {
 	var top = headerBottom(), start = 0;
 	blocks.some(function (el, i) { if (el.getBoundingClientRect().bottom > top + 1) { start = i; return true; } return false; });
 	ttsStart({
-		count: blocks.length,
+		count: function () { return blocks.length; },
 		start: start,
 		text: function (i) { return blocks[i].textContent; },
 		el: function (i) { return blocks[i]; },
