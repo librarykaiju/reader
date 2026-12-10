@@ -8486,8 +8486,8 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex">
-<meta name="color-scheme" content="light">
-<meta name="theme-color" content="#f4ecd8">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#faf4ed">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Back Alley">
 <link rel="manifest" href="/library.webmanifest">
@@ -8498,9 +8498,10 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 <style nonce="__NONCE__">
 	@font-face { font-family: "Fraunces"; src: url(/fonts/fraunces-soft.woff2) format("woff2"); font-weight: 300 700; font-display: swap; }
 	@font-face { font-family: "Fraunces"; src: url(/fonts/fraunces-soft-italic.woff2) format("woff2"); font-weight: 300 700; font-style: italic; font-display: swap; }
-	/* Always the app's Sepia theme, whatever the device is set to. */
-	:root { --bg: #f4ecd8; --fg: #3b3024; --muted: #7b6c58; --line: #e2d6bb; --card: #f9f2e2; --sel: #eadfc4; --accent: #8a4b14; --on-accent: #fff;
-		--display: "Fraunces", ui-serif, Georgia, serif; --sans: -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif; color-scheme: light; }
+	/* Auto is Rosé Pine: Dawn when the device is light, Moon when it's dark (as in the catalog and the app). Light, Sepia and Dark are at the end. */
+	:root { --bg: #faf4ed; --fg: #575279; --muted: #797593; --line: #dfdad9; --card: #fffaf3; --sel: #f2e9e1; --accent: #286983; --on-accent: #fffaf3;
+		--display: "Fraunces", ui-serif, Georgia, serif; --sans: -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif; color-scheme: light dark; }
+	@media (prefers-color-scheme: dark) { :root:not([data-theme]) { --bg: #232136; --fg: #e0def4; --muted: #908caa; --line: #44415a; --card: #2a273f; --sel: #393552; --accent: #c4a7e7; --on-accent: #232136; color-scheme: dark; } }
 	* { box-sizing: border-box; }
 	html { -webkit-text-size-adjust: 100%; }
 	body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.45 var(--sans); overflow-x: hidden; }
@@ -8828,10 +8829,12 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	.pgmask { position: fixed; z-index: 4; pointer-events: none; transition: opacity .1s; }
 	.pgmask[hidden], .pgfoot[hidden] { display: none; }
 	.pgfoot { position: fixed; z-index: 5; transform: translateX(-50%); pointer-events: none; font: 12px/1.4 var(--sans); color: var(--muted); font-variant-numeric: tabular-nums; }
-	/* Light and Dark (Sepia is :root). */
+	/* Light, Sepia and Dark (Auto is :root). The landing page is always Sepia. */
+	:root[data-theme=sepia], :root:has(body.landing) { --bg: #f4ecd8; --fg: #3b3024; --muted: #7b6c58; --line: #e2d6bb; --card: #f9f2e2; --sel: #eadfc4; --accent: #8a4b14; --on-accent: #fff; color-scheme: light; }
 	:root[data-theme=light] { --bg: #fbfaf7; --fg: #1f1d1a; --muted: #6b665e; --line: #e4e0d8; --card: #ffffff; --sel: #ece8df; --accent: #8a4b14; --on-accent: #fff; }
 	:root[data-theme=dark] { --bg: #1b1814; --fg: #e9e1d3; --muted: #a69a87; --line: #3a332a; --card: #241f1a; --sel: #3a3128; --accent: #e0a066; --on-accent: #1b1814; color-scheme: dark; }
 	:root[data-theme=dark] .pvpages img, :root[data-theme=dark] .pvpages .pvpdf { filter: brightness(.88); }
+	@media (prefers-color-scheme: dark) { :root:not([data-theme]) .pvpages img, :root:not([data-theme]) .pvpages .pvpdf { filter: brightness(.88); } }
 	@font-face { font-family: "Atkinson Hyperlegible"; src: url(/fonts/atkinson-400.woff2) format("woff2"); font-weight: 400; font-display: swap; }
 	@font-face { font-family: "Atkinson Hyperlegible"; src: url(/fonts/atkinson-700.woff2) format("woff2"); font-weight: 700; font-display: swap; }
 	@font-face { font-family: "Atkinson Hyperlegible"; src: url(/fonts/atkinson-400-italic.woff2) format("woff2"); font-weight: 400; font-style: italic; font-display: swap; }
@@ -9074,7 +9077,7 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 <dialog id="disp" class="chapdlg dispdlg" aria-labelledby="dispH">
 	<div class="chapdlghd"><h2 id="dispH">Display</h2><button id="dClose" class="x" type="button" aria-label="Close">&times;</button></div>
 	<h3>Colors</h3>
-	<div class="seg" role="group" aria-label="Colors"><button type="button" data-k="theme" data-v="light">Light</button><button type="button" data-k="theme" data-v="sepia">Sepia</button><button type="button" data-k="theme" data-v="dark">Dark</button></div>
+	<div class="seg" role="group" aria-label="Colors"><button type="button" data-k="theme" data-v="auto">Auto</button><button type="button" data-k="theme" data-v="light">Light</button><button type="button" data-k="theme" data-v="sepia">Sepia</button><button type="button" data-k="theme" data-v="dark">Dark</button></div>
 	<h3>Text size <span class="muted">(reading online)</span></h3>
 	<div class="seg sizes"><button id="dSmaller" type="button" aria-label="Smaller text">A&minus;</button><span id="dSizeVal" aria-live="polite"></span><button id="dBigger" type="button" aria-label="Bigger text">A+</button></div>
 	<h3>Font</h3>
@@ -9988,17 +9991,19 @@ var pager = makePager({
 });
 
 // ---------- display (per device): colors, text and keep screen on
-// Light, Sepia (the library's own colors, and the default) or Dark, on the
-// whole page once signed in. Reading online also takes a text size, a font
+// Auto (Rosé Pine, Dawn or Moon as the device goes, and the default), Light,
+// Sepia (the library's own colors) or Dark, on the whole page. The landing
+// page stays Sepia. Reading online also takes a text size, a font
 // (the serif, or Atkinson Hyperlegible, made so letters are easy to tell
 // apart, for low vision and dyslexia), line spacing and margins. Changing
 // the text keeps the paragraph a third of the way down the screen in place.
-var DISP_THEMES = { light: "#fbfaf7", sepia: "#f4ecd8", dark: "#1b1814" };
+var DISP_THEMES = { auto: 1, light: 1, sepia: 1, dark: 1 };
 var DISP_FONTS = { serif: "var(--display)", atkinson: '"Atkinson Hyperlegible", var(--sans)' };
 var DISP_LINES = { tight: 1.4, normal: 1.65, loose: 1.95 };
 var DISP_MARGINS = { narrow: "12px", normal: "clamp(18px, 6vw, 56px)", wide: "clamp(28px, 12vw, 104px)" };
 var disp = {
-	theme: DISP_THEMES[read("dispTheme")] ? read("dispTheme") : "sepia",
+	// Auto is Rosé Pine, following the device. Someone who picked a theme keeps it.
+	theme: DISP_THEMES[read("dispTheme")] ? read("dispTheme") : "auto",
 	size: Math.min(28, Math.max(15, Number(read("dispSize")) || 19)),
 	font: DISP_FONTS[read("dispFont")] ? read("dispFont") : "serif",
 	line: DISP_LINES[read("dispLine")] ? read("dispLine") : "normal",
@@ -10009,10 +10014,11 @@ var disp = {
 };
 function applyTheme() {
 	var root = document.documentElement;
-	if (disp.theme === "sepia") root.removeAttribute("data-theme"); else root.setAttribute("data-theme", disp.theme);
-	document.querySelector("meta[name=theme-color]").content = DISP_THEMES[disp.theme];
-	document.querySelector("meta[name=color-scheme]").content = disp.theme === "dark" ? "dark" : "light";
+	if (disp.theme === "auto") root.removeAttribute("data-theme"); else root.setAttribute("data-theme", disp.theme);
+	document.querySelector("meta[name=color-scheme]").content = disp.theme === "auto" ? "light dark" : disp.theme === "dark" ? "dark" : "light";
+	document.querySelector("meta[name=theme-color]").content = getComputedStyle(root).getPropertyValue("--bg").trim();
 }
+applyTheme();
 // The paragraph (or page) a third of the way down, so a change to the text can keep it there.
 function placeOnScreen() {
 	var box = document.querySelector("#pvBody .pvtext");
@@ -11590,6 +11596,7 @@ async function load() {
 	if (!res.ok) throw new Error("Couldn't reach the library.");
 	me = await res.json();
 	applyTheme();
+	if (window.matchMedia) matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
 	$("head").hidden = false;
 	showSub();
 	$("intro").hidden = false;
@@ -11852,7 +11859,7 @@ const PAGE = String.raw`<!doctype html>
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Reader">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#fbfaf7">
+<meta name="theme-color" content="#faf4ed">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" type="image/svg+xml" href="__ICON__">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -11865,10 +11872,11 @@ const PAGE = String.raw`<!doctype html>
 	@font-face { font-family: "Atkinson Hyperlegible"; src: url(/fonts/atkinson-700.woff2) format("woff2"); font-weight: 700; font-style: normal; font-display: swap; }
 	@font-face { font-family: "Atkinson Hyperlegible"; src: url(/fonts/atkinson-400-italic.woff2) format("woff2"); font-weight: 400; font-style: italic; font-display: swap; }
 	@font-face { font-family: "Atkinson Hyperlegible"; src: url(/fonts/atkinson-700-italic.woff2) format("woff2"); font-weight: 700; font-style: italic; font-display: swap; }
+	/* Auto is Rosé Pine: Dawn when the device is light, Moon when it's dark (as in the catalog). */
 	:root {
-		--bg: #fbfaf7; --fg: #1d1c1a; --muted: #6d6a64; --line: #e4e1da; --card: #ffffff; --sel: #ecefe9;
-		--accent: #2f5fd0; --on-accent: #fff; --dot: #2f5fd0; --bad: #b3261e; --pdf-page: #ffffff; --hl: #fbe38a; --hl-edge: #e0b400;
-		--ok: #17663a; --ok-bg: #dcf0e2;
+		--bg: #faf4ed; --fg: #575279; --muted: #797593; --line: #dfdad9; --card: #fffaf3; --sel: #f2e9e1;
+		--accent: #286983; --on-accent: #fffaf3; --dot: #286983; --bad: #b4637a; --pdf-page: #fffaf3; --hl: #f5dab6; --hl-edge: #ea9d34;
+		--ok: #286983; --ok-bg: #dce6e4;
 		--serif: ui-serif, "New York", "Iowan Old Style", Charter, Georgia, serif;
 		/* Headings and book titles. Small text (buttons, menus, tags) stays --sans. */
 		--display: "Fraunces", var(--serif);
@@ -11884,11 +11892,30 @@ const PAGE = String.raw`<!doctype html>
 	}
 	@media (prefers-color-scheme: dark) {
 		:root:not([data-theme]) {
-			--bg: #141414; --fg: #e7e4de; --muted: #9b978f; --line: #2d2c2a; --card: #1c1c1b; --sel: #2a2a28;
-			--accent: #8fb0ff; --on-accent: #10131a; --dot: #8fb0ff; --bad: #ff8a80; --pdf-page: #1f1f1f; --hl: #5c4a12; --hl-edge: #b8930f;
-			--ok: #8fdcaa; --ok-bg: #1d3526;
+			--bg: #232136; --fg: #e0def4; --muted: #908caa; --line: #44415a; --card: #2a273f; --sel: #393552;
+			--accent: #c4a7e7; --on-accent: #232136; --dot: #c4a7e7; --bad: #eb6f92; --pdf-page: #2a273f; --hl: #574946; --hl-edge: #f6c177;
+			--ok: #9ccfd8; --ok-bg: #394053;
 			color-scheme: dark;
 		}
+	}
+	:root[data-theme=dawn] {
+		--bg: #faf4ed; --fg: #575279; --muted: #797593; --line: #dfdad9; --card: #fffaf3; --sel: #f2e9e1;
+		--accent: #286983; --on-accent: #fffaf3; --dot: #286983; --bad: #b4637a; --pdf-page: #fffaf3; --hl: #f5dab6; --hl-edge: #ea9d34;
+		--ok: #286983; --ok-bg: #dce6e4;
+		color-scheme: light;
+	}
+	:root[data-theme=moon] {
+		--bg: #232136; --fg: #e0def4; --muted: #908caa; --line: #44415a; --card: #2a273f; --sel: #393552;
+		--accent: #c4a7e7; --on-accent: #232136; --dot: #c4a7e7; --bad: #eb6f92; --pdf-page: #2a273f; --hl: #574946; --hl-edge: #f6c177;
+		--ok: #9ccfd8; --ok-bg: #394053;
+		color-scheme: dark;
+	}
+	/* The old Auto, kept as Light. */
+	:root[data-theme=light] {
+		--bg: #fbfaf7; --fg: #1d1c1a; --muted: #6d6a64; --line: #e4e1da; --card: #ffffff; --sel: #ecefe9;
+		--accent: #2f5fd0; --on-accent: #fff; --dot: #2f5fd0; --bad: #b3261e; --pdf-page: #ffffff; --hl: #fbe38a; --hl-edge: #e0b400;
+		--ok: #17663a; --ok-bg: #dcf0e2;
+		color-scheme: light;
 	}
 	:root[data-theme=dark] {
 		--bg: #141414; --fg: #e7e4de; --muted: #9b978f; --line: #2d2c2a; --card: #1c1c1b; --sel: #2a2a28;
@@ -12231,8 +12258,8 @@ const PAGE = String.raw`<!doctype html>
 	.prose svg.chart { display: block; max-width: 100%; height: auto; margin: 1.2em 0; background: #fff; color: #222; border-radius: 6px; }
 	.prose svg.chart text { fill: currentColor; }
 	.prose svg.chart path:not([fill]), .prose svg.chart polyline:not([fill]), .prose svg.chart line { fill: none; stroke: currentColor; }
-	:root[data-theme=dark] .prose svg.chart, :root[data-theme=dracula] .prose svg.chart, :root[data-theme=kanagawa] .prose svg.chart, :root[data-theme=tokyonight] .prose svg.chart, :root[data-theme=gruvbox] .prose svg.chart, :root[data-theme=monokai] .prose svg.chart,
-	:root[data-theme=dark] .prose .player.chart iframe, :root[data-theme=dracula] .prose .player.chart iframe, :root[data-theme=kanagawa] .prose .player.chart iframe, :root[data-theme=tokyonight] .prose .player.chart iframe, :root[data-theme=gruvbox] .prose .player.chart iframe, :root[data-theme=monokai] .prose .player.chart iframe { filter: invert(.88) hue-rotate(180deg); }
+	:root[data-theme=dark] .prose svg.chart, :root[data-theme=moon] .prose svg.chart, :root[data-theme=dracula] .prose svg.chart, :root[data-theme=kanagawa] .prose svg.chart, :root[data-theme=tokyonight] .prose svg.chart, :root[data-theme=gruvbox] .prose svg.chart, :root[data-theme=monokai] .prose svg.chart,
+	:root[data-theme=dark] .prose .player.chart iframe, :root[data-theme=moon] .prose .player.chart iframe, :root[data-theme=dracula] .prose .player.chart iframe, :root[data-theme=kanagawa] .prose .player.chart iframe, :root[data-theme=tokyonight] .prose .player.chart iframe, :root[data-theme=gruvbox] .prose .player.chart iframe, :root[data-theme=monokai] .prose .player.chart iframe { filter: invert(.88) hue-rotate(180deg); }
 	@media (prefers-color-scheme: dark) { :root:not([data-theme]) .prose svg.chart, :root:not([data-theme]) .prose .player.chart iframe { filter: invert(.88) hue-rotate(180deg); } }
 	.prose .bsky .bsky-media { margin-top: .6em; display: grid; gap: 8px; }
 	.prose .bsky .bsky-media img { display: block; }
@@ -12539,7 +12566,7 @@ const PAGE = String.raw`<!doctype html>
 	.pdfpage { position: relative; width: 100%; background: var(--pdf-page); margin: 0 auto 14px; box-shadow: 0 1px 4px rgba(0,0,0,.18); }
 	.pdfpage canvas { display: block; width: 100%; height: 100%; }
 	.pdfpage .pn { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); color: var(--muted); font-size: 14px; }
-	:root[data-theme=dark] .pdfpage canvas:not(.art), :root[data-theme=dracula] .pdfpage canvas:not(.art), :root[data-theme=kanagawa] .pdfpage canvas:not(.art), :root[data-theme=tokyonight] .pdfpage canvas:not(.art), :root[data-theme=gruvbox] .pdfpage canvas:not(.art), :root[data-theme=monokai] .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); }
+	:root[data-theme=dark] .pdfpage canvas:not(.art), :root[data-theme=moon] .pdfpage canvas:not(.art), :root[data-theme=dracula] .pdfpage canvas:not(.art), :root[data-theme=kanagawa] .pdfpage canvas:not(.art), :root[data-theme=tokyonight] .pdfpage canvas:not(.art), :root[data-theme=gruvbox] .pdfpage canvas:not(.art), :root[data-theme=monokai] .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); }
 	@media (prefers-color-scheme: dark) { :root:not([data-theme]) .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); } }
 	:root[data-theme=sepia] .pdfpage canvas { filter: sepia(.5) brightness(.96); }
 	.cbz { display: flex; flex-direction: column; align-items: center; padding: 8px 0 24px; -webkit-user-select: none; user-select: none; }
@@ -12802,6 +12829,8 @@ const PAGE = String.raw`<!doctype html>
 	<h2>Theme</h2>
 	<div class="seg grid" id="themes">
 		<button type="button" data-theme="auto">Auto</button>
+		<button type="button" data-theme="dawn">Rosé Pine Dawn</button>
+		<button type="button" data-theme="moon">Rosé Pine Moon</button>
 		<button type="button" data-theme="light">Light</button>
 		<button type="button" data-theme="dark">Dark</button>
 		<button type="button" data-theme="sepia">Sepia</button>
@@ -13515,7 +13544,7 @@ var pageTurn = read("readerPageTurn") === "off" ? "off" : "slide";
 var margins = MARGINS[read("readerMargin")] ? read("readerMargin") : "normal";
 
 // Auto follows the system; the rest are set on <html> as data-theme.
-var THEMES = ["auto", "light", "dark", "sepia", "dracula", "kanagawa", "tokyonight", "gruvbox", "monokai"];
+var THEMES = ["auto", "dawn", "moon", "light", "dark", "sepia", "dracula", "kanagawa", "tokyonight", "gruvbox", "monokai"];
 function applyTheme(t) {
 	var root = document.documentElement;
 	if (THEMES.indexOf(t) > 0) root.setAttribute("data-theme", t);
@@ -24421,6 +24450,8 @@ if (location.pathname !== "/") {
 	history.replaceState(null, "", "/" + location.search + (location.hash || (atPath ? "#" + atPath : "")));
 }
 applyTheme(read("readerTheme"));
+// Auto follows the device, so the browser bar color follows it too.
+if (window.matchMedia) matchMedia("(prefers-color-scheme: dark)").addEventListener("change", function () { applyTheme(read("readerTheme")); });
 applySize(fontSize);
 applyFont(readFont);
 applyLine(lineSpacing);
