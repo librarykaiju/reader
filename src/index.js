@@ -6385,7 +6385,13 @@ async function catalogGet(env, id) {
 	const { results: copies } = await env.DB.prepare(
 		"SELECT id, title, filename, size, duration, volume FROM books WHERE catalog_id = ? AND gone_at IS NULL ORDER BY volume IS NULL, CAST(volume AS REAL), volume, title, id LIMIT 3000",
 	).bind(id).all();
-	entry.copies = copies.map((b) => ({ id: b.id, title: b.title, kind: bookCopyKind(b.filename), size: b.size || null, duration: b.duration || null, volume: b.volume || null }));
+	// open: where it opens in Reader, the player page for an audiobook (its controls start it), else the reader.
+	const app = libraryAppUrl(env);
+	entry.copies = copies.map((b) => {
+		const kind = bookCopyKind(b.filename);
+		return { id: b.id, title: b.title, kind, size: b.size || null, duration: b.duration || null, volume: b.volume || null,
+			open: app + (kind === "audiobook" ? "/#/listen/" : "/#/book/") + b.id };
+	});
 	delete entry.cover_key;
 	// "checked" in edited is the owner's Looks fine (no field), which also takes it off Needs a look.
 	const ed = catEdited(r);
@@ -6874,6 +6880,8 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	.rbtns .go { flex: 1 1 220px; }
 	.ghost { appearance: none; border: 1px solid var(--line); background: var(--card); color: var(--fg); border-radius: 10px; min-height: 48px; padding: 0 18px; font-weight: 600; font-size: 16px; cursor: pointer; }
 	.ghost.small { min-height: 36px; font-size: 14px; padding: 0 12px; }
+	.rbtns a.ghost { display: inline-flex; align-items: center; text-decoration: none; }
+	.inside a { color: inherit; }
 	.estat { font-size: 14px; color: var(--muted); margin: 12px 0 0; }
 	.estat.bad { color: light-dark(#b4637a, #eb6f92); }
 	.edit { max-width: 820px; }
@@ -7174,7 +7182,14 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 			if ((e.copies || []).length) fact("In Reader", copiesText(e.copies));
 			info.append(dl);
 			var btns = h("div", "rbtns");
-			if (e.link) { var go = h("a", "go", OPEN[e.source] || "Open"); go.href = e.link; go.target = "_blank"; go.rel = "noopener"; btns.append(go); }
+			// Read and Listen open the copy in Reader: the first audiobook in its player page, the first ebook or issue in the reader.
+			var copies = e.copies || [];
+			var au = copies.filter(function (c) { return c.kind === "audiobook"; })[0], rd = copies.filter(function (c) { return c.kind !== "audiobook"; });
+			function openBtn(label, c, cls) { var a = h("a", cls, label); a.href = c.open; a.target = "_blank"; a.rel = "noopener"; btns.append(a); }
+			if (au) openBtn("Listen", au, "go");
+			if (rd.length) openBtn(rd.length > 1 ? (rd[0].kind === "comic" ? "Read the first issue" : "Read the first") : "Read", rd[0], au ? "ghost" : "go");
+			// A Reader entry's own link is the same as Read.
+			if (e.link && !(e.source === "reader" && copies.length)) { var go = h("a", copies.length ? "ghost" : "go", OPEN[e.source] || "Open"); go.href = e.link; go.target = "_blank"; go.rel = "noopener"; btns.append(go); }
 			var eb = h("a", "ghost", "Edit");
 			eb.href = "#edit-" + e.id;
 			eb.style.display = "inline-flex";
@@ -7219,6 +7234,19 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 				});
 				gs.append(terms);
 				box.append(gs);
+			}
+			// More than one copy (a comic series' issues, or a book's audiobook and ebook): each opens in Reader.
+			if (copies.length > 1) {
+				var rs = h("section", "rsec"), rl = h("ul", "inside");
+				rs.append(h("h2", null, "In Reader"));
+				copies.forEach(function (c) {
+					var li = h("li"), a = h("a", null, c.title);
+					a.href = c.open; a.target = "_blank"; a.rel = "noopener";
+					li.append(h("span", "n", c.volume || ""), a, h("span", "d", c.kind === "audiobook" ? "Listen" : "Read"));
+					rl.append(li);
+				});
+				rs.append(rl);
+				box.append(rs);
 			}
 			if ((e.children || []).length) {
 				var cs = h("section", "rsec"), ul = h("ul", "inside");
