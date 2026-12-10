@@ -12149,8 +12149,9 @@ const PAGE = String.raw`<!doctype html>
 	.libsubs.lcs { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
 	.subchip { appearance: none; font: inherit; cursor: pointer; min-height: 36px; padding: 0 14px; border-radius: 999px; font-size: 14px; border: 1px solid var(--line); background: var(--card); color: var(--fg); }
 	.subchip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-	.lcscard { appearance: none; font: inherit; cursor: pointer; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-height: 88px; padding: 12px; border-radius: 12px; text-align: left; border: 1px solid var(--line); background: var(--card); color: var(--fg); }
-	.lcscard[aria-pressed="true"] { border: 2px solid var(--accent); padding: 11px; background: color-mix(in srgb, var(--accent) 9%, var(--card)); }
+	.lcscard { appearance: none; font: inherit; cursor: pointer; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-height: 88px; padding: 12px; border-radius: 12px; text-align: left; color: var(--fg);
+		border: 1px solid color-mix(in srgb, var(--tint) 35%, var(--line)); background: color-mix(in srgb, var(--tint) 13%, var(--card)); }
+	.lcscard[aria-pressed="true"] { border: 2px solid var(--tint); padding: 11px; background: color-mix(in srgb, var(--tint) 26%, var(--card)); box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--accent); }
 	.lcscard .ln { font: 600 28px/1 var(--display); color: var(--tint); }
 	.lcscard .lt { font-weight: 700; font-size: 14px; line-height: 1.25; }
 	.lcscard .lk { font-size: 12px; color: var(--muted); }
@@ -12166,8 +12167,8 @@ const PAGE = String.raw`<!doctype html>
 		.libcat .art svg { width: 32px; height: 32px; }
 		.libcat .lc { font-size: 14px; }
 	}
-	/* Arrows for a mouse; a finger swipes the row, as in the family library. */
-	@media (hover: none) and (pointer: coarse) { .rarrow { display: none; } }
+	/* Arrows on a computer; on a phone or tablet a finger swipes the row. */
+	@media (hover: none), (pointer: coarse), (max-width: 560px) { .rarrow { display: none; } }
 	#libMore[hidden] { display: none; }
 	.uploads { list-style: none; margin: 8px 0 0; padding: 0; font-size: 14px; }
 	.uploads li { padding: 4px 0; overflow-wrap: anywhere; }
@@ -19770,6 +19771,8 @@ var LIB_CATS = [
 	["video", "Videos", "#6d6a64", '<rect x="6" y="10" width="32" height="24" rx="6"/><path d="M19 16.5v11l9-5.5z"/>'],
 ];
 var LIB_FAMILY = { book: 0, audiobook: 0, comic: 0, movie: 1, tv: 1, video: 1, music: 2 };
+// Each Lazy Classification class keeps its own color, 000 to 900, wherever it shows.
+var LCS_COLORS = ["#5f5c56", "#7f6a9e", "#b4637a", "#b35a1f", "#8f6f0c", "#3d7f52", "#1f7a80", "#2f5fd0", "#8a4b14", "#a1364a"];
 var SHELF_TINTS = ["#b4637a", "#7f6a9e", "#3d8fb0", "#3f7a80", "#575279", "#56949f", "#286983", "#9b5367"];
 var CHECK_SVG = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 6.2l2.3 2.3 4.7-5"/></svg>';
 var lib = { cats: readJSON("readerLibCats") || ["book", "audiobook"], shelf: null, sub: null, shelves: null, entries: [], total: 0, key: "", seq: 0, covers: {}, timer: null };
@@ -19844,7 +19847,7 @@ function renderLibBrowse() {
 		var on = lib.sub === x.name, b;
 		if (cur.name === "Nonfiction" && /^\d00 /.test(x.name)) {
 			b = h("button", "lcscard");
-			b.style.setProperty("--tint", SHELF_TINTS[i % SHELF_TINTS.length]);
+			b.style.setProperty("--tint", LCS_COLORS[+x.name.charAt(0)]);
 			b.append(h("span", "ln", x.name.slice(0, 3)), h("span", "lt", x.name.slice(4)), h("span", "lk", x.n.toLocaleString()));
 		} else b = h("button", "subchip", x.name);
 		b.type = "button";
