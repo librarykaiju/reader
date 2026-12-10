@@ -504,6 +504,8 @@ Then `docker compose up -d` again. Each app is its own run, so one that's down d
 
 Settings (in `compose.yaml`): `SYNC_MINUTES` (120; each run reads the whole catalog, which D1's free tier counts, so not much more often), `ABS_URL`, `KOMGA_URL` (their LAN addresses) and `ABS_PUBLIC_URL`, `KOMGA_PUBLIC_URL` (for the Open buttons), `PLEX_SKIP_LIBRARIES` (library names to leave out, comma separated), `PLEX_URL`. Plex libraries of other videos (no metadata agent) come in as **Videos**, one entry per video.
 
+**Books uploaded to Reader** have catalog entries too (migration 0031), marked From Reader, with **Open in Reader** on their record page. Their title, author, series, volume and tags follow the book. A field you edit in the catalog stays as you edited it. A cover set in the catalog replaces the book's own cover there. Each book in Reader is also linked to its catalog entry, including audiobooks and ebooks from Audiobookshelf, which link to the agent's entry for the same item. Nothing uses the link yet.
+
 ## If something goes wrong
 
 | You see | Fix |
