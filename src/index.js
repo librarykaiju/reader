@@ -12472,6 +12472,13 @@ const PAGE = String.raw`<!doctype html>
 	.eps .notes.open { display: block; -webkit-line-clamp: none; line-clamp: none; }
 	.shelfbox { grid-column: 1 / -1; min-width: 0; margin: 4px 0 0; }
 	#libShelf { margin: 14px 0 6px; }
+	/* The shelf on its own page (#/shelf): covers in rows, not one scrolling row. */
+	#shelfView .shelfhd { margin: 6px 0 0; }
+	#shelfView .shelfbox > .cl { display: none; }
+	#shelfView .shelf { display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); overflow: visible; margin: 12px 0 0; padding: 0 0 8px; gap: 18px 14px; }
+	#shelfView .shelf li { width: auto; }
+	.listhead #libShelfBtn { margin-left: auto; }
+	.listhead #libShelfBtn + #editBooks { margin-left: 0; }
 	.shelfbox .cl { font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--accent); }
 	.shelf { list-style: none; margin: 8px -16px 0; padding: 4px 16px 8px; display: flex; gap: 12px; overflow-x: auto; scroll-snap-type: x proximity;
 		-webkit-overflow-scrolling: touch; scrollbar-width: none; }
@@ -12882,6 +12889,7 @@ const PAGE = String.raw`<!doctype html>
 	<a id="libUp" class="libup" href="#/library" hidden>‹ Library</a>
 	<div class="listhead">
 		<h2 id="libTitle">Library</h2>
+		<a id="libShelfBtn" class="btn ghost small" href="#/shelf">Shelf</a>
 		<button id="editBooks" class="btn ghost small" type="button">Edit</button>
 	</div>
 	<div id="libUpload">
@@ -12895,7 +12903,6 @@ const PAGE = String.raw`<!doctype html>
 		<ul id="uploads" class="uploads"></ul>
 	</div>
 	<p id="libNote" class="hint" hidden>You're offline. These are the books downloaded on this device; your place syncs when you're back online.</p>
-	<div id="libShelf" class="shelfbox" hidden></div>
 	<div id="libBrowse" class="libbrowse" hidden>
 		<div id="libCats" class="libcats" role="group" aria-label="What to show"></div>
 		<section id="libShelves" class="libshelves" aria-labelledby="libShelvesH" hidden>
@@ -13098,6 +13105,12 @@ const PAGE = String.raw`<!doctype html>
 	<div id="famLink" class="famlink" hidden></div>
 	<ul id="people" class="items people"></ul>
 	<p id="famEmpty" class="empty" hidden>No one yet.</p>
+</section>
+
+<section id="shelfView" class="wrap" hidden>
+	<h2 class="shelfhd">Your shelf</h2>
+	<div id="libShelf" class="shelfbox"></div>
+	<p id="shelfEmpty" class="empty" hidden>Nothing in progress. Books you open or play show up here.</p>
 </section>
 
 <section id="downloadsView" class="wrap" hidden>
@@ -15006,7 +15019,7 @@ function parseHash() {
 	};
 }
 function showView(name) {
-	["list", "article", "podcasts", "library", "book", "record", "listen", "family", "downloads"].forEach(function (v) { show($(v + "View"), v === name); });
+	["list", "article", "podcasts", "library", "shelf", "book", "record", "listen", "family", "downloads"].forEach(function (v) { show($(v + "View"), v === name); });
 	if (name !== "listen") carMode(false);
 	if ($("lpChapDlg").open) $("lpChapDlg").close();
 	var top = name === "list" || name === "podcasts" || name === "library";
@@ -15052,6 +15065,7 @@ async function route() {
 		if (r.name === "episode" && r.id) return await showListenEp(r.id);
 		if (r.name === "family") return await showFamily();
 		if (r.name === "downloads") return await showDownloads();
+		if (r.name === "shelf") return await showShelf();
 		location.replace("#/unread");
 	} catch (e) { fail(e); }
 }
@@ -15079,29 +15093,29 @@ async function showList(r, prev) {
 	await loadItems(false);
 	if (back && state.route === r) window.scrollTo(0, state.listScroll);
 }
-// Continue listening and the Continue reading shelf, atop Unread and All (not
-// a feed or tag): the episode part-way through (the one last played on this
-// device if it is, else the server's pick), then every book opened and not
-// finished, most recent first, and after them the next volume of each series
-// you've finished one of. The shelf is worked out from the Library's list,
-// fetched here if the Library hasn't been opened yet; it shows atop the
-// Library too.
+// Continue listening atop Unread and All (not a feed or tag): the episode
+// part-way through (the one last played on this device if it is, else the
+// server's pick), or the audiobook left in the bar. Books in progress are on
+// the shelf (#/shelf, below): every book opened and not finished, most
+// recent first, and after them the next volume of each series you've
+// finished one of, worked out from the Library's list.
 var contData = null;
 function contShown() { return (state.view === "unread" || state.view === "all") && state.feed == null && state.tag == null && !state.q; }
 async function loadContinue() {
 	renderContinue();
 	if (!contShown()) return;
-	var books = state.books ? null : loadBooks().catch(function () {});
 	try { contData = await apiJSON("/api/continue"); } catch (e) { if (e.message === UNAUTH) return; }
-	await books;
 	renderContinue();
 }
 var SHELF_MAX = 12;
 // Listening counts as reading: books is the Library's entries (an ebook with
 // its audiobook as b.audio, or an audiobook on its own), and an entry goes by
-// whichever format was opened or played last.
-function shelfOpened(b) { return Math.max(b.last_opened_at || 0, (b.audio && b.audio.last_opened_at) || 0); }
-function shelfListening(b) { return isAudiobook(b) ? b : b.audio && (b.audio.last_opened_at || 0) > (b.last_opened_at || 0) ? b.audio : null; }
+// whichever format was read or played last. That's the later of when it was
+// opened and when its place last moved, since an audiobook keeps playing
+// long after it's opened (opening the ebook a moment later shouldn't win).
+function shelfActive(b) { var p = parsePos(b.position); return Math.max(b.last_opened_at || 0, (p && p.at) || 0); }
+function shelfOpened(b) { return b.last_opened_at || (b.audio && b.audio.last_opened_at) ? Math.max(shelfActive(b), b.audio ? shelfActive(b.audio) : 0) : 0; }
+function shelfListening(b) { return isAudiobook(b) ? b : b.audio && shelfActive(b.audio) > shelfActive(b) ? b.audio : null; }
 function shelfBooks(books) {
 	var reading = books.filter(function (b) { var on = shelfListening(b) || b; return shelfOpened(b) && !on.finished_at; })
 		.sort(function (a, b) { return shelfOpened(b) - shelfOpened(a) || b.id - a.id; });
@@ -15142,7 +15156,22 @@ function shelfCard(x) {
 	li.classList.toggle("have", entryHave(b));
 	return li;
 }
-// The shelf into box (#contShelf on Unread and All, #libShelf in the Library); hidden when empty.
+// The shelf: its own page (#/shelf), opened from Shelf in the Library's header.
+function onShelfPage() { return !!(state.route && state.route.name === "shelf"); }
+async function showShelf() {
+	showView("shelf");
+	window.scrollTo(0, 0);
+	document.title = "Shelf — Reader";
+	renderShelfPage();
+	if (!state.books) await loadBooks();
+	renderShelfPage();
+}
+function renderShelfPage() {
+	if (!onShelfPage()) return;
+	var any = !!state.books && renderShelf($("libShelf"));
+	show($("shelfEmpty"), !!state.books && !any);
+}
+// The shelf's books into box; hidden when empty.
 function renderShelf(box) {
 	box.textContent = "";
 	var list = shelfBooks(libEntries(state.books || []));
@@ -15159,14 +15188,6 @@ function contEpisode() {
 	var ep = contData && contData.episode ? epFields(contData.episode) : null;
 	return ep && !epPlayed(ep) && !(mine && mine.id === ep.id) ? ep : null;
 }
-function contBook() {
-	var b = contData && contData.book;
-	if (!b) return null;
-	var mine = (state.books || []).filter(function (x) { return x.id === b.id; })[0];
-	b = mine || Object.assign({}, b);
-	if (!mine) applyPending([b], false);
-	return b.finished_at ? null : b;
-}
 function contCard(tag, label, title, meta, pct) {
 	var c = h(tag, "ccard"), bar = h("div", "bar-prog"), fill = h("span");
 	fill.style.width = Math.max(0, Math.min(100, pct)) + "%";
@@ -15178,7 +15199,7 @@ function renderContinue() {
 	var box = $("cont");
 	box.textContent = "";
 	if (!contShown()) { show(box, false); return; }
-	var ep = contEpisode(), b = state.books ? null : contBook();
+	var ep = contEpisode();
 	if (ep) {
 		var len = epLen(ep), c = contCard("button", "Continue listening", ep.title,
 			[ep.feed_title, epStatus(ep)].filter(Boolean).join(" · "), len ? epPos(ep) / len * 100 : 0);
@@ -15196,14 +15217,6 @@ function renderContinue() {
 		ac.addEventListener("click", function () { playAudiobook(ab, true).then(renderContinue).catch(fail); });
 		box.append(ac);
 	}
-	if (b) {
-		var pos = parsePos(b.position), pct = pos && pos.f ? Math.round(pos.f * 100) : 0;
-		var where = pos && b.type !== "txt" && pos.page ? "p. " + pos.page + (pos.pages ? " of " + pos.pages : "") : pct ? pct + "%" : "";
-		var a = contCard("a", "Continue reading", b.title, [b.author, where].filter(Boolean).join(" · "), pct);
-		a.href = "#/book/" + b.id;
-		a.setAttribute("aria-label", "Continue reading: " + b.title);
-		box.append(a);
-	}
 	var asks = contData && contData.requests;
 	if (asks) {
 		var r = contCard("a", "Back Alley Library", asks === 1 ? "1 library card request" : asks + " library card requests", "Approve or decline on the Family screen", 0);
@@ -15211,9 +15224,7 @@ function renderContinue() {
 		r.querySelector(".bar-prog").remove();
 		box.append(r);
 	}
-	var shelf = h("div", "shelfbox"), any = !!state.books && renderShelf(shelf);
-	if (any) box.append(shelf);
-	show(box, !!(ep || ab || b || any || asks));
+	show(box, !!(ep || ab || asks));
 }
 // ---------- family library (the owner's side: who has a link)
 
@@ -15374,7 +15385,7 @@ function goBack() {
 	if (state.fromList || (listening && state.prev)) history.back();
 	else if (state.route && state.route.name === "downloads") location.hash = state.lastList;
 	else if (listening) location.hash = (state.route.name === "episode" ? "#/item/" : "#/record/") + state.route.id;
-	else location.hash = state.route && (state.route.name === "book" || state.route.name === "record") ? "#/library" : state.lastList;
+	else location.hash = state.route && (state.route.name === "book" || state.route.name === "record" || state.route.name === "shelf") ? "#/library" : state.lastList;
 }
 
 // ---------- article view
@@ -17372,7 +17383,7 @@ function renderPlayer() {
 	$("pPlay").setAttribute("aria-label", audio.paused ? "Play" : "Pause");
 	$("pRate").textContent = player.rate + "×";
 }
-var BAR_ROUTES = { podcasts: 1, videos: 1, library: 1, record: 1, listen: 1, episode: 1 };
+var BAR_ROUTES = { podcasts: 1, videos: 1, library: 1, shelf: 1, record: 1, listen: 1, episode: 1 };
 function barHere() {
 	var r = state.route;
 	return !!r && (!!BAR_ROUTES[r.name] || (r.name === "item" && (state.fromPodcasts || (!!player.ep && player.ep.id === r.id))));
@@ -19749,8 +19760,7 @@ function renderBooks() {
 	var one = state.libSeries;
 	if (one) books = books.filter(function (b) { return fold(b.series) === fold(one); });
 	var tagged = books.length;
-	if (!one && !sel.length && !edit && !state.libSearch.trim()) renderShelf($("libShelf"));
-	else show($("libShelf"), false);
+	if (onShelfPage()) renderShelfPage();
 	books = sortBooks(books.filter(bookMatches(state.libSearch)), one ? "series" : state.libSort);
 	var tagNames = sel.map(function (id) { return id === 0 ? "Untagged" : (bookTagById(id) || {}).name || ""; }).join(" + ");
 	$("libTitle").textContent = one ? (books[0] ? books[0].series : one) : sel.length ? "Library · " + tagNames : "Library";
