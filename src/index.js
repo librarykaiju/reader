@@ -808,14 +808,18 @@ async function updateTag(request, env, t, id) {
 	if (dup) throw new HttpError(409, `There's already a tag called "${name}"`);
 	const tag = await env.DB.prepare(`UPDATE ${t.table} SET name = ? WHERE id = ? RETURNING *`).bind(name, id).first();
 	if (!tag) throw new HttpError(404, "No such tag");
+	if (t === TAGS.books) await catalogTouchTag(env, id).run().catch(() => {});
 	return json({ tag });
 }
 
 async function deleteTag(env, t, id) {
-	const [, del] = await env.DB.batch([
+	const touch = t === TAGS.books ? [catalogTouchTag(env, id)] : [];
+	const done = await env.DB.batch([
+		...touch,
 		env.DB.prepare(`DELETE FROM ${t.links} WHERE tag_id = ?`).bind(id),
 		env.DB.prepare(`DELETE FROM ${t.table} WHERE id = ?`).bind(id),
 	]);
+	const del = done[done.length - 1];
 	if (!del.meta.changes) throw new HttpError(404, "No such tag");
 	return json({ ok: true });
 }
@@ -844,7 +848,20 @@ function setTags(env, t, ownerId, ids) {
 	return env.DB.batch([
 		env.DB.prepare(`DELETE FROM ${t.links} WHERE ${t.col} = ? AND tag_id NOT IN (SELECT value FROM json_each(?))`).bind(ownerId, JSON.stringify(ids)),
 		...ids.map((tag) => env.DB.prepare(`INSERT OR IGNORE INTO ${t.links} (${t.col}, tag_id) VALUES (?, ?)`).bind(ownerId, tag)),
+		...(t === TAGS.books ? [catalogTouchBooks(env, [ownerId])] : []),
 	]);
+}
+// A book's genre tags count toward its catalog entry's shelves (see "Shelves"), so when they
+// change, the entry is marked changed and the cron works its shelves out again.
+// -> a statement, for a batch.
+function catalogTouchBooks(env, bookIds) {
+	return env.DB.prepare(`UPDATE catalog_entries SET updated_at = ? WHERE id IN
+		(SELECT catalog_id FROM books WHERE id IN (SELECT value FROM json_each(?)) AND catalog_id IS NOT NULL)`).bind(Date.now(), JSON.stringify(bookIds));
+}
+// The same, for every book with this tag (before it's renamed or deleted).
+function catalogTouchTag(env, tagId) {
+	return env.DB.prepare(`UPDATE catalog_entries SET updated_at = ? WHERE id IN
+		(SELECT b.catalog_id FROM book_tag_links l JOIN books b ON b.id = l.book_id WHERE l.tag_id = ? AND b.catalog_id IS NOT NULL)`).bind(Date.now(), tagId);
 }
 
 // ---------------------------------------------------------------------------
@@ -3182,7 +3199,7 @@ async function applyFrontMatter(env, book) {
 }
 function addBookTags(env, bookId, ids) {
 	if (!ids.length) return;
-	return env.DB.batch(ids.map((t) => env.DB.prepare("INSERT OR IGNORE INTO book_tag_links (book_id, tag_id) VALUES (?, ?)").bind(bookId, t)));
+	return env.DB.batch([...ids.map((t) => env.DB.prepare("INSERT OR IGNORE INTO book_tag_links (book_id, tag_id) VALUES (?, ?)").bind(bookId, t)), catalogTouchBooks(env, [bookId])]);
 }
 // The ids of the book tags with these names (ignoring case), made if new.
 async function bookTagsNamed(env, names) {
@@ -4805,22 +4822,26 @@ async function absGenreTags(env, items, { all: full = false } = {}) {
 		if (!has.has(l.book_id)) has.set(l.book_id, new Map());
 		has.get(l.book_id).set(l.tag_id, l.abs);
 	}
-	const stmts = [];
+	const stmts = [], touched = new Set();
 	let added = 0, removed = 0;
 	for (const [book, names] of want) {
 		const now = has.get(book) || new Map(), tags = new Set(names.map((n) => ids.get(n)));
 		for (const t of tags) {
 			if (now.has(t) || dropped.has(book + ":" + t)) continue;
 			stmts.push(env.DB.prepare("INSERT OR IGNORE INTO book_tag_links (book_id, tag_id, abs) VALUES (?, ?, 1)").bind(book, t));
+			touched.add(book);
 			added++;
 		}
 		for (const [t, abs] of now) {
 			if (!abs || tags.has(t)) continue;
 			stmts.push(env.DB.prepare("DELETE FROM book_tag_links WHERE book_id = ? AND tag_id = ? AND abs = 1").bind(book, t));
+			touched.add(book);
 			removed++;
 		}
 	}
+	const changed = [...touched];
 	for (let i = 0; i < stmts.length; i += 100) await env.DB.batch(stmts.slice(i, i + 100));
+	for (let i = 0; i < changed.length; i += 500) await catalogTouchBooks(env, changed.slice(i, i + 500)).run();
 	// Kept only once the links are written: a run that fails part way looks at those books again.
 	await saveHashes();
 	return { added, removed, looked: want.size };
@@ -6303,7 +6324,8 @@ async function catalogFacets(env) {
 // styles), far too many for a card each, so each kind of thing has a short,
 // fixed row of shelves, and each shelf a few subgenres:
 //   * Reading (books, audiobooks, comics): the genre names Tag genres uses
-//     (genresOf), gathered onto shelves; Audible's "Science Fiction & Fantasy"
+//     (genresOf), from the entry's genres and the genre tags of the books
+//     linked to it (catalog_id), gathered onto shelves; Audible's "Science Fiction & Fantasy"
 //     and "Mystery, Thriller & Suspense", which genresOf leaves out, still put
 //     a book on the shelf that holds both. Nonfiction's subgenres are the ten
 //     Lazy Classification classes (nonfictionTags).
@@ -6312,9 +6334,10 @@ async function catalogFacets(env) {
 // catalog_shelves holds one row per entry, shelf and subgenre ('' when the
 // entry is on the shelf by no named subgenre). It's worked out in the cron,
 // and after an edit or an agent run, for the entries changed since the last
-// time (catalogShelvesUpdate); changing the rules below means bumping
+// time (catalogShelvesUpdate; a change to a linked book's tags marks its
+// entry changed, catalogTouchBooks); changing the rules below means bumping
 // CAT_SHELVES_V, which works every entry out again over the next few runs.
-const CAT_SHELVES_V = 1;
+const CAT_SHELVES_V = 2;
 const CAT_FAMILY = { book: "read", audiobook: "read", comic: "read", movie: "watch", tv: "watch", video: "watch", music: "hear" };
 // [shelf, genre names from genresOf that put a book on it]
 const SHELVES_READ = [
@@ -6371,9 +6394,17 @@ const BROAD_SHELF = new Map([[" science fiction & fantasy ", "Science Fiction & 
 function catShelvesOf(r) {
 	let genres = [];
 	try { genres = (Array.isArray(r.genres) ? r.genres : JSON.parse(r.genres || "[]")).filter((g) => typeof g === "string" && g.trim()); } catch {}
+	const family = CAT_FAMILY[r.type];
+	// A book's genre and Lazy Classification tags in Reader (from its file, Tag genres, ABS or by hand) count
+	// as genres of its entry too: most entries have far fewer genres than their books have tags.
+	if (family === "read" && r.book_tags) {
+		let tags = [];
+		try { tags = (Array.isArray(r.book_tags) ? r.book_tags : JSON.parse(r.book_tags || "[]")).filter((g) => typeof g === "string" && g.trim()); } catch {}
+		const lower = new Set(genres.map((g) => g.toLowerCase()));
+		for (const t of tags) if (t.toLowerCase() !== HIDE_TAG.toLowerCase() && !lower.has(t.toLowerCase())) { genres.push(t); lower.add(t.toLowerCase()); }
+	}
 	if (!genres.length) return [];
 	const out = new Map(), put = (shelf, sub) => out.set(shelf + "\t" + sub, [shelf, sub]);
-	const family = CAT_FAMILY[r.type];
 	if (family === "read") {
 		const names = genresOf(genres, 8);
 		for (const [shelf, members] of SHELVES_READ) for (const n of names) if (members.includes(n)) put(shelf, n);
@@ -6413,7 +6444,10 @@ async function catalogShelvesUpdate(env) {
 		if (mark.day !== day) { mark.day = day; mark.wrote = 0; }
 		if ((mark.wrote || 0) >= CAT_SHELVES_DAY_WRITES) return 0;
 		const { results } = await env.DB.prepare(
-			`SELECT id, type, genres, updated_at FROM catalog_entries WHERE updated_at > ? OR (updated_at = ? AND id > ?)
+			`SELECT id, type, genres, updated_at,
+				(SELECT json_group_array(DISTINCT t.name) FROM books b JOIN book_tag_links l ON l.book_id = b.id JOIN book_tags t ON t.id = l.tag_id
+					WHERE b.catalog_id = catalog_entries.id AND b.gone_at IS NULL) AS book_tags
+			FROM catalog_entries WHERE updated_at > ? OR (updated_at = ? AND id > ?)
 			ORDER BY updated_at, id LIMIT ?`,
 		).bind(mark.at, mark.at, mark.id, CAT_SHELVES_CHUNK).all();
 		if (!results.length) return 0;
