@@ -11509,6 +11509,12 @@ $("pvBack").addEventListener("click", function (e) {
 	history.back();
 });
 window.addEventListener("hashchange", function () {
+	// An invite link opened in a tab already on the library changes only the
+	// hash, so the page doesn't load again and the link would never be used:
+	// load it again now, which signs in with it.
+	if (/[#&]invite=/.test(location.hash)) return location.reload();
+	// Not signed in: the landing page stays as it is, with nothing of the library under it.
+	if (!$("landing").hidden) return;
 	var back = onRecord && !openBook() && !openPreview();
 	if (back) viaList = false;
 	if (onPreview && !openPreview()) viaRecord = false;
