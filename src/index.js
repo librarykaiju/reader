@@ -8592,6 +8592,7 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	   buttons, and printer's flourishes above and below the title. */
 	body.landing main { min-height: 100vh; display: flex; flex-direction: column; justify-content: center; }
 	.sepia { max-width: 520px; width: 100%; margin: 32px auto; text-align: center; color: var(--fg); }
+	.sepia .lmark { display: block; width: 96px; height: 96px; margin: 0 auto 22px; border-radius: 22px; box-shadow: 0 2px 10px rgba(74,50,32,.25); }
 	.sepia .orn { display: flex; align-items: center; gap: 14px; color: #8b2e1f; font: 400 22px/1 var(--display); }
 	.sepia .orn::before, .sepia .orn::after { content: ""; flex: 1; height: 0; border-top: 1px solid #b89a72; border-bottom: 1px solid #b89a72; padding-top: 2px; }
 	.sepia h1 { margin: 18px 0 16px; font: 600 48px/1 var(--display); letter-spacing: -.02em; color: #4a3220; }
@@ -8939,6 +8940,7 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 <body>
 <main>
 	<section id="landing" class="sepia" hidden>
+		<img class="lmark" src="__ICON__" alt="" width="96" height="96">
 		<div class="orn" aria-hidden="true">&#10086;</div>
 		<h1><small>Welcome to</small>The <em>Back Alley</em> Library</h1>
 		<div class="orn" aria-hidden="true">&#10087;</div>
