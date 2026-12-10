@@ -4730,7 +4730,7 @@ async function absSync(env, { cron = false } = {}) {
 	}
 	for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
 	const ebookSync = await absSyncEbooks(env, ebooks);
-	if (added || ebookSync?.added) await catalogLinkHoldings(env);
+	if (added || ebookSync?.added) { await catalogLinkHoldings(env); await catalogLinkComics(env); }
 	// Each item's cover file in ABS and when ABS last changed it, for absWarmCovers to tell a new or changed cover.
 	const coverPaths = new Map(items.filter((it) => it.id).map((it) => [it.id, { path: String(it.media?.coverPath || ""), at: Number(it.updatedAt) || 0 }]));
 	return { added, updated, gone, total: seen.size, ebooks: ebookSync, genres: await absGenreTags(env, items), coverPaths, mark };
@@ -6111,6 +6111,7 @@ async function catalogPutCover(request, env, url) {
 async function catalogFinish(request, env) {
 	const body = await readJSON(request);
 	const source = catalogSource(body.source), run = catalogRun(body.run);
+	if (source === "komga") await catalogLinkComics(env);
 	// The agent sends every id the app has (ids): what isn't among them is hidden. Two passes over the
 	// source's rows, and writes only for what's gone, instead of marking every unchanged row each run
 	// (D1's free tier counts every row read and written).
@@ -6156,11 +6157,14 @@ async function catalogList(env, url) {
 	const facets = url.searchParams.get("facets") === "1";
 	const lookOnly = url.searchParams.get("look") === "1" && where.length === 2;
 	const fc = facets || (lookOnly && !offset) ? await catalogFacets(env) : null;
-	const stmts = [env.DB.prepare(`SELECT id, type, title, creators, year, source_library, cover_key IS NOT NULL AS cover, updated_at AS v FROM catalog_entries WHERE ${w} ORDER BY ${order} LIMIT ? OFFSET ?`)
+	// copies: whether Reader has a copy to open (one index lookup per listed entry, through books_catalog).
+	const stmts = [env.DB.prepare(`SELECT id, type, title, creators, year, source_library, cover_key IS NOT NULL AS cover, updated_at AS v,
+		EXISTS (SELECT 1 FROM books WHERE books.catalog_id = catalog_entries.id AND books.gone_at IS NULL) AS copies
+		FROM catalog_entries WHERE ${w} ORDER BY ${order} LIMIT ? OFFSET ?`)
 		.bind(...args, ...orderArgs, CATALOG_PAGE_SIZE, offset)];
 	if (!offset && !lookOnly) stmts.push(env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE ${w}`).bind(...args));
 	const [list, total] = await env.DB.batch(stmts);
-	const out = { entries: list.results.map((r) => ({ ...r, creators: JSON.parse(r.creators || "[]"), cover: !!r.cover })) };
+	const out = { entries: list.results.map((r) => ({ ...r, creators: JSON.parse(r.creators || "[]"), cover: !!r.cover, copies: !!r.copies })) };
 	if (total) out.total = total.results[0].n;
 	else if (lookOnly && !offset) out.total = fc.look;
 	if (facets) { out.genres = fc.genres; out.look = fc.look; }
@@ -6209,11 +6213,19 @@ async function catalogFacets(env) {
 //     source_id = abs_id, or abs_ebook up to its ':' for one issue of a folder).
 //     catalogLinkHoldings fills in what isn't linked yet, after each agent
 //     batch for Audiobookshelf and each Reader sync that adds books.
+//   * Comics from Audiobookshelf: the Komga series of the same name
+//     (catalogLinkComics), since the agent reads comics from Komga.
 //   * Uploaded to Reader: an entry of its own, source 'reader', source_id =
 //     the book's id, kept in step by catalogReaderSync whenever the book's
 //     title, author, series, volume or tags change. Fields edited in the
 //     catalog stay as edited, the same as for the agent's entries.
-// Nothing reads the link yet; the Library on the catalog (phase 2) will.
+// A record lists its copies (catalogGet), and the list marks which records have one.
+
+// audiobook, comic or ebook: what a copy is, from its file name.
+function bookCopyKind(filename) {
+	const m = /\.(audiobook|cbz)$/i.exec(filename || "");
+	return m ? (m[1].toLowerCase() === "cbz" ? "comic" : "audiobook") : "ebook";
+}
 
 const READER_ABS_REF = "COALESCE(books.abs_id, CASE WHEN instr(books.abs_ebook, ':') > 0 THEN substr(books.abs_ebook, 1, instr(books.abs_ebook, ':') - 1) ELSE books.abs_ebook END)";
 function catalogLinkHoldings(env) {
@@ -6222,6 +6234,51 @@ function catalogLinkHoldings(env) {
 		`UPDATE books SET catalog_id = (SELECT c.id FROM catalog_entries c WHERE c.source = 'abs' AND c.source_id = ${READER_ABS_REF})
 		WHERE catalog_id IS NULL AND (abs_id IS NOT NULL OR abs_ebook IS NOT NULL)`,
 	).run().catch((err) => console.warn("catalog links", err));
+}
+
+// Comics from Audiobookshelf's Comics library have no entry of their own (the agent
+// skips that library and reads Komga instead), so each is linked to the Komga series
+// of the same name: the book's series (its folder), else its title. Exact name first
+// (case aside), then with brackets and punctuation dropped; a name two series share
+// links to neither. Reads the Komga series and the unlinked rows once, then writes
+// one UPDATE per series. Runs after each Komga run and each Reader sync that adds books.
+function catComicKey(s) {
+	return String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+		.replace(/\([^)]*\)|\[[^\]]*\]/g, " ").replace(/[^a-z0-9]+/g, " ").trim();
+}
+async function catalogLinkComics(env) {
+	try {
+		const { results: series } = await env.DB.prepare("SELECT id, title FROM catalog_entries WHERE source = 'komga' AND gone_at IS NULL").all();
+		if (!series.length) return 0;
+		const exact = new Map(), loose = new Map();
+		const add = (m, k, id) => { if (k) m.set(k, m.has(k) && m.get(k) !== id ? 0 : id); };
+		for (const c of series) { add(exact, String(c.title || "").trim().toLowerCase(), c.id); add(loose, catComicKey(c.title), c.id); }
+		const find = (name) => {
+			if (!name) return 0;
+			const e = exact.get(String(name).trim().toLowerCase());
+			if (e !== undefined) return e;
+			return loose.get(catComicKey(name)) || 0;
+		};
+		const { results: rows } = await env.DB.prepare(
+			"SELECT id, series, title FROM books WHERE catalog_id IS NULL AND abs_ebook IS NOT NULL AND gone_at IS NULL",
+		).all();
+		const by = new Map();
+		for (const b of rows) {
+			const to = find(b.series) || find(b.title);
+			if (to) (by.get(to) || by.set(to, []).get(to)).push(b.id);
+		}
+		const updates = [];
+		for (const [to, ids] of by) {
+			for (let i = 0; i < ids.length; i += 90) {
+				updates.push(env.DB.prepare(`UPDATE books SET catalog_id = ? WHERE id IN (${ids.slice(i, i + 90).map(() => "?").join(",")}) AND catalog_id IS NULL`).bind(to, ...ids.slice(i, i + 90)));
+			}
+		}
+		for (let i = 0; i < updates.length; i += 50) await env.DB.batch(updates.slice(i, i + 50));
+		return [...by.values()].reduce((n, ids) => n + ids.length, 0);
+	} catch (err) {
+		console.warn("comic links", err);
+		return 0;
+	}
 }
 
 // The catalog entry an uploaded book gives (null for one from Audiobookshelf).
@@ -6324,6 +6381,11 @@ async function catalogGet(env, id) {
 	entry.cover = !!entry.cover_key;
 	entry.v = entry.updated_at;
 	if (entry.source === "reader") entry.link = libraryAppUrl(env) + "/#/book/" + entry.source_id;
+	// The copies Reader can open (books linked by catalog_id; see "Holdings and the catalog").
+	const { results: copies } = await env.DB.prepare(
+		"SELECT id, title, filename, size, duration, volume FROM books WHERE catalog_id = ? AND gone_at IS NULL ORDER BY volume IS NULL, CAST(volume AS REAL), volume, title, id LIMIT 3000",
+	).bind(id).all();
+	entry.copies = copies.map((b) => ({ id: b.id, title: b.title, kind: bookCopyKind(b.filename), size: b.size || null, duration: b.duration || null, volume: b.volume || null }));
 	delete entry.cover_key;
 	// "checked" in edited is the owner's Looks fine (no field), which also takes it off Needs a look.
 	const ed = catEdited(r);
@@ -6945,6 +7007,17 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	var KIND = { movie: "Movie", tv: "TV series", music: "Album", video: "Video", book: "Ebook", audiobook: "Audiobook", comic: "Comic series" };
 	var SOURCE = { plex: "Plex", abs: "Audiobookshelf", komga: "Komga", reader: "Reader" };
 	var OPEN = { plex: "Open in Plex", abs: "Open in Audiobookshelf", komga: "Open in Komga", reader: "Open in Reader" };
+	// "Audiobook and ebook", "24 issues": the copies Reader can open.
+	function copiesText(copies) {
+		var n = { audiobook: 0, ebook: 0, comic: 0 };
+		copies.forEach(function (c) { n[c.kind] = (n[c.kind] || 0) + 1; });
+		var parts = [];
+		if (n.audiobook) parts.push(n.audiobook === 1 ? "audiobook" : n.audiobook + " audiobooks");
+		if (n.ebook) parts.push(n.ebook === 1 ? "ebook" : n.ebook + " ebooks");
+		if (n.comic) parts.push(n.comic === 1 ? "comic" : n.comic + " issues");
+		var t = parts.join(" and ");
+		return t.charAt(0).toUpperCase() + t.slice(1);
+	}
 	var INSIDE = { tv: "Seasons", music: "Tracks", audiobook: "Chapters", comic: "Issues", video: "Parts" };
 	// Drawn covers in Rosé Pine Dawn's colors (love, pine, foam, iris, rose, text, subtle), deep enough for light lettering in both themes.
 	var CLOTH = ["#b4637a", "#286983", "#3e7d87", "#7d6898", "#b86f6b", "#575279", "#6d6890", "#3e8fb0", "#9a5468", "#56949f"];
@@ -7098,6 +7171,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 			Object.keys(e.details || {}).forEach(function (k) { fact(k, e.details[k]); });
 			fact("Call number", null, h("span", "spine", callNumber(e)));
 			fact("From", SOURCE[e.source] || e.source);
+			if ((e.copies || []).length) fact("In Reader", copiesText(e.copies));
 			info.append(dl);
 			var btns = h("div", "rbtns");
 			if (e.link) { var go = h("a", "go", OPEN[e.source] || "Open"); go.href = e.link; go.target = "_blank"; go.rel = "noopener"; btns.append(go); }
