@@ -345,7 +345,10 @@ export default {
 			// an empty library.
 			if (who.person && /^Bearer\s+\S/i.test(request.headers.get("Authorization") || "")) return json({ error: "Unauthorized" }, 401);
 			if (who.person) return json({ error: "Only the family library is open to this sign-in" }, 403);
-			return (await api(request, env, url)) || json({ error: "Not found" }, 404);
+			const res = (await api(request, env, url)) || json({ error: "Not found" }, 404);
+			// A change to the books, their tags or the catalog makes the family list's stored copy stale.
+			if (request.method !== "GET" && res.ok && FAMILY_LIST_STALE.test(url.pathname)) await familyListStale(env);
+			return res;
 		} catch (err) {
 			if (err instanceof HttpError) return json({ error: err.message }, err.status);
 			return json({ error: String(err?.message || err) }, 500);
@@ -4498,21 +4501,43 @@ const NOT_HIDDEN = `NOT EXISTS (SELECT 1 FROM book_tag_links l JOIN book_tags t 
 const FAMILY_COMIC_MIN = 100 * 1000 * 1000;
 function familyHides(book) { return bookType(book) === "cbz" && (book.size || 0) < FAMILY_COMIC_MIN; }
 
+// The family list: every book family can see, its tags, its cover state and its catalog
+// shelves (shelves: [[shelf, subgenre], ...], see "Shelves"). Making it reads every book, its
+// tags and its shelves, and lists the covers in R2, and every family visit asked for it, so
+// the answer is kept in R2 (FAMILY_LIST_R2) and made again when it's older than
+// FAMILY_LIST_SECONDS, or sooner: the owner changing books, tags or the catalog (any non-GET
+// under FAMILY_LIST_STALE), an Audiobookshelf sync that changed something, and the cron moving
+// entries between shelves all drop it. A new cover can take up to FAMILY_LIST_SECONDS to show.
+const FAMILY_LIST_R2 = "cache/family-books-v1.json", FAMILY_LIST_SECONDS = 900;
+const FAMILY_LIST_STALE = /^\/api\/(books|booktags|audiobooks|catalog-entries|catalog-agent)(\/|$)/;
+async function familyListStale(env) { await env.BOOKS.delete(FAMILY_LIST_R2).catch(() => {}); }
 async function familyBooks(env) {
+	const kept = await env.BOOKS.get(FAMILY_LIST_R2).catch(() => null);
+	if (kept && Date.now() - (Number(kept.customMetadata?.made) || 0) < FAMILY_LIST_SECONDS * 1000) {
+		return new Response(kept.body, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Cache": "r2" } });
+	}
+	if (kept) await kept.body?.cancel?.().catch(() => {});
+	const body = await familyBooksBody(env);
+	await env.BOOKS.put(FAMILY_LIST_R2, body, { httpMetadata: { contentType: "application/json" }, customMetadata: { made: String(Date.now()) } }).catch(() => {});
+	return new Response(body, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Cache": "miss" } });
+}
+async function familyBooksBody(env) {
 	const { results: all } = await env.DB.prepare(
 		`SELECT id, title, ${BOOK_TYPE} AS type, size, created_at, author, series, volume, narrator, duration, r2_key, abs_ebook,
-			(SELECT json_group_array(t.name) FROM book_tag_links l JOIN book_tags t ON t.id = l.tag_id WHERE l.book_id = books.id) AS tags
+			(SELECT json_group_array(t.name) FROM book_tag_links l JOIN book_tags t ON t.id = l.tag_id WHERE l.book_id = books.id) AS tags,
+			(SELECT json_group_array(json_array(s.shelf, s.sub)) FROM catalog_shelves s WHERE s.entry_id = books.catalog_id) AS shelves
 		FROM books WHERE ${NOT_HIDDEN} AND gone_at IS NULL ORDER BY created_at DESC, id DESC`,
 	).all();
 	const results = all.filter((b) => !familyHides(b));
 	const covers = await coverStates(env, new Map(results.map((b) => [b.id, b.r2_key])));
 	for (const b of results) {
 		b.tags = JSON.parse(b.tags || "[]");
+		b.shelves = JSON.parse(b.shelves || "[]");
 		b.cover = covers.get(b.id) || null;
 		delete b.r2_key; delete b.abs_ebook;
 		if (b.type !== "audiobook") { delete b.narrator; delete b.duration; }
 	}
-	return json({ books: results });
+	return JSON.stringify({ books: results });
 }
 
 // A hidden book answers as if it weren't there.
@@ -4678,6 +4703,7 @@ function absSeries(name) {
 async function absCron(env) {
 	const r = await absSync(env, { cron: true });
 	if (r.same) return;
+	await familyListStale(env);
 	const fetched = await absWarmCovers(env, r.coverPaths);
 	if (fetched || r.ebooks?.waiting) return;
 	await env.DB.prepare("INSERT INTO sync_state (k, v) VALUES ('abs', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v")
@@ -6467,6 +6493,7 @@ async function catalogShelvesUpdate(env) {
 			.bind(JSON.stringify({ v: CAT_SHELVES_V, at: last.updated_at, id: last.id, day, wrote: (mark.wrote || 0) + rows.length })));
 		stmts.push(env.DB.prepare("DELETE FROM sync_state WHERE k = 'catalog_shelf_counts'"));
 		for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+		await familyListStale(env);
 		return results.length;
 	} catch (err) {
 		console.warn("catalog shelves", err);
