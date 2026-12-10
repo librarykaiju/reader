@@ -9553,10 +9553,8 @@ ART.gear = ["#2f6b5f", (function () {
 ART.globe = ["#3b5a7a", '<circle cx="40" cy="29" r="17" fill="' + INK + '"/>'
 	+ '<path d="M30 18c3 2 2 5 5 6s3 4 1 6-5 1-6 4 1 5-1 6M45 13c-1 3 1 5 4 5s5 3 4 6-4 3-3 6 4 4 3 7" fill="none" stroke="#3b5a7a" stroke-width="3" stroke-linecap="round" opacity=".55"/>'
 	+ '<ellipse cx="40" cy="29" rx="17" ry="17" fill="none" stroke="' + GOLD + '" stroke-width="2"/><path d="M40 46v4M30 52h20" stroke="' + GOLD + '" stroke-width="3" stroke-linecap="round"/>'];
-// Science Fiction & Fantasy: a flying saucer tilted down, beaming up a castle.
+// Science Fiction & Fantasy: a tilted flying saucer over a castle.
 ART.sff = ["#3b4a6e", '<g fill="' + INK + '" opacity=".7"><circle cx="10" cy="10" r="1"/><circle cx="30" cy="6" r="1.1"/><circle cx="72" cy="40" r="1"/><circle cx="20" cy="26" r=".9"/></g>'
-	+ '<defs><linearGradient id="ufoBeam" gradientUnits="userSpaceOnUse" x1="50" y1="18" x2="26" y2="52"><stop offset="0" stop-color="' + GOLD + '" stop-opacity=".75"/><stop offset="1" stop-color="' + GOLD + '" stop-opacity=".08"/></linearGradient></defs>'
-	+ '<path d="M41.8 12.1L58.2 23.6 38.3 52H20l-2.1-5.7z" fill="url(#ufoBeam)"/>'
 	+ '<g transform="translate(-6 -4) rotate(35 58 19)"><path d="M50 17a8 7 0 0 1 16 0z" fill="#9fc3d9"/><path d="M53 13.5a5 3 0 0 1 5-2.5" fill="none" stroke="' + INK + '" stroke-width="1.2" stroke-linecap="round" opacity=".8"/>'
 	+ '<ellipse cx="58" cy="19.5" rx="15" ry="4.5" fill="' + INK + '"/><ellipse cx="58" cy="22.5" rx="8" ry="2" fill="#8a93a8"/>'
 	+ '<g fill="' + GOLD + '"><circle cx="48" cy="19.5" r="1.3"/><circle cx="54.5" cy="20.5" r="1.3"/><circle cx="61.5" cy="20.5" r="1.3"/><circle cx="68" cy="19.5" r="1.3"/></g></g>'
