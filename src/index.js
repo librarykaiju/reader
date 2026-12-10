@@ -7964,7 +7964,7 @@ function page() {
 		"frame-ancestors 'none'",
 	].join("; ");
 	const html = PAGE.replaceAll("__NONCE__", nonce).replaceAll("__ICON__", ICON_URI).replaceAll("__WORDMARK__", WORDMARK_SVG)
-		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS + "\n" + READER_JS).replace("__PLAYER_CSS__", () => PLAYER_CSS + READER_CSS);
+		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS + "\n" + READER_JS + "\n" + ART_JS).replace("__PLAYER_CSS__", () => PLAYER_CSS + READER_CSS);
 	return new Response(html, {
 		headers: {
 			"Content-Type": "text/html; charset=utf-8",
@@ -9348,6 +9348,140 @@ const READER_JS = String.raw`var RR = (function () {
 	};
 })();`;
 
+// The library's drawn cards, the same in both pages (with the player, the
+// __PLAYER__ line): a little picture for each genre, catalog shelf and Lazy
+// Classification class. ART[key] is [background, svg body] on an 80 by 60
+// card; svg(key) draws one. The family library picks them by its genre
+// picks, the app by the catalog's shelves (SHELVES_READ and the others).
+const ART_JS = String.raw`var RA = (function () {
+var INK = "#fbf7ee", GOLD = "#f2c66d", EMBER = "#ef9a52";
+var ART = {
+	classics: ["#6b2f45", '<path d="M18 23 40 11l22 12z" fill="' + INK + '"/><rect x="17" y="24" width="46" height="3" fill="' + INK + '"/>'
+		+ '<g fill="' + INK + '" opacity=".9"><rect x="21" y="29" width="5" height="15"/><rect x="30" y="29" width="5" height="15"/><rect x="45" y="29" width="5" height="15"/><rect x="54" y="29" width="5" height="15"/></g>'
+		+ '<rect x="15" y="45" width="50" height="3" fill="' + INK + '"/><rect x="12" y="49" width="56" height="3" fill="' + INK + '" opacity=".7"/><circle cx="40" cy="19" r="2.2" fill="' + GOLD + '"/>'],
+	westerns: ["#8a6a1f", '<circle cx="58" cy="17" r="8" fill="' + GOLD + '"/><path d="M0 45h9l4-11h17l4 11h46v15H0z" fill="#000" opacity=".22"/>'
+		+ '<g fill="none" stroke="' + INK + '" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M44 52V23"/><path d="M44 39h-7v-8"/><path d="M44 34h7v-7"/></g>'
+		+ '<path d="M0 52h80" stroke="' + INK + '" stroke-width="1.5" opacity=".6"/>'],
+	mysteries: ["#2f4f6f", '<g fill="' + INK + '" opacity=".55"><ellipse cx="11" cy="51" rx="2.4" ry="3.8" transform="rotate(-25 11 51)"/><ellipse cx="17" cy="45" rx="2.4" ry="3.8" transform="rotate(-25 17 45)"/><ellipse cx="18" cy="55" rx="2.4" ry="3.8" transform="rotate(-25 18 55)"/></g>'
+		+ '<circle cx="36" cy="25" r="12" fill="' + INK + '" fill-opacity=".14" stroke="' + INK + '" stroke-width="4"/><path d="M45 34l11 11" stroke="' + INK + '" stroke-width="6" stroke-linecap="round"/>'
+		+ '<path d="M32 22a4 4 0 1 1 5 4c-1 .5-1 1.5-1 3" fill="none" stroke="' + GOLD + '" stroke-width="2.4" stroke-linecap="round"/><circle cx="36" cy="33" r="1.5" fill="' + GOLD + '"/>'],
+	fantasy: ["#5b3f6e", '<circle cx="62" cy="14" r="6" fill="' + GOLD + '"/><circle cx="65" cy="12" r="5.2" fill="#5b3f6e"/><g fill="' + INK + '" opacity=".7"><circle cx="14" cy="12" r="1"/><circle cx="24" cy="7" r="1.2"/><circle cx="52" cy="24" r=".9"/></g>'
+		+ '<g fill="' + INK + '"><rect x="21" y="31" width="9" height="21"/><path d="M20 31l5.5-10 5.5 10z"/><rect x="50" y="31" width="9" height="21"/><path d="M49 31l5.5-10 5.5 10z"/>'
+		+ '<path d="M30 36h3v-3h3v3h3v-3h2v3h3v-3h3v3h3v16H30z"/><rect x="36" y="21" width="8" height="13"/><path d="M35 21l5-11 5 11z"/></g>'
+		+ '<path d="M40 10V4l6 2-6 2" fill="' + EMBER + '" stroke="' + EMBER + '" stroke-width="1"/><path d="M37 52v-6a3 3 0 0 1 6 0v6z" fill="#5b3f6e"/>'],
+	scifi: ["#1f5e5e", '<g fill="' + INK + '" opacity=".7"><circle cx="10" cy="10" r="1"/><circle cx="20" cy="52" r="1"/><circle cx="70" cy="46" r="1.2"/><circle cx="46" cy="8" r=".9"/></g>'
+		+ '<circle cx="59" cy="20" r="8" fill="' + GOLD + '"/><ellipse cx="59" cy="20" rx="14" ry="4" fill="none" stroke="' + INK + '" stroke-width="1.8" transform="rotate(-18 59 20)"/>'
+		+ '<g transform="translate(30 34) rotate(40)"><path d="M-3 11 0 21l3-10z" fill="' + EMBER + '"/><path d="M0-17c7 6 7 20 4 28h-8c-3-8-3-22 4-28z" fill="' + INK + '"/>'
+		+ '<circle cy="-4" r="2.6" fill="#1f5e5e"/><path d="M-4 3l-6 9 6-1zM4 3l6 9-6-1z" fill="' + INK + '"/></g>'],
+	philosophy: ["#35524a", '<ellipse cx="40" cy="36" rx="14" ry="16" fill="' + INK + '" fill-opacity=".9"/><path d="M27 24l3-9 6 6M53 24l-3-9-6 6" fill="' + INK + '"/>'
+		+ '<g fill="#35524a"><circle cx="34" cy="30" r="5"/><circle cx="46" cy="30" r="5"/></g><g fill="' + GOLD + '"><circle cx="34" cy="30" r="2.2"/><circle cx="46" cy="30" r="2.2"/><path d="M38 36h4l-2 4z"/></g>'
+		+ '<path d="M18 53h44" stroke="' + INK + '" stroke-width="3" stroke-linecap="round"/>'],
+	religion: ["#6b2f45", '<circle cx="40" cy="20" r="13" fill="' + GOLD + '" opacity=".22"/><path d="M40 9c4 5 5 9 0 14-5-5-4-9 0-14z" fill="' + EMBER + '"/>'
+		+ '<path d="M40 14c2 3 2 5 0 7-2-2-2-4 0-7z" fill="' + GOLD + '"/><rect x="34" y="25" width="12" height="25" rx="1.5" fill="' + INK + '"/><path d="M26 51h28" stroke="' + INK + '" stroke-width="3" stroke-linecap="round"/>'],
+	science: ["#3d5a3a", '<g fill="none" stroke="' + INK + '" stroke-width="2.2"><ellipse cx="40" cy="30" rx="20" ry="7"/><ellipse cx="40" cy="30" rx="20" ry="7" transform="rotate(60 40 30)"/><ellipse cx="40" cy="30" rx="20" ry="7" transform="rotate(-60 40 30)"/></g>'
+		+ '<circle cx="40" cy="30" r="4" fill="' + GOLD + '"/>'],
+	poetry: ["#5b3f6e", '<path d="M54 8C40 12 30 26 27 44l3 1c4-14 13-26 24-37z" fill="' + INK + '"/><path d="M27 44l-3 8" stroke="' + INK + '" stroke-width="2" stroke-linecap="round"/>'
+		+ '<path d="M34 52c6-4 12 3 20-2" fill="none" stroke="' + GOLD + '" stroke-width="2" stroke-linecap="round"/>'],
+	book: ["#2f4f6f", '<path d="M40 18c-6-5-15-6-22-4v32c7-2 16-1 22 4 6-5 15-6 22-4V14c-7-2-16-1-22 4z" fill="' + INK + '"/>'
+		+ '<path d="M40 18v32" stroke="#2f4f6f" stroke-width="1.5"/><g stroke="#2f4f6f" stroke-width="1" opacity=".5"><path d="M23 22c4-1 9 0 13 2M23 28c4-1 9 0 13 2M44 24c4-2 9-3 13-2M44 30c4-2 9-3 13-2"/></g>'
+		+ '<path d="M53 12v12l3-2 3 2V12" fill="' + EMBER + '"/>'],
+	horror: ["#2b2a33", '<circle cx="58" cy="17" r="10" fill="' + GOLD + '"/><g fill="#2b2a33"><path d="M50 13l3-2 1.5 1.5L56 11l3 2-2 .3-1 1.5-1.5-.8-1.5.8-1-1.5z"/></g>'
+		+ '<g fill="' + INK + '" opacity=".75"><path d="M10 18l4-3 2 1.6 2-1.6 4 3-2.4.2-1 1.8-2.6-1-2.6 1-1-1.8z"/><path d="M22 9l3-2 1.4 1.2L27.8 7l3 2-1.8.2-.8 1.3-1.8-.7-1.8.7-.8-1.3z"/></g>'
+		+ '<path d="M28 52V31a11 11 0 0 1 22 0v21l-3.7-3-3.6 3-3.7-3-3.7 3-3.6-3z" fill="' + INK + '"/>'
+		+ '<g fill="#2b2a33"><ellipse cx="34.5" cy="31" rx="2.2" ry="3.2"/><ellipse cx="43.5" cy="31" rx="2.2" ry="3.2"/><ellipse cx="39" cy="40" rx="2.4" ry="3"/></g>'],
+	ya: ["#7a3b2e", '<path d="M10 46c10 2 16-6 26-4" fill="none" stroke="' + INK + '" stroke-width="1.8" stroke-dasharray="3 3" stroke-linecap="round" opacity=".7"/>'
+		+ '<path d="M30 36L66 14 50 46 43 38z" fill="' + INK + '"/><path d="M43 38l23-24-19 28z" fill="#000" opacity=".18"/><path d="M43 38v8l4-4" fill="' + INK + '"/>'
+		+ '<circle cx="18" cy="16" r="5" fill="' + GOLD + '"/>'],
+	kids: ["#34466a", '<rect y="34" width="80" height="12" fill="' + EMBER + '" opacity=".35"/><path d="M0 48q20-6 40-2t40-1v15H0z" fill="#22301f"/><g fill="' + INK + '" opacity=".7"><circle cx="12" cy="10" r="1"/><circle cx="26" cy="6" r=".9"/><circle cx="70" cy="30" r=".9"/></g>'
+		+ '<circle cx="64" cy="12" r="5" fill="' + GOLD + '"/><circle cx="66.5" cy="10.5" r="4.4" fill="#34466a"/>'
+		+ '<path d="M36 60V40c0-3-4-6-8-7M40 60V40c0-3 5-5 9-6" fill="none" stroke="#2b2218" stroke-width="5" stroke-linecap="round"/>'
+		+ '<g fill="#2f5a3e"><circle cx="24" cy="30" r="11"/><circle cx="54" cy="29" r="11"/><circle cx="39" cy="22" r="13"/></g>'
+		+ '<path d="M28 31h24v12H28z" fill="#b9814f"/><path d="M25 32l15-10 15 10z" fill="#7a3b2e"/><rect x="35" y="34" width="7" height="6" rx="1" fill="' + GOLD + '"/>'
+		+ '<path d="M24 43h32" stroke="#2b2218" stroke-width="2"/><g stroke="' + INK + '" stroke-width="1.4" opacity=".85"><path d="M50 43v17M55 43v17M50 48h5M50 53h5M50 58h5"/></g>'],
+	palette: ["#8a4b5e", '<path d="M40 12c-15 0-26 9-26 19 0 9 8 15 16 13 4-1 4-6 8-6 3 0 3 4 7 4 9 0 17-5 17-13 0-10-10-17-22-17z" fill="' + INK + '"/>'
+		+ '<circle cx="31" cy="37" r="3.6" fill="#8a4b5e"/><circle cx="27" cy="26" r="3.4" fill="#c8322c"/><circle cx="36" cy="19" r="3.4" fill="' + GOLD + '"/>'
+		+ '<circle cx="47" cy="20" r="3.4" fill="#5f9e8f"/><circle cx="54" cy="29" r="3.4" fill="#3b6d8f"/>'
+		+ '<path d="M66 8L50 36" stroke="' + EMBER + '" stroke-width="3" stroke-linecap="round"/><path d="M50 36l-3 6 5-3z" fill="#3b3024"/>'],
+};
+// Comics: a burst and a speech bubble over halftone dots.
+ART.comics = ["#9b3a2f", (function () {
+	var out = '<g fill="' + INK + '" opacity=".16">';
+	for (var y = 6; y < 60; y += 6) for (var x = (y / 6) % 2 ? 3 : 6; x < 80; x += 6) out += '<circle cx="' + x + '" cy="' + y + '" r="' + (1.6 - x / 80).toFixed(2) + '"/>';
+	return out + '</g><path d="M56 8l3 9 8-5-2 9 9 1-7 6 7 6-9 1 2 9-8-5-3 9-3-9-8 5 2-9-9-1 7-6-7-6 9-1-2-9 8 5z" fill="' + GOLD + '"/>'
+		+ '<circle cx="56" cy="30" r="6" fill="' + EMBER + '"/>'
+		+ '<path d="M8 22c0-8 8-13 18-13s18 5 18 13-8 13-18 13c-2 0-4 0-6-.5L11 41l3-9c-4-2.5-6-6-6-10z" fill="' + INK + '"/>'
+		+ '<g stroke="#9b3a2f" stroke-width="2.2" stroke-linecap="round"><path d="M16 18h20M14 23h24M18 28h14"/></g>'
+		+ '<path d="M10 52h60" stroke="' + INK + '" stroke-width="1.5" opacity=".5"/>';
+})()];
+// Literary Fiction: a fountain pen over a page of lines.
+ART.literary = ["#4a3b5e", '<rect x="16" y="10" width="34" height="42" rx="2" fill="' + INK + '"/>'
+	+ '<g stroke="#4a3b5e" stroke-width="1.6" opacity=".55"><path d="M21 18h24M21 24h24M21 30h24M21 36h16"/></g>'
+	+ '<g transform="rotate(35 54 30)"><path d="M51 8h6v30l-3 7-3-7z" fill="' + GOLD + '"/><path d="M54 38v6" stroke="#4a3b5e" stroke-width="1.2"/><rect x="51" y="8" width="6" height="8" fill="' + EMBER + '"/></g>'];
+// Thriller: a lit fuse on a stick of dynamite.
+ART.thriller = ["#7a2f2a", '<rect x="18" y="30" width="40" height="14" rx="3" fill="' + INK + '"/><g fill="#7a2f2a" opacity=".5"><rect x="26" y="30" width="2" height="14"/><rect x="48" y="30" width="2" height="14"/></g>'
+	+ '<path d="M58 34c6-2 7-8 3-12" fill="none" stroke="' + INK + '" stroke-width="2" stroke-linecap="round" stroke-dasharray="3 2"/>'
+	+ '<circle cx="61" cy="20" r="5" fill="' + EMBER + '"/><circle cx="61" cy="20" r="2.4" fill="' + GOLD + '"/>'
+	+ '<g stroke="' + GOLD + '" stroke-width="1.6" stroke-linecap="round"><path d="M61 10v-4M69 14l3-3M70 22h4M53 14l-3-3"/></g>'];
+// Romance: two hearts.
+ART.romance = ["#8a3b55", '<path d="M33 50C17 39 12 31 12 24a9 9 0 0 1 21-5 9 9 0 0 1 21 5c0 7-5 15-21 26z" fill="' + INK + '"/>'
+	+ '<path d="M57 34c-8-5-10-9-10-12a5 5 0 0 1 10-2.5 5 5 0 0 1 10 2.5c0 3-2 7-10 12z" fill="' + GOLD + '"/>'];
+ART.screen = ["#2f4f6f", '<rect x="18" y="12" width="44" height="30" rx="3" fill="' + INK + '"/><rect x="22" y="16" width="36" height="22" fill="#22384f"/>'
+	+ '<path d="M26 22l5 4-5 4" fill="none" stroke="' + GOLD + '" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M34 31h9" stroke="' + GOLD + '" stroke-width="2.2" stroke-linecap="round"/>'
+	+ '<path d="M34 42l-3 7h18l-3-7z" fill="' + INK + '" opacity=".8"/><path d="M26 50h28" stroke="' + INK + '" stroke-width="3" stroke-linecap="round"/>'];
+ART.scales = ["#4a4f63", '<path d="M40 10v38M26 50h28" stroke="' + INK + '" stroke-width="3" stroke-linecap="round"/><path d="M20 18h40" stroke="' + INK + '" stroke-width="2.4" stroke-linecap="round"/>'
+	+ '<circle cx="40" cy="12" r="3" fill="' + GOLD + '"/><g fill="none" stroke="' + INK + '" stroke-width="1.4"><path d="M20 18l-7 15M20 18l7 15M60 18l-7 15M60 18l7 15"/></g>'
+	+ '<path d="M12 33h16a8 8 0 0 1-16 0zM52 33h16a8 8 0 0 1-16 0z" fill="' + GOLD + '"/>'];
+ART.letters = ["#7a3b2e", '<path d="M10 22c0-7 7-11 16-11s16 4 16 11-7 11-16 11c-2 0-3 0-5-.4L13 37l2-7c-3-2-5-5-5-8z" fill="' + INK + '"/>'
+	+ '<path d="M70 34c0-7-7-11-16-11s-16 4-16 11 7 11 16 11c2 0 3 0 5-.4L67 49l-2-7c3-2 5-5 5-8z" fill="' + GOLD + '"/>'
+	+ '<text x="26" y="27" text-anchor="middle" font-family="Georgia,serif" font-size="13" font-weight="700" fill="#7a3b2e">Aa</text>'
+	+ '<text x="54" y="39" text-anchor="middle" font-family="Georgia,serif" font-size="12" font-style="italic" fill="#7a3b2e">ß ñ</text>'];
+ART.gear = ["#2f6b5f", (function () {
+	var out = '<g fill="' + INK + '">';
+	for (var i = 0; i < 8; i++) out += '<rect x="37" y="11" width="6" height="8" rx="1" transform="rotate(' + i * 45 + ' 40 30)"/>';
+	return out + '<circle cx="40" cy="30" r="14"/></g><circle cx="40" cy="30" r="9" fill="#2f6b5f"/>'
+		+ '<path d="M37.5 23h5v4.5H47v5h-4.5V37h-5v-4.5H33v-5h4.5z" fill="' + GOLD + '"/>';
+})()];
+ART.globe = ["#3b5a7a", '<circle cx="40" cy="29" r="17" fill="' + INK + '"/>'
+	+ '<path d="M30 18c3 2 2 5 5 6s3 4 1 6-5 1-6 4 1 5-1 6M45 13c-1 3 1 5 4 5s5 3 4 6-4 3-3 6 4 4 3 7" fill="none" stroke="#3b5a7a" stroke-width="3" stroke-linecap="round" opacity=".55"/>'
+	+ '<ellipse cx="40" cy="29" rx="17" ry="17" fill="none" stroke="' + GOLD + '" stroke-width="2"/><path d="M40 46v4M30 52h20" stroke="' + GOLD + '" stroke-width="3" stroke-linecap="round"/>'];
+// Science Fiction & Fantasy: a ringed planet over a castle.
+ART.sff = ["#3b4a6e", '<g fill="' + INK + '" opacity=".7"><circle cx="10" cy="10" r="1"/><circle cx="30" cy="6" r="1.1"/><circle cx="72" cy="40" r="1"/><circle cx="20" cy="26" r=".9"/></g>'
+	+ '<circle cx="58" cy="18" r="8" fill="' + GOLD + '"/><ellipse cx="58" cy="18" rx="14" ry="4" fill="none" stroke="' + INK + '" stroke-width="1.8" transform="rotate(-18 58 18)"/>'
+	+ '<g fill="' + INK + '"><rect x="14" y="36" width="8" height="16"/><path d="M13 36l5-8 5 8z"/><rect x="38" y="36" width="8" height="16"/><path d="M37 36l5-8 5 8z"/>'
+	+ '<path d="M22 40h3v-3h3v3h3v-3h3v3h4v12H22z"/></g><path d="M18 28v-5l5 1.6-5 1.6" fill="' + EMBER + '"/><path d="M28 52v-5a2 2 0 0 1 4 0v5z" fill="#3b4a6e"/>'];
+// Short Stories: three little books fanned out.
+ART.shortfic = ["#2f6b6b", '<g transform="rotate(-14 26 36)"><rect x="17" y="20" width="18" height="26" rx="1.5" fill="' + GOLD + '"/><path d="M21 27h10M21 31h10" stroke="#2f6b6b" stroke-width="1.4"/></g>'
+	+ '<g transform="rotate(12 54 36)"><rect x="45" y="20" width="18" height="26" rx="1.5" fill="' + EMBER + '"/><path d="M49 27h10M49 31h10" stroke="#2f6b6b" stroke-width="1.4"/></g>'
+	+ '<rect x="31" y="15" width="18" height="30" rx="1.5" fill="' + INK + '"/><path d="M35 22h10M35 26h10M35 30h7" stroke="#2f6b6b" stroke-width="1.4"/>'
+	+ '<path d="M14 52h52" stroke="' + INK + '" stroke-width="1.5" opacity=".5"/>'];
+// Humor: a grinning face.
+ART.humor = ["#9a5b1f", '<circle cx="40" cy="30" r="18" fill="' + INK + '"/>'
+	+ '<g fill="none" stroke="#9a5b1f" stroke-width="2.6" stroke-linecap="round"><path d="M31 27q3-4 6 0M43 27q3-4 6 0"/></g>'
+	+ '<path d="M30 34h20a10 10 0 0 1-20 0z" fill="#9a5b1f"/><path d="M33 39a7 5 0 0 0 14 0z" fill="' + EMBER + '"/>'
+	+ '<g stroke="' + GOLD + '" stroke-width="2" stroke-linecap="round"><path d="M14 14l4 3M66 14l-4 3M12 30h5M63 30h5"/></g>'];
+// Nonfiction: a lit bulb.
+ART.nonfiction = ["#3f5a4a", '<circle cx="40" cy="25" r="15" fill="' + GOLD + '" opacity=".22"/>'
+	+ '<path d="M40 11a12 12 0 0 0-7 21.7c1.3 1 2 2.5 2 4.1V39h10v-2.2c0-1.6.7-3.1 2-4.1A12 12 0 0 0 40 11z" fill="' + INK + '"/>'
+	+ '<path d="M37 34v-4q3-5 6 0v4" fill="none" stroke="' + EMBER + '" stroke-width="1.8" stroke-linecap="round"/>'
+	+ '<rect x="35" y="41" width="10" height="3" rx="1" fill="' + INK + '" opacity=".85"/><rect x="36" y="46" width="8" height="3" rx="1" fill="' + INK + '" opacity=".7"/>'
+	+ '<g stroke="' + GOLD + '" stroke-width="2" stroke-linecap="round"><path d="M22 14l3 3M58 14l-3 3M18 27h4M58 27h4"/></g>'];
+function svgArt(key) {
+	var a = ART[key] || ART.book;
+	return '<svg viewBox="0 0 80 60" aria-hidden="true" focusable="false"><rect width="80" height="60" fill="' + a[0] + '"/>' + a[1] + "</svg>";
+}
+// The catalog shelves that have a drawing (by name, as /api/catalog-entries
+// gives them); the rest keep a letter card. Watching's shelves that share
+// a name (Horror, Westerns) get the same card, being the same shelf.
+var SHELF_ART = {
+	"Science Fiction & Fantasy": "sff", "Mystery & Thriller": "mysteries", "Horror": "horror", "Romance": "romance",
+	"Literary & General": "literary", "Classics": "classics", "Short Stories": "shortfic", "Westerns": "westerns",
+	"Humor": "humor", "Young Readers": "ya", "Comics": "comics", "Nonfiction": "nonfiction"
+};
+// The Lazy Classification classes, 000 to 900.
+var LCS_ART = ["screen", "philosophy", "religion", "scales", "letters", "science", "gear", "palette", "poetry", "globe"];
+return { art: ART, svg: svgArt, shelf: function (name) { return SHELF_ART[name] || null; }, lcs: LCS_ART };
+})();`;
+
 // The reader parts' look, the same in both pages (with PLAYER_CSS). How dark
 // and sepia themes tint a page stays with each page's themes.
 const READER_CSS = String.raw`
@@ -9429,7 +9563,7 @@ function familyPage(env) {
 	].join("; ");
 	const siteKey = turnstileOn(env) ? env.TURNSTILE_SITE_KEY.replace(/[^\w-]/g, "") : "";
 	const html = FAMILY_PAGE.replaceAll("__NONCE__", nonce).replaceAll("__ICON__", FAMILY_ICON_URI).replaceAll("__TURNSTILE__", siteKey)
-		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS + "\n" + READER_JS).replace("__PLAYER_CSS__", () => PLAYER_CSS + READER_CSS);
+		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS + "\n" + READER_JS + "\n" + ART_JS).replace("__PLAYER_CSS__", () => PLAYER_CSS + READER_CSS);
 	return new Response(html, {
 		headers: {
 			"Content-Type": "text/html; charset=utf-8",
@@ -9540,14 +9674,45 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	.go { appearance: none; width: 100%; border: 0; border-radius: 10px; background: var(--accent); color: var(--on-accent); font-weight: 600; font-size: 17px; min-height: 48px; margin-top: 10px; cursor: pointer; }
 	.sub { margin: -8px 0 14px; font-size: 14px; }
 	/* The gear beside the heading opens Display; it shows whenever the heading does. */
-	.headrow { display: flex; align-items: flex-start; gap: 12px; }
-	.headrow h1 { flex: 1; min-width: 0; }
+	/* The heading row, after the catalog's: the library's mark, the title and who's signed in, then the
+	   shelf, light or dark, and settings. It shows whenever the heading does. */
+	.headrow { display: flex; align-items: center; gap: 10px; margin: 0 0 18px; }
+	.headrow:has(#head[hidden]) { display: none; }
+	.headtext { flex: 1; min-width: 0; }
+	.headtext h1 { margin: 0 0 4px; }
+	.headtext .sub { margin: 0; }
+	.headrow .logo { flex: none; width: 64px; height: 64px; border-radius: 14px; box-shadow: 0 1px 4px rgba(0,0,0,.2); display: block; }
+	.logo .lb { fill: light-dark(#575279, #2a273f); }
+	.logo .ls { fill: light-dark(#797593, #56526e); }
+	.logo .ll { fill: #f6c177; }
+	.logo .lg { fill: light-dark(#464261, #232136); }
+	.shelfbtn { flex: none; display: inline-flex; align-items: center; height: 44px; padding: 0 16px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); color: var(--fg); font: 600 14px/1 var(--sans); text-decoration: none; white-space: nowrap; }
+	.shelfbtn:hover, .shelfbtn:focus-visible { border-color: var(--accent); color: var(--accent); }
+	.shelfbtn[hidden] { display: none; }
+	#themeBtn svg { width: 20px; height: 20px; fill: none; stroke: currentColor; }
+	/* On a phone the three buttons fold into one menu, and the title shrinks to stay beside the mark. */
+	#headMenuBtn, .headmenu-pop { display: none; }
+	.headmenu { position: relative; flex: none; }
+	.headmenu-pop { position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; min-width: 190px; padding: 6px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); box-shadow: 0 6px 24px rgba(0,0,0,.18); }
+	.headmenu-pop a, .headmenu-pop button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 0 12px; border: 0; border-radius: 8px; background: none; color: var(--fg); font: 500 15px/1 var(--sans); text-align: left; text-decoration: none; cursor: pointer; }
+	.headmenu-pop a:hover, .headmenu-pop button:hover, .headmenu-pop a:focus-visible, .headmenu-pop button:focus-visible { background: var(--sel); outline: none; }
+	.headmenu-pop svg { width: 20px; height: 20px; flex: none; }
+	.headmenu-pop [hidden] { display: none; }
+	.headmenu-pop .hmi-shelf svg, .headmenu-pop .hmi-theme svg { fill: none; stroke: currentColor; }
+	.headmenu-pop .hmi-gear svg { fill: currentColor; }
+	#headMenuBtn svg { width: 22px; height: 22px; fill: currentColor; }
+	@media (max-width: 560px) {
+		.headrow { gap: 10px; align-items: center; }
+		.headrow .logo { width: 48px; height: 48px; border-radius: 11px; }
+		.headtext h1 { font-size: clamp(19px, 6.2vw, 26px); line-height: 1.1; }
+		.headtext .sub { font-size: 13px; }
+		.headrow > #shelfBtn, .headrow > #themeBtn, .headrow > #gear { display: none; }
+		#headMenuBtn { display: grid; }
+		.headmenu-pop:not([hidden]) { display: block; }
+	}
 	.gear { flex: none; appearance: none; width: 44px; height: 44px; margin-top: 2px; border: 1px solid var(--line); border-radius: 50%; background: var(--card); color: var(--fg); display: grid; place-items: center; cursor: pointer; }
 	.gear svg { width: 22px; height: 22px; fill: currentColor; }
 	.gear:hover, .gear:focus-visible { border-color: var(--accent); color: var(--accent); }
-	#head[hidden] + .gear { display: none; }
-	/* "Pick up where you left off" has its own shelf link; don't show it twice. */
-	#sub:has(~ #resume:not([hidden])) .subshelf { display: none; }
 	.intro { margin: 0 0 20px; font: 400 17px/1.55 var(--display); }
 	.intro p { margin: 0 0 10px; }
 	/* The landing page: the library's sepia, all type. Brown text, red
@@ -9649,7 +9814,7 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	.cbzbar button:disabled { opacity: .4; cursor: default; }
 	.cbzbar input { accent-color: var(--accent); }
 	.cbzstrip { margin: 0 auto; }
-	:root[data-theme=dark] .cbz img { filter: brightness(.88); }
+	:root[data-theme=dark] .cbz img, :root[data-theme=moon] .cbz img { filter: brightness(.88); }
 	@media (prefers-color-scheme: dark) { :root:not([data-theme]) .cbz img { filter: brightness(.88); } }
 	.linkbtn { appearance: none; border: 0; background: none; padding: 0; color: var(--accent); font: inherit; text-decoration: underline; cursor: pointer; }
 	.pvmore { text-align: center; font-size: 14px; margin: 22px 0; min-height: 1em; }
@@ -9727,14 +9892,8 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	.chapdlg .chapters { flex: 1 1 auto; min-height: 0; max-height: none; background: var(--bg); }
 	/* The player bar is the shared one (PLAYER_CSS); it's taller with its slider, so the page leaves room. */
 	body.has-lbar { padding-bottom: calc(112px + env(safe-area-inset-bottom) + var(--lost, 0px)); }
-	/* The shelf: Pick up where you left off, and reading lists. */
-	.resume { margin: 0 0 22px; }
-	.reshead { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-	.reshead h2, .shelf h2 { font: 600 12px/1.2 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--muted); margin: 0 0 10px; }
-	.reshead a { font-size: 14px; text-decoration: none; white-space: nowrap; }
-	.resrow { list-style: none; margin: 0; padding: 0 0 6px; display: grid; grid-auto-flow: column; grid-auto-columns: 104px; gap: 14px; overflow-x: auto; scrollbar-width: thin; }
-	.resrow a { display: flex; flex-direction: column; gap: 3px; color: inherit; text-decoration: none; min-width: 0; font-size: 13px; }
-	.resrow .ct { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.25; }
+	/* The shelf: what you're reading, and reading lists. */
+	.shelf h2 { font: 600 12px/1.2 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--muted); margin: 0 0 10px; }
 	.bar { display: block; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
 	.bar > span { display: block; height: 100%; background: var(--accent); }
 	.shelf section { border-top: 1px solid var(--line); margin-top: 24px; padding-top: 16px; }
@@ -9742,10 +9901,9 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	.reads { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; }
 	.reads li { display: grid; grid-template-columns: 64px 1fr auto; gap: 12px; align-items: center; }
 	.reads .cover { margin: 0; }
-	.reads .gencover, .resrow .gencover { gap: 6px; padding: 12% 9%; }
+	.reads .gencover { gap: 6px; padding: 12% 9%; }
 	.reads .gencover .gt { font-size: 11px; -webkit-line-clamp: 4; }
-	.resrow .gencover .gt { font-size: 13px; }
-	.reads .gencover .ga, .resrow .gencover .ga { display: none; }
+	.reads .gencover .ga { display: none; }
 	.reads .rt { font: 600 17px/1.25 var(--display); margin: 0; }
 	.reads .rt a { color: inherit; text-decoration: none; }
 	.reads .rm { font-size: 14px; margin: 2px 0 6px; }
@@ -9782,9 +9940,12 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	/* Light, Sepia and Dark (Auto is :root). The landing page is always Sepia. */
 	:root[data-theme=sepia], :root:has(body.landing) { --bg: #f4ecd8; --fg: #3b3024; --muted: #7b6c58; --line: #e2d6bb; --card: #f9f2e2; --sel: #eadfc4; --accent: #8a4b14; --on-accent: #fff; color-scheme: light; }
 	:root[data-theme=light] { --bg: #fbfaf7; --fg: #1f1d1a; --muted: #6b665e; --line: #e4e0d8; --card: #ffffff; --sel: #ece8df; --accent: #8a4b14; --on-accent: #fff; }
+	/* The heading's sun and moon pick Rosé Pine Dawn or Moon outright (Dawn is :root's). */
+	:root[data-theme=moon] { --bg: #232136; --fg: #e0def4; --muted: #908caa; --line: #44415a; --card: #2a273f; --sel: #393552; --accent: #c4a7e7; --on-accent: #232136; color-scheme: dark; }
+	:root[data-theme=dawn] { color-scheme: light; }
 	:root[data-theme=dark] { --bg: #1b1814; --fg: #e9e1d3; --muted: #a69a87; --line: #3a332a; --card: #241f1a; --sel: #3a3128; --accent: #e0a066; --on-accent: #1b1814; color-scheme: dark; }
 	/* Dark and Moon flip a PDF's paper pages dark while art keeps its colours (as in the app); Sepia tints them. */
-	:root[data-theme=dark] .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); }
+	:root[data-theme=dark] .pdfpage canvas:not(.art), :root[data-theme=moon] .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); }
 	@media (prefers-color-scheme: dark) { :root:not([data-theme]) .pdfpage canvas:not(.art) { filter: invert(.88) hue-rotate(180deg); } }
 	:root[data-theme=sepia] .pdfpage canvas { filter: sepia(.5) brightness(.96); }
 	@font-face { font-family: "Atkinson Hyperlegible"; src: url(/fonts/atkinson-400.woff2) format("woff2"); font-weight: 400; font-display: swap; }
@@ -9912,14 +10073,23 @@ __PLAYER_CSS__
 		</form>
 	</section>
 	<div class="headrow">
+	<svg class="logo" aria-hidden="true" viewBox="0 0 512 512"><rect class="lb" width="512" height="512"/><g class="ls"><path d="M88 212 256 124 424 212z"/><path d="M88 222 424 222 424 244 88 244z"/><path d="M110 256 144 256 144 388 110 388z"/><path d="M176 256 210 256 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M76 388 436 388 436 420 76 420z"/></g><g class="ll"><path d="M344.6 212 374.9 186.3 424 212z"/><path d="M332.8 222 424 222 424 244 306.8 244z"/><path d="M144 381.9 144 388 136.8 388z"/><path d="M176 354.8 210 326 210 388 176 388z"/><path d="M302 256 336 256 336 388 302 388z"/><path d="M368 256 402 256 402 388 368 388z"/><path d="M136.8 388 436 388 436 420 99 420z"/></g><path class="lg" d="M230 388v-70a26 26 0 0 1 52 0v70z"/><rect class="lg" y="420" width="512" height="92"/></svg>
+	<div class="headtext">
 	<h1 id="head" hidden>The Back Alley Library</h1>
+	<p id="sub" class="sub muted" hidden></p>
+	</div>
+	<a id="shelfBtn" class="shelfbtn" href="#shelf" hidden>Your shelf</a>
+	<div class="headmenu">
+		<button id="headMenuBtn" class="gear" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="headMenu" aria-label="Menu: your shelf, light or dark, settings" title="Menu"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>
+		<div id="headMenu" class="headmenu-pop" hidden>
+			<a id="hmShelf" class="hmi-shelf" href="#shelf"><svg viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h4v16H5zM11 4h4v16h-4zM16.5 5.2l3.8-1 3.7 15.5-3.8 1z" transform="translate(-1 0)"/></svg>Your shelf</a>
+			<button id="hmTheme" class="hmi-theme" type="button"></button>
+			<button id="hmGear" class="hmi-gear" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.4 13a7.5 7.5 0 0 0 0-2l2-1.6-2-3.4-2.4 1a7.4 7.4 0 0 0-1.7-1L15 3.5h-4L10.7 6a7.4 7.4 0 0 0-1.7 1l-2.4-1-2 3.4 2 1.6a7.5 7.5 0 0 0 0 2l-2 1.6 2 3.4 2.4-1c.5.4 1.1.7 1.7 1l.3 2.5h4l.3-2.5c.6-.3 1.2-.6 1.7-1l2.4 1 2-3.4zM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z"/></svg>Settings</button>
+		</div>
+	</div>
+	<button id="themeBtn" class="gear" type="button" aria-label="Switch to dark theme" title="Dark theme"></button>
 	<button id="gear" class="gear" type="button" aria-haspopup="dialog" aria-label="Settings: colors, text size, font and page turns" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.4 13a7.5 7.5 0 0 0 0-2l2-1.6-2-3.4-2.4 1a7.4 7.4 0 0 0-1.7-1L15 3.5h-4L10.7 6a7.4 7.4 0 0 0-1.7 1l-2.4-1-2 3.4 2 1.6a7.5 7.5 0 0 0 0 2l-2 1.6 2 3.4 2.4-1c.5.4 1.1.7 1.7 1l.3 2.5h4l.3-2.5c.6-.3 1.2-.6 1.7-1l2.4 1 2-3.4zM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z"/></svg></button>
 	</div>
-	<p id="sub" class="sub muted" hidden></p>
-	<section id="resume" class="resume" hidden>
-		<div class="reshead"><h2>Pick up where you left off</h2><a href="#shelf">Your shelf ›</a></div>
-		<ul id="resumeRow" class="resrow"></ul>
-	</section>
 	<div id="intro" class="intro" hidden>
 		<p>Welcome to the Back Alley Library. All of the books in the collection are DRM free and work anywhere. Consolidating the history of my digital purchases is a big job and I add more to the collection when I have time.</p>
 		<p>Nonfiction titles are organized into broad categories that I call the Lazy Classification System (LCS for short).</p>
@@ -10291,77 +10461,8 @@ function seriesCard(name, vols) {
 // Genre picks. Each fiction pick covers the tag names that mean it (Mystery
 // or Mysteries, Urban Fantasy counts as Fantasy). Nonfiction picks are the
 // Lazy Classification's ten classes (LAZY below). Only picks with books show.
-var INK = "#fbf7ee", GOLD = "#f2c66d", EMBER = "#ef9a52";
-var ART = {
-	classics: ["#6b2f45", '<path d="M18 23 40 11l22 12z" fill="' + INK + '"/><rect x="17" y="24" width="46" height="3" fill="' + INK + '"/>'
-		+ '<g fill="' + INK + '" opacity=".9"><rect x="21" y="29" width="5" height="15"/><rect x="30" y="29" width="5" height="15"/><rect x="45" y="29" width="5" height="15"/><rect x="54" y="29" width="5" height="15"/></g>'
-		+ '<rect x="15" y="45" width="50" height="3" fill="' + INK + '"/><rect x="12" y="49" width="56" height="3" fill="' + INK + '" opacity=".7"/><circle cx="40" cy="19" r="2.2" fill="' + GOLD + '"/>'],
-	westerns: ["#8a6a1f", '<circle cx="58" cy="17" r="8" fill="' + GOLD + '"/><path d="M0 45h9l4-11h17l4 11h46v15H0z" fill="#000" opacity=".22"/>'
-		+ '<g fill="none" stroke="' + INK + '" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M44 52V23"/><path d="M44 39h-7v-8"/><path d="M44 34h7v-7"/></g>'
-		+ '<path d="M0 52h80" stroke="' + INK + '" stroke-width="1.5" opacity=".6"/>'],
-	mysteries: ["#2f4f6f", '<g fill="' + INK + '" opacity=".55"><ellipse cx="11" cy="51" rx="2.4" ry="3.8" transform="rotate(-25 11 51)"/><ellipse cx="17" cy="45" rx="2.4" ry="3.8" transform="rotate(-25 17 45)"/><ellipse cx="18" cy="55" rx="2.4" ry="3.8" transform="rotate(-25 18 55)"/></g>'
-		+ '<circle cx="36" cy="25" r="12" fill="' + INK + '" fill-opacity=".14" stroke="' + INK + '" stroke-width="4"/><path d="M45 34l11 11" stroke="' + INK + '" stroke-width="6" stroke-linecap="round"/>'
-		+ '<path d="M32 22a4 4 0 1 1 5 4c-1 .5-1 1.5-1 3" fill="none" stroke="' + GOLD + '" stroke-width="2.4" stroke-linecap="round"/><circle cx="36" cy="33" r="1.5" fill="' + GOLD + '"/>'],
-	fantasy: ["#5b3f6e", '<circle cx="62" cy="14" r="6" fill="' + GOLD + '"/><circle cx="65" cy="12" r="5.2" fill="#5b3f6e"/><g fill="' + INK + '" opacity=".7"><circle cx="14" cy="12" r="1"/><circle cx="24" cy="7" r="1.2"/><circle cx="52" cy="24" r=".9"/></g>'
-		+ '<g fill="' + INK + '"><rect x="21" y="31" width="9" height="21"/><path d="M20 31l5.5-10 5.5 10z"/><rect x="50" y="31" width="9" height="21"/><path d="M49 31l5.5-10 5.5 10z"/>'
-		+ '<path d="M30 36h3v-3h3v3h3v-3h2v3h3v-3h3v3h3v16H30z"/><rect x="36" y="21" width="8" height="13"/><path d="M35 21l5-11 5 11z"/></g>'
-		+ '<path d="M40 10V4l6 2-6 2" fill="' + EMBER + '" stroke="' + EMBER + '" stroke-width="1"/><path d="M37 52v-6a3 3 0 0 1 6 0v6z" fill="#5b3f6e"/>'],
-	scifi: ["#1f5e5e", '<g fill="' + INK + '" opacity=".7"><circle cx="10" cy="10" r="1"/><circle cx="20" cy="52" r="1"/><circle cx="70" cy="46" r="1.2"/><circle cx="46" cy="8" r=".9"/></g>'
-		+ '<circle cx="59" cy="20" r="8" fill="' + GOLD + '"/><ellipse cx="59" cy="20" rx="14" ry="4" fill="none" stroke="' + INK + '" stroke-width="1.8" transform="rotate(-18 59 20)"/>'
-		+ '<g transform="translate(30 34) rotate(40)"><path d="M-3 11 0 21l3-10z" fill="' + EMBER + '"/><path d="M0-17c7 6 7 20 4 28h-8c-3-8-3-22 4-28z" fill="' + INK + '"/>'
-		+ '<circle cy="-4" r="2.6" fill="#1f5e5e"/><path d="M-4 3l-6 9 6-1zM4 3l6 9-6-1z" fill="' + INK + '"/></g>'],
-	philosophy: ["#35524a", '<ellipse cx="40" cy="36" rx="14" ry="16" fill="' + INK + '" fill-opacity=".9"/><path d="M27 24l3-9 6 6M53 24l-3-9-6 6" fill="' + INK + '"/>'
-		+ '<g fill="#35524a"><circle cx="34" cy="30" r="5"/><circle cx="46" cy="30" r="5"/></g><g fill="' + GOLD + '"><circle cx="34" cy="30" r="2.2"/><circle cx="46" cy="30" r="2.2"/><path d="M38 36h4l-2 4z"/></g>'
-		+ '<path d="M18 53h44" stroke="' + INK + '" stroke-width="3" stroke-linecap="round"/>'],
-	religion: ["#6b2f45", '<circle cx="40" cy="20" r="13" fill="' + GOLD + '" opacity=".22"/><path d="M40 9c4 5 5 9 0 14-5-5-4-9 0-14z" fill="' + EMBER + '"/>'
-		+ '<path d="M40 14c2 3 2 5 0 7-2-2-2-4 0-7z" fill="' + GOLD + '"/><rect x="34" y="25" width="12" height="25" rx="1.5" fill="' + INK + '"/><path d="M26 51h28" stroke="' + INK + '" stroke-width="3" stroke-linecap="round"/>'],
-	science: ["#3d5a3a", '<g fill="none" stroke="' + INK + '" stroke-width="2.2"><ellipse cx="40" cy="30" rx="20" ry="7"/><ellipse cx="40" cy="30" rx="20" ry="7" transform="rotate(60 40 30)"/><ellipse cx="40" cy="30" rx="20" ry="7" transform="rotate(-60 40 30)"/></g>'
-		+ '<circle cx="40" cy="30" r="4" fill="' + GOLD + '"/>'],
-	poetry: ["#5b3f6e", '<path d="M54 8C40 12 30 26 27 44l3 1c4-14 13-26 24-37z" fill="' + INK + '"/><path d="M27 44l-3 8" stroke="' + INK + '" stroke-width="2" stroke-linecap="round"/>'
-		+ '<path d="M34 52c6-4 12 3 20-2" fill="none" stroke="' + GOLD + '" stroke-width="2" stroke-linecap="round"/>'],
-	book: ["#2f4f6f", '<path d="M40 18c-6-5-15-6-22-4v32c7-2 16-1 22 4 6-5 15-6 22-4V14c-7-2-16-1-22 4z" fill="' + INK + '"/>'
-		+ '<path d="M40 18v32" stroke="#2f4f6f" stroke-width="1.5"/><g stroke="#2f4f6f" stroke-width="1" opacity=".5"><path d="M23 22c4-1 9 0 13 2M23 28c4-1 9 0 13 2M44 24c4-2 9-3 13-2M44 30c4-2 9-3 13-2"/></g>'
-		+ '<path d="M53 12v12l3-2 3 2V12" fill="' + EMBER + '"/>'],
-	horror: ["#2b2a33", '<circle cx="58" cy="17" r="10" fill="' + GOLD + '"/><g fill="#2b2a33"><path d="M50 13l3-2 1.5 1.5L56 11l3 2-2 .3-1 1.5-1.5-.8-1.5.8-1-1.5z"/></g>'
-		+ '<g fill="' + INK + '" opacity=".75"><path d="M10 18l4-3 2 1.6 2-1.6 4 3-2.4.2-1 1.8-2.6-1-2.6 1-1-1.8z"/><path d="M22 9l3-2 1.4 1.2L27.8 7l3 2-1.8.2-.8 1.3-1.8-.7-1.8.7-.8-1.3z"/></g>'
-		+ '<path d="M28 52V31a11 11 0 0 1 22 0v21l-3.7-3-3.6 3-3.7-3-3.7 3-3.6-3z" fill="' + INK + '"/>'
-		+ '<g fill="#2b2a33"><ellipse cx="34.5" cy="31" rx="2.2" ry="3.2"/><ellipse cx="43.5" cy="31" rx="2.2" ry="3.2"/><ellipse cx="39" cy="40" rx="2.4" ry="3"/></g>'],
-	ya: ["#7a3b2e", '<path d="M10 46c10 2 16-6 26-4" fill="none" stroke="' + INK + '" stroke-width="1.8" stroke-dasharray="3 3" stroke-linecap="round" opacity=".7"/>'
-		+ '<path d="M30 36L66 14 50 46 43 38z" fill="' + INK + '"/><path d="M43 38l23-24-19 28z" fill="#000" opacity=".18"/><path d="M43 38v8l4-4" fill="' + INK + '"/>'
-		+ '<circle cx="18" cy="16" r="5" fill="' + GOLD + '"/>'],
-	kids: ["#34466a", '<rect y="34" width="80" height="12" fill="' + EMBER + '" opacity=".35"/><path d="M0 48q20-6 40-2t40-1v15H0z" fill="#22301f"/><g fill="' + INK + '" opacity=".7"><circle cx="12" cy="10" r="1"/><circle cx="26" cy="6" r=".9"/><circle cx="70" cy="30" r=".9"/></g>'
-		+ '<circle cx="64" cy="12" r="5" fill="' + GOLD + '"/><circle cx="66.5" cy="10.5" r="4.4" fill="#34466a"/>'
-		+ '<path d="M36 60V40c0-3-4-6-8-7M40 60V40c0-3 5-5 9-6" fill="none" stroke="#2b2218" stroke-width="5" stroke-linecap="round"/>'
-		+ '<g fill="#2f5a3e"><circle cx="24" cy="30" r="11"/><circle cx="54" cy="29" r="11"/><circle cx="39" cy="22" r="13"/></g>'
-		+ '<path d="M28 31h24v12H28z" fill="#b9814f"/><path d="M25 32l15-10 15 10z" fill="#7a3b2e"/><rect x="35" y="34" width="7" height="6" rx="1" fill="' + GOLD + '"/>'
-		+ '<path d="M24 43h32" stroke="#2b2218" stroke-width="2"/><g stroke="' + INK + '" stroke-width="1.4" opacity=".85"><path d="M50 43v17M55 43v17M50 48h5M50 53h5M50 58h5"/></g>'],
-	palette: ["#8a4b5e", '<path d="M40 12c-15 0-26 9-26 19 0 9 8 15 16 13 4-1 4-6 8-6 3 0 3 4 7 4 9 0 17-5 17-13 0-10-10-17-22-17z" fill="' + INK + '"/>'
-		+ '<circle cx="31" cy="37" r="3.6" fill="#8a4b5e"/><circle cx="27" cy="26" r="3.4" fill="#c8322c"/><circle cx="36" cy="19" r="3.4" fill="' + GOLD + '"/>'
-		+ '<circle cx="47" cy="20" r="3.4" fill="#5f9e8f"/><circle cx="54" cy="29" r="3.4" fill="#3b6d8f"/>'
-		+ '<path d="M66 8L50 36" stroke="' + EMBER + '" stroke-width="3" stroke-linecap="round"/><path d="M50 36l-3 6 5-3z" fill="#3b3024"/>'],
-};
-// Comics: a burst and a speech bubble over halftone dots.
-ART.comics = ["#9b3a2f", (function () {
-	var out = '<g fill="' + INK + '" opacity=".16">';
-	for (var y = 6; y < 60; y += 6) for (var x = (y / 6) % 2 ? 3 : 6; x < 80; x += 6) out += '<circle cx="' + x + '" cy="' + y + '" r="' + (1.6 - x / 80).toFixed(2) + '"/>';
-	return out + '</g><path d="M56 8l3 9 8-5-2 9 9 1-7 6 7 6-9 1 2 9-8-5-3 9-3-9-8 5 2-9-9-1 7-6-7-6 9-1-2-9 8 5z" fill="' + GOLD + '"/>'
-		+ '<circle cx="56" cy="30" r="6" fill="' + EMBER + '"/>'
-		+ '<path d="M8 22c0-8 8-13 18-13s18 5 18 13-8 13-18 13c-2 0-4 0-6-.5L11 41l3-9c-4-2.5-6-6-6-10z" fill="' + INK + '"/>'
-		+ '<g stroke="#9b3a2f" stroke-width="2.2" stroke-linecap="round"><path d="M16 18h20M14 23h24M18 28h14"/></g>'
-		+ '<path d="M10 52h60" stroke="' + INK + '" stroke-width="1.5" opacity=".5"/>';
-})()];
-// Literary Fiction: a fountain pen over a page of lines.
-ART.literary = ["#4a3b5e", '<rect x="16" y="10" width="34" height="42" rx="2" fill="' + INK + '"/>'
-	+ '<g stroke="#4a3b5e" stroke-width="1.6" opacity=".55"><path d="M21 18h24M21 24h24M21 30h24M21 36h16"/></g>'
-	+ '<g transform="rotate(35 54 30)"><path d="M51 8h6v30l-3 7-3-7z" fill="' + GOLD + '"/><path d="M54 38v6" stroke="#4a3b5e" stroke-width="1.2"/><rect x="51" y="8" width="6" height="8" fill="' + EMBER + '"/></g>'];
-// Thriller: a lit fuse on a stick of dynamite.
-ART.thriller = ["#7a2f2a", '<rect x="18" y="30" width="40" height="14" rx="3" fill="' + INK + '"/><g fill="#7a2f2a" opacity=".5"><rect x="26" y="30" width="2" height="14"/><rect x="48" y="30" width="2" height="14"/></g>'
-	+ '<path d="M58 34c6-2 7-8 3-12" fill="none" stroke="' + INK + '" stroke-width="2" stroke-linecap="round" stroke-dasharray="3 2"/>'
-	+ '<circle cx="61" cy="20" r="5" fill="' + EMBER + '"/><circle cx="61" cy="20" r="2.4" fill="' + GOLD + '"/>'
-	+ '<g stroke="' + GOLD + '" stroke-width="1.6" stroke-linecap="round"><path d="M61 10v-4M69 14l3-3M70 22h4M53 14l-3-3"/></g>'];
-// Romance: two hearts.
-ART.romance = ["#8a3b55", '<path d="M33 50C17 39 12 31 12 24a9 9 0 0 1 21-5 9 9 0 0 1 21 5c0 7-5 15-21 26z" fill="' + INK + '"/>'
-	+ '<path d="M57 34c-8-5-10-9-10-12a5 5 0 0 1 10-2.5 5 5 0 0 1 10 2.5c0 3-2 7-10 12z" fill="' + GOLD + '"/>'];
+// The drawings are shared with the app (ART_JS).
+var ART = RA.art, svgArt = RA.svg;
 // Comics lead: they cut across the other genres, and every comic is one
 // whether or not it was tagged.
 var COMICS = /\bcomics?\b|graphic novel|\bmanga\b/;
@@ -10408,25 +10509,6 @@ function lazyOf(b) {
 	}
 	return [-1];
 }
-ART.screen = ["#2f4f6f", '<rect x="18" y="12" width="44" height="30" rx="3" fill="' + INK + '"/><rect x="22" y="16" width="36" height="22" fill="#22384f"/>'
-	+ '<path d="M26 22l5 4-5 4" fill="none" stroke="' + GOLD + '" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M34 31h9" stroke="' + GOLD + '" stroke-width="2.2" stroke-linecap="round"/>'
-	+ '<path d="M34 42l-3 7h18l-3-7z" fill="' + INK + '" opacity=".8"/><path d="M26 50h28" stroke="' + INK + '" stroke-width="3" stroke-linecap="round"/>'];
-ART.scales = ["#4a4f63", '<path d="M40 10v38M26 50h28" stroke="' + INK + '" stroke-width="3" stroke-linecap="round"/><path d="M20 18h40" stroke="' + INK + '" stroke-width="2.4" stroke-linecap="round"/>'
-	+ '<circle cx="40" cy="12" r="3" fill="' + GOLD + '"/><g fill="none" stroke="' + INK + '" stroke-width="1.4"><path d="M20 18l-7 15M20 18l7 15M60 18l-7 15M60 18l7 15"/></g>'
-	+ '<path d="M12 33h16a8 8 0 0 1-16 0zM52 33h16a8 8 0 0 1-16 0z" fill="' + GOLD + '"/>'];
-ART.letters = ["#7a3b2e", '<path d="M10 22c0-7 7-11 16-11s16 4 16 11-7 11-16 11c-2 0-3 0-5-.4L13 37l2-7c-3-2-5-5-5-8z" fill="' + INK + '"/>'
-	+ '<path d="M70 34c0-7-7-11-16-11s-16 4-16 11 7 11 16 11c2 0 3 0 5-.4L67 49l-2-7c3-2 5-5 5-8z" fill="' + GOLD + '"/>'
-	+ '<text x="26" y="27" text-anchor="middle" font-family="Georgia,serif" font-size="13" font-weight="700" fill="#7a3b2e">Aa</text>'
-	+ '<text x="54" y="39" text-anchor="middle" font-family="Georgia,serif" font-size="12" font-style="italic" fill="#7a3b2e">ß ñ</text>'];
-ART.gear = ["#2f6b5f", (function () {
-	var out = '<g fill="' + INK + '">';
-	for (var i = 0; i < 8; i++) out += '<rect x="37" y="11" width="6" height="8" rx="1" transform="rotate(' + i * 45 + ' 40 30)"/>';
-	return out + '<circle cx="40" cy="30" r="14"/></g><circle cx="40" cy="30" r="9" fill="#2f6b5f"/>'
-		+ '<path d="M37.5 23h5v4.5H47v5h-4.5V37h-5v-4.5H33v-5h4.5z" fill="' + GOLD + '"/>';
-})()];
-ART.globe = ["#3b5a7a", '<circle cx="40" cy="29" r="17" fill="' + INK + '"/>'
-	+ '<path d="M30 18c3 2 2 5 5 6s3 4 1 6-5 1-6 4 1 5-1 6M45 13c-1 3 1 5 4 5s5 3 4 6-4 3-3 6 4 4 3 7" fill="none" stroke="#3b5a7a" stroke-width="3" stroke-linecap="round" opacity=".55"/>'
-	+ '<ellipse cx="40" cy="29" rx="17" ry="17" fill="none" stroke="' + GOLD + '" stroke-width="2"/><path d="M40 46v4M30 52h20" stroke="' + GOLD + '" stroke-width="3" stroke-linecap="round"/>'];
 var NONFIC = /^non-?fiction$/;
 // Tags only a story has. A book with one stays off the Nonfiction row even
 // if it's tagged Nonfiction too.
@@ -10435,10 +10517,6 @@ function isFact(b) {
 	return b.tags.some(function (t) { return NONFIC.test(fold(t)); }) && !b.tags.some(function (t) { return STORY.test(fold(t)); });
 }
 var pick = null, anyRecs = false;
-function svgArt(key) {
-	var a = ART[key] || ART.book;
-	return '<svg viewBox="0 0 80 60" aria-hidden="true" focusable="false"><rect width="80" height="60" fill="' + a[0] + '"/>' + a[1] + "</svg>";
-}
 function genreButton(g) {
 	var btn = h("button", "genre"), art = h("span", "art");
 	btn.type = "button";
@@ -10525,7 +10603,6 @@ function render() {
 	$("preview").hidden = !pb;
 	$("shelf").hidden = !sh;
 	$("intro").hidden = !!(rb || pb || sh);
-	if (rb || pb || sh) $("resume").hidden = true;
 	onRecord = !!rb;
 	onPreview = !!pb;
 	onShelf = sh;
@@ -10546,7 +10623,7 @@ function render() {
 	});
 	var ul = $("books");
 	ul.textContent = "";
-	renderResume(series == null && !words.length);
+	$("shelfBtn").hidden = $("hmShelf").hidden = !shelf.on;
 	$("up").hidden = series == null;
 	$("recs").hidden = series != null || !anyRecs;
 	if ($("welcome").hidden) $("head").textContent = series != null ? (shown[0] ? shown[0].series : series) : "The Back Alley Library";
@@ -10572,12 +10649,7 @@ function showSub() {
 	var audio = books.some(function (b) { return b.type === "audiobook"; }) && me.audio_left != null
 		? ", " + (me.audio_left === 1 ? "1 audiobook" : me.audio_left + " audiobooks") : "";
 	var left = me.left == null ? "" : " · " + (me.left === 1 ? "1 download" : me.left + " downloads") + audio + " left today";
-	var link = h("a", null, "Your shelf");
-	link.href = "#shelf";
-	var tail = h("span", "subshelf", " · ");
-	tail.append(link);
 	$("sub").textContent = "Signed in as " + me.name + left;
-	$("sub").append(tail);
 	$("sub").hidden = false;
 }
 // The Worker enforces the daily limit; this just says so before the tap
@@ -10779,7 +10851,7 @@ var pager = RR.pager({
 // (the serif, or Atkinson Hyperlegible, made so letters are easy to tell
 // apart, for low vision and dyslexia), line spacing and margins. Changing
 // the text keeps the paragraph a third of the way down the screen in place.
-var DISP_THEMES = { auto: 1, light: 1, sepia: 1, dark: 1 };
+var DISP_THEMES = { auto: 1, light: 1, sepia: 1, dark: 1, dawn: 1, moon: 1 };
 var DISP_FONTS = { serif: "var(--display)", atkinson: '"Atkinson Hyperlegible", var(--sans)' };
 var DISP_LINES = { tight: 1.4, normal: 1.65, loose: 1.95 };
 var DISP_MARGINS = { narrow: "12px", normal: "clamp(18px, 6vw, 56px)", wide: "clamp(28px, 12vw, 104px)" };
@@ -10800,8 +10872,37 @@ function applyTheme() {
 	if (disp.theme === "auto") root.removeAttribute("data-theme"); else root.setAttribute("data-theme", disp.theme);
 	document.querySelector("meta[name=color-scheme]").content = disp.theme === "auto" ? "light dark" : disp.theme === "dark" ? "dark" : "light";
 	document.querySelector("meta[name=theme-color]").content = getComputedStyle(root).getPropertyValue("--bg").trim();
+	paintThemeBtn();
+}
+// The heading's light/dark button, as in the catalog: a sun when the page is dark, a moon when it's
+// light. It picks Rosé Pine Moon or Dawn and keeps it, like a pick in Settings.
+var DARK_MQ = matchMedia("(prefers-color-scheme: dark)");
+var SUN_SVG = '<svg viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>';
+var MOON_SVG = '<svg viewBox="0 0 24 24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>';
+function pageDark() { return disp.theme === "dark" || disp.theme === "moon" || (disp.theme === "auto" && DARK_MQ.matches); }
+function paintThemeBtn() {
+	var b = $("themeBtn"), dark = pageDark();
+	if (!b) return;
+	b.innerHTML = dark ? SUN_SVG : MOON_SVG;
+	b.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
+	b.title = dark ? "Light theme" : "Dark theme";
+	var m = $("hmTheme");
+	if (m) m.innerHTML = (dark ? SUN_SVG : MOON_SVG) + (dark ? "Light theme" : "Dark theme");
 }
 applyTheme();
+$("themeBtn").addEventListener("click", function () { setDisp("theme", pageDark() ? "dawn" : "moon"); paintDisp(); });
+// The phone's one menu for the heading's three buttons.
+function headMenu(open) {
+	$("headMenu").hidden = !open;
+	$("headMenuBtn").setAttribute("aria-expanded", String(open));
+	if (open) { var first = $("headMenu").querySelector("a:not([hidden]), button"); if (first) first.focus(); }
+}
+$("headMenuBtn").addEventListener("click", function () { headMenu($("headMenu").hidden); });
+$("hmShelf").addEventListener("click", function () { headMenu(false); });
+$("hmTheme").addEventListener("click", function () { setDisp("theme", pageDark() ? "dawn" : "moon"); paintDisp(); });
+$("hmGear").addEventListener("click", function () { headMenu(false); openDisp(); });
+document.addEventListener("click", function (e) { if (!$("headMenu").hidden && !e.target.closest(".headmenu")) headMenu(false); });
+document.addEventListener("keydown", function (e) { if (e.key === "Escape" && !$("headMenu").hidden) { headMenu(false); $("headMenuBtn").focus(); } });
 // The paragraph (or page) a third of the way down, so a change to the text can keep it there.
 function placeOnScreen() {
 	var box = document.querySelector("#pvBody .pvtext");
@@ -11156,21 +11257,6 @@ function doneWith(b) {
 		});
 	});
 	sendPlaces();
-}
-// The front page's row: the books in progress, each straight to its book.
-function renderResume(show) {
-	var reads = show && $("welcome").hidden ? shelfReads().slice(0, 10) : [], ul = $("resumeRow");
-	$("resume").hidden = !reads.length;
-	$("resume").querySelector("a").hidden = !shelf.on;
-	ul.textContent = "";
-	reads.forEach(function (r) {
-		var b = r.b, li = h("li"), a = h("a");
-		a.href = "#preview=" + b.id;
-		a.setAttribute("aria-label", (r.p.kind === "listen" ? "Keep listening to " : "Keep reading ") + b.title + ", " + progressText(r));
-		a.append(fillCover(h("div", "cover"), b.parent || b), progressBar(r.p.pct), h("span", "ct", b.title));
-		li.append(a);
-		ul.append(li);
-	});
 }
 
 function openShelf() { return location.hash === "#shelf"; }
@@ -12304,7 +12390,6 @@ function device() {
 function welcome(on) {
 	$("welcome").hidden = !on;
 	$("lib").hidden = on;
-	if (on) $("resume").hidden = true;
 	if (!on) { render(); return; }
 	var mine = device();
 	$("head").textContent = "Welcome to The Back Alley Library" + (me.name ? ", " + me.name + "." : ".");
@@ -13090,22 +13175,30 @@ const PAGE = String.raw`<!doctype html>
 	.rarrow svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 	.rarrow:disabled { opacity: .35; cursor: default; }
 	.shelfcard { appearance: none; font: inherit; cursor: pointer; flex: 0 0 136px; display: flex; flex-direction: column; gap: 4px; padding: 0; border: 0; background: none; text-align: left; color: var(--fg); }
-	.shelfcard .sc { position: relative; display: block; height: 88px; border-radius: 9px; overflow: hidden; }
-	.shelfcard .sc::before { content: ""; position: absolute; inset: 7px; border: 1px solid rgba(255,255,255,.45); border-radius: 6px; }
+	.shelfcard .sc { position: relative; display: block; aspect-ratio: 4 / 3; border-radius: 9px; overflow: hidden; }
+	.shelfcard .sc::before { content: ""; position: absolute; inset: 7px; border: 1px solid rgba(255,255,255,.45); border-radius: 6px; z-index: 1; }
+	.shelfcard .sc.drawn { box-shadow: 0 1px 4px rgba(0,0,0,.22); }
+	.shelfcard .sc.drawn::before { inset: 6px; border-color: rgba(255,255,255,.3); border-radius: 5px; }
+	.shelfcard .sc svg { display: block; width: 100%; height: 100%; transition: transform .25s; }
+	.shelfcard:hover .sc svg, .shelfcard:focus-visible .sc svg { transform: scale(1.06); }
+	@media (prefers-reduced-motion: reduce) { .shelfcard .sc svg { transition: none; } }
 	.shelfcard .sl { position: absolute; right: 10px; bottom: -2px; font: italic 600 44px/1.1 var(--display); color: rgba(255,255,255,.55); }
 	.shelfcard[aria-pressed="true"] .sc { outline: 3px solid var(--accent); outline-offset: 2px; }
 	.shelfcard .sn { font: 600 15px/1.2 var(--display); }
 	.shelfcard .sk { font-size: 12px; color: var(--muted); }
 	.libsubs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
-	.libsubs.lcs { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+	.libsubs.lcs { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
 	.subchip { appearance: none; font: inherit; cursor: pointer; min-height: 36px; padding: 0 14px; border-radius: 999px; font-size: 14px; border: 1px solid var(--line); background: var(--card); color: var(--fg); }
 	.subchip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-	.lcscard { appearance: none; font: inherit; cursor: pointer; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-height: 88px; padding: 12px; border-radius: 12px; text-align: left; color: var(--fg);
+	.lcscard { appearance: none; font: inherit; cursor: pointer; display: grid; grid-template-columns: 64px 1fr; grid-template-rows: auto auto 1fr; column-gap: 10px; row-gap: 2px; align-items: start; min-height: 88px; padding: 12px; border-radius: 12px; text-align: left; color: var(--fg);
 		border: 1px solid color-mix(in srgb, var(--tint) 35%, var(--line)); background: color-mix(in srgb, var(--tint) 13%, var(--card)); }
 	.lcscard[aria-pressed="true"] { border: 2px solid var(--tint); padding: 11px; background: color-mix(in srgb, var(--tint) 26%, var(--card)); box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--accent); }
-	.lcscard .ln { font: 600 28px/1 var(--display); color: var(--tint); }
+	.lcscard .la { grid-row: 1 / 4; width: 64px; aspect-ratio: 4 / 3; border-radius: 6px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,.2); }
+	.lcscard .la svg { display: block; width: 100%; height: 100%; }
+	.lcscard .ln { font: 600 22px/1 var(--display); color: var(--tint); }
 	.lcscard .lt { font-weight: 700; font-size: 14px; line-height: 1.25; }
 	.lcscard .lk { font-size: 12px; color: var(--muted); }
+	@media (max-width: 480px) { .libsubs.lcs { grid-template-columns: repeat(2, minmax(0, 1fr)); } .lcscard { grid-template-columns: 48px 1fr; column-gap: 8px; } .lcscard .la { width: 48px; } .lcscard .ln { font-size: 20px; } }
 	.libentries .acts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 	#libMore { margin: 16px auto 0; display: block; }
 	.liblook { align-self: flex-start; font-size: 14px; }
@@ -20555,9 +20648,11 @@ function renderLibBrowse() {
 		var b = h("button", "shelfcard"), sc = h("span", "sc");
 		b.type = "button";
 		b.setAttribute("aria-pressed", String(m === cur));
-		sc.style.background = SHELF_TINTS[i % SHELF_TINTS.length];
 		sc.setAttribute("aria-hidden", "true");
-		sc.append(h("span", "sl", m.name.charAt(0)));
+		// A drawn card where the shelf has one (RA, shared with the family library), else its letter.
+		var drawn = RA.shelf(m.name);
+		if (drawn) { sc.classList.add("drawn"); sc.innerHTML = RA.svg(drawn); }
+		else { sc.style.background = SHELF_TINTS[i % SHELF_TINTS.length]; sc.append(h("span", "sl", m.name.charAt(0))); }
 		b.append(sc, h("span", "sn", m.name), h("span", "sk", m.n.toLocaleString() + " on the shelf"));
 		b.onclick = function () { lib.shelf = m === cur ? null : m.name; lib.sub = null; renderLibBrowse(); };
 		river.append(b);
@@ -20572,7 +20667,10 @@ function renderLibBrowse() {
 		if (cur.name === "Nonfiction" && /^\d00 /.test(x.name)) {
 			b = h("button", "lcscard");
 			b.style.setProperty("--tint", LCS_COLORS[+x.name.charAt(0)]);
-			b.append(h("span", "ln", x.name.slice(0, 3)), h("span", "lt", x.name.slice(4)), h("span", "lk", x.n.toLocaleString()));
+			var la = h("span", "la");
+			la.setAttribute("aria-hidden", "true");
+			la.innerHTML = RA.svg(RA.lcs[+x.name.charAt(0)]);
+			b.append(la, h("span", "ln", x.name.slice(0, 3)), h("span", "lt", x.name.slice(4)), h("span", "lk", x.n.toLocaleString()));
 		} else b = h("button", "subchip", x.name);
 		b.type = "button";
 		b.setAttribute("aria-pressed", String(on));
