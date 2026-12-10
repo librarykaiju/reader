@@ -7962,7 +7962,7 @@ function page() {
 		"frame-ancestors 'none'",
 	].join("; ");
 	const html = PAGE.replaceAll("__NONCE__", nonce).replaceAll("__ICON__", ICON_URI).replaceAll("__WORDMARK__", WORDMARK_SVG)
-		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS);
+		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS).replace("__PLAYER_CSS__", () => PLAYER_CSS);
 	return new Response(html, {
 		headers: {
 			"Content-Type": "text/html; charset=utf-8",
@@ -8428,15 +8428,169 @@ const PLAYER_JS = String.raw`var RP = (function () {
 		return v;
 	}
 
+	// The player bar, the same in both: the book (or episode) playing, pinned
+	// to the bottom once its player page is left. A slider across the chapter
+	// playing (the whole book or episode with no chapters), which moves on a
+	// drag and not a tap, so a tap meant for the buttons under it doesn't
+	// skip; under it the cover, the title and time (a tap opens the player
+	// page), back 15, play, forward 30, speed and ×. The page wires the
+	// buttons to its player. o.ids: a prefix for the elements' ids ("p" gives
+	// pPlay, pSeek, ...). o.seek: the page's class for sliders.
+	function barView(o) {
+		var v = { drag: null, grab: null };
+		var el = function (tag, cls, name, html) {
+			var e = document.createElement(tag);
+			if (cls) e.className = cls;
+			if (name && o.ids) e.id = o.ids + name;
+			if (html != null) e.innerHTML = html;
+			return e;
+		};
+		var button = function (cls, name, html, label) {
+			var b = el("button", cls, name, html);
+			b.type = "button";
+			if (label) b.setAttribute("aria-label", label);
+			return b;
+		};
+		v.root = el("div", "rbar", "bar");
+		v.root.hidden = true;
+		v.seek = el("input", (o.seek ? o.seek + " " : "") + "rbseek", "Seek");
+		v.seek.type = "range";
+		v.seek.min = 0;
+		v.seek.max = 1000;
+		v.seek.step = 1;
+		v.seek.value = 0;
+		var row = el("div", "rbrow");
+		v.title = button("rbtitle", "Title", "");
+		v.cover = el("span", "rbcov", "Cov");
+		v.cover.hidden = true;
+		var text = el("span", "rbtext");
+		v.name = el("span", "rbname", "Name");
+		v.time = el("span", "rbtime", "Time");
+		text.append(v.name, v.time);
+		v.title.append(v.cover, text);
+		v.back = button("rbskip", "Back", "&#8634;15", "Back 15 seconds");
+		v.play = button("rbplay", "Play", ICONS.play, "Play");
+		v.fwd = button("rbskip", "Fwd", "30&#8635;", "Forward 30 seconds");
+		v.rate = button("rbrate", "Rate", "1&times;", "Playback speed");
+		v.close = button("rbclose", "Close", "&times;", "Stop and close the player");
+		row.append(v.title, v.back, v.play, v.fwd, v.rate, v.close);
+		v.root.append(v.seek, row);
+
+		// The cover: a node the page made, or none (it's left out).
+		v.setCover = function (node) {
+			v.cover.textContent = "";
+			if (node) v.cover.append(node);
+			v.cover.hidden = !node;
+		};
+		var fill = function () { v.seek.style.setProperty("--p", v.seek.value / 10 + "%"); };
+		var timeText = function (into, len, label, before) {
+			return (before ? before + " · " : "") + clock(Math.max(0, into)) + (len ? " / " + clock(len) : "") + (label ? " · " + label : "");
+		};
+		// span(): what the slider runs across, {start, end, label}, in the
+		// book's (or episode's) seconds. go(t): go to t.
+		v.wireSeek = function (span, go) {
+			var down = function (x) { v.grab = { x: x, v: v.seek.value, moved: false }; };
+			var move = function (x) { if (v.grab && Math.abs(x - v.grab.x) > 8) v.grab.moved = true; };
+			v.seek.addEventListener("pointerdown", function (e) { down(e.clientX); });
+			v.seek.addEventListener("pointermove", function (e) { move(e.clientX); });
+			// Safari can stop sending pointer moves once the slider takes the touch.
+			v.seek.addEventListener("touchmove", function (e) { if (e.touches[0]) move(e.touches[0].clientX); }, { passive: true });
+			// A change can come a moment after the finger lifts, so a tap is
+			// held a little before it's forgotten; a drag is cleared by its own
+			// change. Keyboard changes have no pointer down, so they go through.
+			var letGo = function () {
+				var g = v.grab;
+				setTimeout(function () {
+					if (v.grab !== g || !g) return;
+					if (!g.moved) { v.seek.value = g.v; fill(); }
+					v.grab = null;
+					v.drag = null;
+				}, 400);
+			};
+			v.seek.addEventListener("pointerup", letGo);
+			v.seek.addEventListener("pointercancel", letGo);
+			var tapped = function () {
+				if (!v.grab || v.grab.moved) return false;
+				v.seek.value = v.grab.v;
+				fill();
+				return true;
+			};
+			v.seek.addEventListener("input", function () {
+				if (tapped()) return;
+				if (!v.drag) v.drag = span();
+				if (!v.drag) return;
+				fill();
+				var len = v.drag.end - v.drag.start;
+				if (len) v.time.textContent = timeText(v.seek.value / 1000 * len, len, v.drag.label);
+			});
+			v.seek.addEventListener("change", function () {
+				var d = v.drag;
+				v.drag = null;
+				if (tapped()) return;
+				v.grab = null;
+				if (d) go(d.start + v.seek.value / 1000 * (d.end - d.start));
+			});
+		};
+
+		// p.title; p.t: the place; p.span: {start, end, label} from the
+		// page, what the slider runs across; p.before: a line before the time
+		// (an episode's show); p.playing; p.rate; p.what: "book" or "episode".
+		v.paint = function (p) {
+			var sp = p.span, len = Math.max(0, sp.end - sp.start), into = p.t - sp.start;
+			if (v.name.textContent !== p.title) v.name.textContent = p.title;
+			if (!v.drag) {
+				v.time.textContent = timeText(into, len, sp.label, sp.label ? "" : p.before);
+				v.seek.value = len ? Math.round(Math.min(1, Math.max(0, into / len)) * 1000) : 0;
+				fill();
+			}
+			v.seek.setAttribute("aria-label", sp.label ? "Place in the chapter" : "Place in the " + (p.what || "book"));
+			v.seek.setAttribute("aria-valuetext", clock(Math.max(0, into)) + " of " + clock(len));
+			v.play.innerHTML = p.playing ? ICONS.pause : ICONS.play;
+			v.play.setAttribute("aria-label", p.playing ? "Pause" : "Play");
+			v.rate.textContent = (p.rate || 1) + "×";
+		};
+		return v;
+	}
+
 	return {
 		SPEEDS: SPEEDS, speedOf: speedOf, nextSpeed: nextSpeed, rewindFor: rewindFor, timeline: timeline, clock: clock,
-		hours: hours, ICONS: ICONS, playerView: playerView,
+		hours: hours, ICONS: ICONS, playerView: playerView, barView: barView,
 		voice: voice, voiceInit: voiceInit, voiceCtx: voiceCtx, voiceRoute: voiceRoute, voiceWire: voiceWire,
 		voiceUnwire: voiceUnwire, voiceNext: voiceNext, voicePaint: voicePaint,
 		sleepTimer: sleepTimer, sleepOptions: sleepOptions, sleepPicker: sleepPicker,
 		artwork: artwork, position: position,
 	};
 })();`;
+
+// The player bar's look, the same in both pages (the __PLAYER_CSS__ line in
+// each page's style). Colors come from the page's theme.
+const PLAYER_CSS = String.raw`
+	.rbar { position: fixed; left: 0; right: 0; bottom: var(--lost, 0px); z-index: 15; background: var(--card); border-top: 1px solid var(--line);
+		padding: 2px 12px calc(6px + env(safe-area-inset-bottom)); box-shadow: 0 -4px 16px rgba(0,0,0,.08); font-family: var(--sans); }
+	.rbar[hidden] { display: none; }
+	/* The gap under the slider (its margin), so a tap meant for play doesn't land on it.
+	   touch-action: none keeps a sideways drag on the slider from being taken as a scroll. */
+	.rbar .rbseek { display: block; width: 100%; max-width: 1076px; margin: 4px auto 14px; touch-action: none; }
+	.rbrow { display: flex; align-items: center; gap: 2px; max-width: 1076px; margin: 0 auto; }
+	.rbar .rbtitle { flex: 1; min-width: 0; min-height: 0; display: flex; align-items: center; gap: 10px; text-align: left; padding: 4px; border-radius: 6px; color: var(--fg); font-variant-numeric: normal; }
+	.rbcov { flex: none; width: 42px; }
+	.rbcov[hidden] { display: none; }
+	.rbcov .cover { aspect-ratio: 1; margin: 0; border-radius: 4px; }
+	.rbcov .gencover > * { display: none; }
+	.rbtext { min-width: 0; display: flex; flex-direction: column; }
+	.rbname, .rbtime { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+	.rbname { font-weight: 600; font-size: 14px; }
+	.rbtime { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+	.rbar button { appearance: none; flex: none; min-width: 42px; min-height: 44px; padding: 0 4px; border: 0; border-radius: 10px; background: none; color: var(--accent); font: inherit; font-size: 15px; font-variant-numeric: tabular-nums; cursor: pointer; }
+	.rbar .rbplay { width: 46px; height: 46px; min-width: 0; min-height: 0; padding: 0; border-radius: 50%; background: var(--accent); color: var(--on-accent); display: grid; place-items: center; }
+	.rbar .rbplay svg { width: 20px; height: 20px; fill: currentColor; }
+	.rbar .rbrate { font-size: 14px; }
+	.rbar .rbclose { min-width: 36px; font-size: 20px; color: var(--muted); }
+	.rbar button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+	/* A narrow phone keeps the buttons and the title, not the cover. */
+	@media (max-width: 420px) { .rbar .rbrate, .rbar .rbclose { padding-inline: 2px; min-width: 32px; } }
+	@media (max-width: 380px) { .rbcov { display: none; } }
+`;
 
 // The family page: a separate small page, so none of the app's code or data
 // reaches family. It signs in from the invite link, then shows the books as
@@ -8467,7 +8621,7 @@ function familyPage(env) {
 	].join("; ");
 	const siteKey = turnstileOn(env) ? env.TURNSTILE_SITE_KEY.replace(/[^\w-]/g, "") : "";
 	const html = FAMILY_PAGE.replaceAll("__NONCE__", nonce).replaceAll("__ICON__", FAMILY_ICON_URI).replaceAll("__TURNSTILE__", siteKey)
-		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS);
+		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS).replace("__PLAYER_CSS__", () => PLAYER_CSS);
 	return new Response(html, {
 		headers: {
 			"Content-Type": "text/html; charset=utf-8",
@@ -8758,26 +8912,8 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	.chapdlghd h2 { font: 600 13px/1.3 var(--sans); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0; }
 	.chapdlghd .x { appearance: none; min-width: 40px; min-height: 40px; border: 0; background: none; color: var(--accent); font-size: 24px; cursor: pointer; }
 	.chapdlg .chapters { flex: 1 1 auto; min-height: 0; max-height: none; background: var(--bg); }
-	/* The player bar: the book playing, pinned to the bottom while the library is browsed. */
-	.lbar { position: fixed; left: 0; right: 0; bottom: var(--lost, 0px); z-index: 15; background: var(--card); border-top: 1px solid var(--line);
-		padding: 8px 12px calc(8px + env(safe-area-inset-bottom)); box-shadow: 0 -4px 18px rgba(0,0,0,.08); font-family: var(--sans); }
-	.lbar[hidden] { display: none; }
-	.lbprog { position: absolute; left: 0; right: 0; top: -1px; height: 3px; }
-	.lbprog span { display: block; height: 100%; width: 0; background: var(--accent); }
-	.lbrow { display: flex; align-items: center; gap: 4px; max-width: 760px; margin: 0 auto; }
-	.lbtitle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; color: inherit; text-decoration: none; }
-	.lbcov { flex: none; width: 44px; }
-	.lbcov .cover { aspect-ratio: 1; margin: 0; border-radius: 4px; }
-	.lbcov .gencover > * { display: none; }
-	.lbtext { min-width: 0; display: flex; flex-direction: column; }
-	#lbName { font-weight: 600; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-	#lbTime { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-	.lbar button { appearance: none; flex: none; min-width: 44px; min-height: 44px; padding: 0 4px; border: 0; background: none; color: var(--accent); font: inherit; font-size: 15px; font-variant-numeric: tabular-nums; cursor: pointer; }
-	.lbar .pplay { width: 46px; height: 46px; min-width: 0; padding: 0; border-radius: 50%; background: var(--accent); color: var(--on-accent); display: grid; place-items: center; }
-	.lbar .pplay svg { width: 20px; height: 20px; fill: currentColor; }
-	.lbar button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-	body.has-lbar { padding-bottom: calc(72px + env(safe-area-inset-bottom) + var(--lost, 0px)); }
-	#lbClose { min-width: 36px; font-size: 20px; }
+	/* The player bar is the shared one (PLAYER_CSS); it's taller with its slider, so the page leaves room. */
+	body.has-lbar { padding-bottom: calc(112px + env(safe-area-inset-bottom) + var(--lost, 0px)); }
 	/* The shelf: Pick up where you left off, and reading lists. */
 	.resume { margin: 0 0 22px; }
 	.reshead { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
@@ -8863,9 +8999,9 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	.fbar button { appearance: none; min-width: 44px; min-height: 44px; border: 0; border-radius: 999px; background: none; color: var(--accent); font: 600 15px var(--sans); font-variant-numeric: tabular-nums; cursor: pointer; padding: 0 12px; }
 	.fbar svg { width: 20px; height: 20px; fill: currentColor; display: block; margin: auto; }
 	.fbar .pplay { background: var(--accent); color: var(--on-accent); width: 46px; padding: 0; }
-	body.has-lbar .fbar { bottom: calc(86px + env(safe-area-inset-bottom) + var(--lost, 0px)); }
+	body.has-lbar .fbar { bottom: calc(110px + env(safe-area-inset-bottom) + var(--lost, 0px)); }
 	body.has-tts .lookbar { bottom: calc(80px + env(safe-area-inset-bottom) + var(--lost, 0px)); }
-	body.has-tts.has-lbar .lookbar { bottom: calc(152px + env(safe-area-inset-bottom) + var(--lost, 0px)); }
+	body.has-tts.has-lbar .lookbar { bottom: calc(176px + env(safe-area-inset-bottom) + var(--lost, 0px)); }
 	body.has-tts { padding-bottom: calc(80px + env(safe-area-inset-bottom)); }
 	.speaking { background: var(--sel); box-shadow: 0 0 0 6px var(--sel); border-radius: 2px; }
 	.lookdlg { font-family: var(--sans); }
@@ -8910,7 +9046,6 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 		#carPrev { grid-column: 1; }
 		#carNext { grid-column: 2; }
 	}
-	@media (max-width: 380px) { #lbBack, #lbFwd { display: none; } }
 	@media (max-width: 600px) {
 		.lplay { grid-template-columns: minmax(0, 1fr); gap: 18px; padding: 18px 14px; }
 		.lpcov { width: 78%; max-width: 320px; margin: 0 auto; }
@@ -8935,6 +9070,7 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 		.appeal dd { margin-bottom: 10px; }
 		.appeal dd:last-child { margin-bottom: 0; }
 	}
+__PLAYER_CSS__
 </style>
 </head>
 <body>
@@ -9123,19 +9259,17 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 		<button id="carNext" type="button" aria-label="Next chapter"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.8 5H18v14h-2.2zM5 5v14l9.5-7z"/></svg></button>
 	</div>
 </div>
-<div id="lbar" class="lbar" hidden>
-	<div class="lbprog"><span id="lbProg"></span></div>
-	<div class="lbrow">
-		<a id="lbTitle" class="lbtitle" href="#"><span id="lbCov" class="lbcov"></span><span class="lbtext"><span id="lbName"></span><span id="lbTime"></span></span></a>
-		<button id="lbBack" type="button" aria-label="Back 15 seconds">&#8634;15</button>
-		<button id="lbPlay" class="pplay" type="button" aria-label="Play"></button>
-		<button id="lbFwd" type="button" aria-label="Forward 30 seconds">30&#8635;</button>
-		<button id="lbClose" type="button" aria-label="Stop and close the player">&times;</button>
-	</div>
-</div>
+<div id="lbMount"></div>
 <script nonce="__NONCE__">
 __PLAYER__
 var $ = function (id) { return document.getElementById(id); };
+// The player bar (RP.barView, the same as the app's): lbPlay, lbSeek, ...
+var lbView = (function () {
+	var v = RP.barView({ ids: "lb", seek: "pseek" });
+	v.root.id = "lbar";
+	$("lbMount").replaceWith(v.root);
+	return v;
+})();
 // A panel's text box above the keyboard. An iPhone's keyboard covers the
 // bottom of the screen without making the page any shorter, so a panel
 // centred on the screen (a bookmark's note) ends up under it. While the
@@ -11049,13 +11183,15 @@ function previewAudio(sess, b, d) {
 	var chap = wire(v.chap, function () { pick(); });
 	v.wireSeek(function () { return chapterAt(now()); }, function (t) { seek(t, !audio.paused); });
 
-	var rateBtn = wire(v.rate, function () {
+	var nextRate = function () {
 		rate = RP.nextSpeed(rate);
 		audio.defaultPlaybackRate = audio.playbackRate = rate;
 		store("listenRate", String(rate));
 		rateBtn.textContent = rate + "×";
 		position(now());
-	});
+		if (nowPlaying === eng) paintBar();
+	};
+	var rateBtn = wire(v.rate, nextRate);
 	rateBtn.textContent = rate + "×";
 	var sleepBtn = v.sleep;
 	var voiceBtn = wire(v.voice, function () { RP.voiceNext(audio); paintVoice(); });
@@ -11330,6 +11466,9 @@ function previewAudio(sess, b, d) {
 	eng.paused = function () { return audio.paused || !!soft; };
 	eng.toggle = function () { if (soft) softEnd(true); else if (audio.paused) audio.play().catch(function () {}); else audio.pause(); };
 	eng.skip = skip;
+	eng.seek = function (t) { seek(t, !audio.paused); };
+	eng.rate = function () { return rate; };
+	eng.nextRate = nextRate;
 	eng.label = function (t) { return tl.title(chapterAt(t).i); };
 	eng.chapter = chapterAt;
 	eng.step = step;
@@ -11346,28 +11485,26 @@ function paintBar() {
 	$("lbar").hidden = !on;
 	document.body.classList.toggle("has-lbar", on);
 	if (!on) return;
-	var t = e.now(), label = e.label(t);
 	if ($("lbar").dataset.id !== String(e.id)) {
 		$("lbar").dataset.id = String(e.id);
-		$("lbTitle").href = "#preview=" + e.id;
-		$("lbName").textContent = e.b.title;
-		$("lbCov").textContent = "";
-		$("lbCov").append(fillCover(h("div", "cover"), e.b));
+		lbView.setCover(fillCover(h("div", "cover"), e.b));
 	}
-	// Like the player page: the time and the strip are for the chapter playing
+	// Like the player page: the slider and time are for the chapter playing
 	// (the whole book when it has no chapters).
-	var ch = e.chapter(t), len = Math.max(0, ch.end - ch.start), into = Math.max(0, t - ch.start);
-	$("lbTime").textContent = clock(into) + " / " + clock(len) + (label ? " · " + label : "");
-	$("lbProg").style.width = (len ? Math.min(100, into / len * 100) : 0) + "%";
-	var paused = e.paused();
-	$("lbPlay").innerHTML = paused ? SVG_PLAY : SVG_PAUSE;
-	$("lbPlay").setAttribute("aria-label", paused ? "Play" : "Pause");
+	var t = e.now();
+	lbView.paint({ title: e.b.title, t: t, span: barSpan(e, t), playing: !e.paused(), rate: e.rate() });
 }
-$("lbPlay").addEventListener("click", function () { if (nowPlaying) nowPlaying.toggle(); });
-$("lbBack").addEventListener("click", function () { if (nowPlaying) nowPlaying.skip(-15); });
-$("lbFwd").addEventListener("click", function () { if (nowPlaying) nowPlaying.skip(30); });
-$("lbClose").addEventListener("click", function () { if (nowPlaying) nowPlaying.teardown(); });
-$("lbTitle").addEventListener("click", function () { viaRecord = false; });
+function barSpan(e, t) {
+	var ch = e.chapter(t);
+	return { start: ch.start, end: ch.end, label: e.chapters() > 1 ? e.label(t) : "" };
+}
+lbView.play.addEventListener("click", function () { if (nowPlaying) nowPlaying.toggle(); });
+lbView.back.addEventListener("click", function () { if (nowPlaying) nowPlaying.skip(-15); });
+lbView.fwd.addEventListener("click", function () { if (nowPlaying) nowPlaying.skip(30); });
+lbView.rate.addEventListener("click", function () { if (nowPlaying) nowPlaying.nextRate(); });
+lbView.close.addEventListener("click", function () { if (nowPlaying) nowPlaying.teardown(); });
+lbView.title.addEventListener("click", function () { if (!nowPlaying) return; viaRecord = false; location.hash = "#preview=" + nowPlaying.id; });
+lbView.wireSeek(function () { return nowPlaying ? barSpan(nowPlaying, nowPlaying.now()) : null; }, function (t) { if (nowPlaying) nowPlaying.seek(t); });
 // iOS 26 can lay a home-screen app out taller than the screen, leaving the
 // bottom of the page (and the bar) below the edge. Upright, the page should
 // never be taller than the screen; whatever it's over by is lifted back into
@@ -12711,19 +12848,7 @@ const PAGE = String.raw`<!doctype html>
 	.btn.on { border-color: var(--accent); color: var(--accent); }
 	body.has-pbar { padding-bottom: calc(120px + env(safe-area-inset-bottom) + var(--lost, 0px)); }
 	body.has-pbar .toast { bottom: calc(134px + env(safe-area-inset-bottom) + var(--lost, 0px)); }
-	.pbar { position: fixed; left: 0; right: 0; bottom: var(--lost, 0px); z-index: 15; background: var(--card); border-top: 1px solid var(--line);
-		padding: 4px 12px calc(6px + env(safe-area-inset-bottom)); box-shadow: 0 -4px 16px rgba(0,0,0,.08); }
-	.pbar input[type=range] { display: block; width: 100%; max-width: 1076px; margin: 4px auto 20px; accent-color: var(--accent); }
-	/* The gap between the slider and the buttons (the margin above), so a tap meant for play doesn't land on the slider.
-	   touch-action: none keeps a sideways drag on the slider from being taken as a scroll. */
-	.pbar .seek { touch-action: none; }
-	.prow { display: flex; align-items: center; gap: 2px; max-width: 1076px; margin: 0 auto; }
-	.ptitle { flex: 1; min-width: 0; display: grid; text-align: left; background: none; border: 0; padding: 4px; cursor: pointer; }
-	.ptitle span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-	#pName { font-weight: 600; font-size: 14px; }
-	.ptime { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-	.prow .btn { min-width: 40px; padding-inline: 6px; font-variant-numeric: tabular-nums; }
-	#pPlay { flex: none; width: 46px; height: 46px; min-width: 0; min-height: 0; padding: 0; border-radius: 50%; }
+	/* The player bar is the shared one (PLAYER_CSS). */
 	/* The bar's and the player page's sliders: drawn here, so the thumb is a round dot in every browser and theme. */
 	.seek { -webkit-appearance: none; appearance: none; height: 22px; background: none; cursor: pointer; --p: 0%; --ring: var(--card); }
 	.seek::-webkit-slider-runnable-track { height: 6px; border-radius: 3px; background: linear-gradient(to right, var(--accent) var(--p), var(--line) var(--p)); }
@@ -12732,7 +12857,7 @@ const PAGE = String.raw`<!doctype html>
 	.seek::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 18px; height: 18px; margin-top: -6px; border-radius: 50%; background: var(--accent); border: 3px solid var(--ring); box-shadow: 0 0 0 1px var(--accent); }
 	.seek::-moz-range-thumb { width: 12px; height: 12px; border-radius: 50%; background: var(--accent); border: 3px solid var(--ring); box-shadow: 0 0 0 1px var(--accent); }
 	#lpSeek { --ring: var(--bg); }
-	@media (max-width: 420px) { #pRate, #pClose { padding-inline: 2px; min-width: 32px; } .tabs a { font-size: 14px; } }
+	@media (max-width: 420px) { .tabs a { font-size: 14px; } }
 	/* The bookmark button in a book's top bar: filled once one is set. */
 	#markBtn { padding-inline: 10px; display: flex; align-items: center; }
 	#markBtn svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; }
@@ -12793,6 +12918,7 @@ const PAGE = String.raw`<!doctype html>
 	.dlt { color: inherit; text-decoration: none; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.dlsub { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	#dlClear { margin-top: 16px; color: var(--bad); }
+__PLAYER_CSS__
 </style>
 </head>
 <body>
@@ -13264,18 +13390,8 @@ const PAGE = String.raw`<!doctype html>
 	</section>
 </section>
 </main>
-<div id="pbar" class="pbar" hidden>
-	<input id="pSeek" class="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Position in episode">
-	<div class="prow">
-		<button id="pTitle" class="ptitle" type="button"><span id="pName"></span><span id="pTime" class="ptime"></span></button>
-		<button id="pBack" class="btn ghost" type="button" aria-label="Back 15 seconds">&#8634;15</button>
-		<button id="pPlay" class="btn primary" type="button" aria-label="Play">&#9654;</button>
-		<button id="pFwd" class="btn ghost" type="button" aria-label="Forward 30 seconds">30&#8635;</button>
-		<button id="pRate" class="btn ghost small" type="button" aria-label="Playback speed">1&times;</button>
-		<button id="pClose" class="btn ghost" type="button" aria-label="Close player">&times;</button>
-	</div>
-	<audio id="pAudio" preload="metadata"></audio>
-</div>
+<div id="pMount"></div>
+<audio id="pAudio" preload="metadata"></audio>
 <div id="hlBar" class="hlbar" hidden>
 	<button id="hlAdd" class="btn primary" type="button">Highlight</button>
 	<button id="hlNote" class="btn" type="button">Add note</button>
@@ -13416,6 +13532,13 @@ var lpView = (function () {
 			b("button", "lpLogBtn", "Player log")],
 	});
 	$("lpMount").replaceWith(v.root);
+	return v;
+})();
+// The player bar (RP.barView, the same as the family library's): pPlay, pSeek, ...
+var pView = (function () {
+	var v = RP.barView({ ids: "p", seek: "seek" });
+	v.root.id = "pbar";
+	$("pMount").replaceWith(v.root);
 	return v;
 })();
 // A panel's text box above the keyboard. An iPhone's keyboard covers the
@@ -17514,25 +17637,30 @@ function renderPlayer() {
 	document.body.classList.toggle("has-pbar", bar);
 	renderListen();
 	if (!ep) return;
-	var span = barSpan(ep), dur = span.end - span.start, pos = (ep.book ? abNow() : soft ? soft.t : audio.currentTime || 0) - span.start;
-	$("pName").textContent = ep.title;
-	if (!state.seeking) {
-		$("pTime").textContent = span.label ? barTime(pos, dur) + " · " + span.label : (ep.feed_title ? ep.feed_title + " · " : "") + barTime(pos, dur);
-		$("pSeek").value = dur ? Math.round(clamp(pos / dur, 0, 1) * 1000) : 0;
+	// The cover, once per book or episode (a book's once the books are loaded).
+	var key = ep.book ? "b" + ep.book : "e" + ep.id;
+	if (pView.root.dataset.id !== key) {
+		var cov = barCover(ep);
+		if (cov || !ep.book) pView.root.dataset.id = key;
+		pView.setCover(cov);
 	}
-	seekFill($("pSeek"));
-	$("pSeek").setAttribute("aria-label", span.label ? "Position in chapter" : ep.book ? "Position in book" : "Position in episode");
-	$("pPlay").innerHTML = audio.paused ? "&#9654;" : "&#10074;&#10074;";
-	$("pPlay").setAttribute("aria-label", audio.paused ? "Play" : "Pause");
-	$("pRate").textContent = player.rate + "×";
+	pView.paint({ title: ep.title, t: ep.book ? abNow() : soft ? soft.t : audio.currentTime || 0, span: barSpan(ep),
+		before: ep.feed_title || "", playing: !audio.paused, rate: player.rate, what: ep.book ? "book" : "episode" });
+}
+// The bar's cover: the audiobook's, or the show's artwork for an episode
+// (none when the show has none).
+function barCover(ep) {
+	if (ep.book) { var au = libBook(ep.book); return au ? coverBox(au) : null; }
+	if (!ep.feed_image) return null;
+	var cov = h("div", "cover showart");
+	showArt(cov, { title: ep.feed_title || ep.title, image_url: ep.feed_image }, false);
+	return cov;
 }
 var BAR_ROUTES = { podcasts: 1, videos: 1, library: 1, shelf: 1, record: 1, listen: 1, episode: 1 };
 function barHere() {
 	var r = state.route;
 	return !!r && (!!BAR_ROUTES[r.name] || (r.name === "item" && (state.fromPodcasts || (!!player.ep && player.ep.id === r.id))));
 }
-// The played part of a slider (0 to 1000), for browsers that draw only the track.
-function seekFill(el) { el.style.setProperty("--p", el.value / 10 + "%"); }
 // What the lock screen and Control Center show. An audiobook's cover goes
 // with it, so the phone can show it large; as a data: URL, since the phone
 // fetches artwork itself, without the token, and a blob: URL isn't always
@@ -17802,15 +17930,15 @@ function smartRewind() {
 		if (player.ep && !player.ep.book) queueEnded(player.ep);
 	});
 	audio.addEventListener("ratechange", renderPlayer);
-	$("pPlay").addEventListener("click", function () {
+	pView.play.addEventListener("click", function () {
 		if (!player.ep) return;
 		if (player.ep.book && audio.paused) { var au = libBook(player.ep.book); if (au && readAhead(au)) return listenTo(au); }
 		if (!audio.src) { primeAudio(); return playEpisode(player.ep, true).catch(fail); }
 		if (audio.paused) audio.play().catch(playFailed); else audio.pause();
 	});
-	$("pBack").addEventListener("click", function () { skip(-15); });
-	$("pFwd").addEventListener("click", function () { skip(30); });
-	$("pRate").addEventListener("click", function () {
+	pView.back.addEventListener("click", function () { skip(-15); });
+	pView.fwd.addEventListener("click", function () { skip(30); });
+	pView.rate.addEventListener("click", function () {
 		player.rate = RATES[(RATES.indexOf(player.rate) + 1) % RATES.length] || 1;
 		audio.playbackRate = player.rate;
 		var ep = player.ep;
@@ -17825,7 +17953,7 @@ function smartRewind() {
 		silenceRate();
 		renderPlayer();
 	});
-	$("pClose").addEventListener("click", function () {
+	pView.close.addEventListener("click", function () {
 		saveEpisodePos(true);
 		audio.pause();
 		var id = player.ep && !player.ep.book && player.ep.id;
@@ -17838,50 +17966,11 @@ function smartRewind() {
 		if (id) repaintEpisode(id);
 		repaintRecord();
 	});
-	$("pTitle").addEventListener("click", function () { if (player.ep) location.hash = player.ep.book ? "#/listen/" + player.ep.book : "#/episode/" + player.ep.id; });
-	// The bar's slider seeks on a drag, not a tap: a tap on the track (one
-	// meant for the buttons under it, usually) puts it back where it was.
-	// Keyboard changes have no pointer down, so they still go through.
-	var pGrab = null, pSeekEl = $("pSeek");
-	var pDown = function (x) { pGrab = { x: x, v: pSeekEl.value, moved: false }; };
-	var pMove = function (x) { if (pGrab && Math.abs(x - pGrab.x) > 8) pGrab.moved = true; };
-	pSeekEl.addEventListener("pointerdown", function (e) { pDown(e.clientX); });
-	pSeekEl.addEventListener("pointermove", function (e) { pMove(e.clientX); });
-	// Safari can stop sending pointer moves once the slider takes the touch.
-	pSeekEl.addEventListener("touchmove", function (e) { if (e.touches[0]) pMove(e.touches[0].clientX); }, { passive: true });
-	// A change can come a moment after the finger lifts, so a tap is held a
-	// little before it's forgotten; a drag is cleared by its own change.
-	var pLetGo = function () {
-		var g = pGrab;
-		setTimeout(function () {
-			if (pGrab !== g || !g) return;
-			if (!g.moved) { pSeekEl.value = g.v; seekFill(pSeekEl); }
-			pGrab = null;
-			state.seeking = false;
-		}, 400);
-	};
-	pSeekEl.addEventListener("pointerup", pLetGo);
-	pSeekEl.addEventListener("pointercancel", pLetGo);
-	var pTapped = function (el) {
-		if (!pGrab || pGrab.moved) return false;
-		el.value = pGrab.v;
-		seekFill(el);
-		return true;
-	};
-	$("pSeek").addEventListener("input", function () {
-		if (pTapped(this)) return;
-		state.seeking = true;
-		seekFill(this);
-		var span = barSpan(player.ep), dur = span.end - span.start;
-		if (dur) $("pTime").textContent = barTime(this.value / 1000 * dur, dur) + (span.label ? " · " + span.label : "");
-	});
-	$("pSeek").addEventListener("change", function () {
-		state.seeking = false;
-		if (pTapped(this)) return;
-		pGrab = null;
-		var span = barSpan(player.ep);
-		if (player.ep && player.ep.book) abSeek(span.start + this.value / 1000 * (span.end - span.start), !audio.paused);
-		else if (audio.duration) audio.currentTime = this.value / 1000 * audio.duration;
+	pView.title.addEventListener("click", function () { if (player.ep) location.hash = player.ep.book ? "#/listen/" + player.ep.book : "#/episode/" + player.ep.id; });
+	// The bar's slider seeks on a drag, not a tap (RP.barView).
+	pView.wireSeek(function () { return player.ep ? barSpan(player.ep) : null; }, function (t) {
+		if (player.ep && player.ep.book) abSeek(t, !audio.paused);
+		else if (audio.duration) audio.currentTime = t;
 	});
 	$("epMore").addEventListener("click", function () { loadEpisodes(true).catch(fail); });
 	$("epHidePlayed").addEventListener("click", function () {
@@ -19048,7 +19137,7 @@ document.addEventListener("visibilitychange", keepAwake);
 	});
 	$("lpPrev").addEventListener("click", function () { chapterStep(-1); });
 	$("lpNext").addEventListener("click", function () { chapterStep(1); });
-	$("lpRate").addEventListener("click", function () { $("pRate").click(); });
+	$("lpRate").addEventListener("click", function () { pView.rate.click(); });
 	// The chapter's name and the Chapters button open the picker.
 	var dlg = $("lpChapDlg"), pick = function () {
 		if (!state.listen || state.listen.chapters.length < 2) return;
@@ -19334,7 +19423,6 @@ function barSpan(ep) {
 	var tl = RP.timeline(null, cs.length > 1 ? cs : [], total), ch = tl.chapterAt(abNow());
 	return { start: ch.start, end: ch.end, label: tl.title(ch.i) };
 }
-function barTime(pos, dur) { return clock(Math.max(0, pos)) + (dur ? " / " + clock(dur) : ""); }
 // Where the chapter at t ends in the whole book (its end, with no chapters).
 function sleepChapterEnd(t) {
 	var ab = player.ab, cs = (player.ep && listenCache[player.ep.book] || {}).chapters || [];
@@ -19369,7 +19457,7 @@ function sleepNow() { sleep.fire(); }
 	audio.addEventListener("timeupdate", function () {
 		if (sleep.end != null && !audio.paused && player.ab && abNow() >= sleep.end - 0.3) sleepNow();
 	});
-	$("pClose").addEventListener("click", function () { setSleep("off"); });
+	pView.close.addEventListener("click", function () { setSleep("off"); });
 	sleepPicker($("lpSleep"), $("lpSleepOpts"));
 })();
 
