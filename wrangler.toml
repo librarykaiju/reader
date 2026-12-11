@@ -43,6 +43,15 @@ APP_URL = "https://reader.brandonj.ink"
 [triggers]
 crons = ["*/30 * * * *"]
 
+# Plex music for the family library (docs/setup.md, "Family music"): the
+# media-library Worker's MediaLinks entrypoint gives an album's track links,
+# and the tracks stream through it, so the Plex token stays there. Deploy
+# media-library first. Leave this out and the family library has no music.
+[[services]]
+binding = "MEDIA"
+service = "media-library"
+entrypoint = "MediaLinks"
+
 # Workers AI, for "Compare coverage" (docs/setup.md, Part 7). In the
 # dashboard: Settings -> Bindings -> Add binding -> Workers AI, name AI.
 [ai]
