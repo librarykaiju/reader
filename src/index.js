@@ -4800,7 +4800,7 @@ function absSeries(name) {
 // item's id, when ABS last changed it, and what the sync looks at), and when
 // that matches the last sync that finished everything, it stops there. A
 // sync with covers or ebook lookups still to do doesn't count as finished,
-// so the next one carries on. Sync now (POST /api/audiobooks/sync) always
+// so the next one carries on. A manual sync (POST /api/audiobooks/sync) always
 // does the whole thing. The fingerprint lives in sync_state (migration 0024);
 // without that table every run does the whole thing, as before.
 async function absCron(env) {
@@ -4925,8 +4925,8 @@ async function absGenreTags(env, items, { all: full = false } = {}) {
 		const hash = shortHash(JSON.stringify(list));
 		hashes[b.id] = hash;
 		if (before && before[b.id] === hash) continue;
-		// The family library's Nonfiction row is the books tagged Nonfiction.
-		// Its Lazy Classification tag puts it on a card in that row.
+		// Nonfiction and its Lazy Classification tag put the book on the catalog's
+		// Nonfiction shelf, under its class (catShelvesOf).
 		const names = genresOf(list, 6);
 		names.push(...nonfictionTags(list, names));
 		want.set(b.id, names);
@@ -7363,6 +7363,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	.blurb p { font: 400 18px/1.6 var(--display); margin: 0 0 14px; max-width: 62ch; }
 	.terms { display: flex; flex-wrap: wrap; gap: 6px; }
 	.term { appearance: none; border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 3px 12px; font-size: 14px; cursor: pointer; }
+	span.term { cursor: default; }
 	.inside { list-style: none; margin: 0; padding: 0; columns: 2 260px; column-gap: 28px; font-size: 15px; }
 	.inside li { break-inside: avoid; display: flex; gap: 10px; padding: 5px 0; border-bottom: 1px solid var(--line); }
 	.inside .n { color: var(--muted); min-width: 2.4em; font-variant-numeric: tabular-nums; }
@@ -7687,10 +7688,12 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 			if ((e.genres || []).length) {
 				var gs = h("section", "rsec"), terms = h("div", "terms");
 				gs.append(h("h2", null, "Shelved under"));
+				// In Needs a look a genre narrows that list; anywhere else the list is the Library's, so they're just names.
 				e.genres.forEach(function (g) {
+					if (!state.look) return terms.append(h("span", "term", g));
 					var b = h("button", "term", g);
 					b.type = "button";
-					b.onclick = function () { state.genre = g; state.type = ""; state.q = ""; $("q").value = ""; location.hash = ""; };
+					b.onclick = function () { state.genre = g; state.type = ""; state.q = ""; $("q").value = ""; location.hash = "#look"; };
 					terms.append(b);
 				});
 				gs.append(terms);
@@ -10751,8 +10754,8 @@ function lazyOf(b) {
 	return [-1];
 }
 var NONFIC = /^non-?fiction$/;
-// Tags only a story has. A book with one stays off the Nonfiction row even
-// if it's tagged Nonfiction too.
+// Tags only a story has. A book with one gets a fiction spine label even if
+// it's tagged Nonfiction too.
 var STORY = /science fiction|\bsci ?-?fi\b|^sf$|fantasy|horror|\bmyster|\bdetective|\bwestern|\bthriller|\bromance|\bnovels?\b|^(?:general )?fiction$|literary fiction/;
 function isFact(b) {
 	return b.tags.some(function (t) { return NONFIC.test(fold(t)); }) && !b.tags.some(function (t) { return STORY.test(fold(t)); });
@@ -13625,12 +13628,6 @@ const PAGE = String.raw`<!doctype html>
 	.epaddrow input { flex: 1; min-width: 0; }
 	.epaddrow .btn { flex: none; }
 	.found { list-style: none; margin: 8px 0 0; padding: 0; }
-	.found li { display: flex; align-items: center; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--line); }
-	.found img, .found .noart { flex: none; width: 52px; height: 52px; border-radius: 6px; object-fit: cover; background: var(--sel); }
-	.found .fi { flex: 1; min-width: 0; display: grid; }
-	.found .ft { font-weight: 600; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-	.found .fa { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-	.found .btn { flex: none; }
 	/* A show's name can be long: it wraps instead, and the buttons go under it if need be. */
 	#podcastsView .listhead { flex-wrap: wrap; }
 	#podcastsView .listhead h2 { white-space: normal; overflow-wrap: anywhere; }
