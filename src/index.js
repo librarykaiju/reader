@@ -4612,13 +4612,13 @@ async function albumLinks(env, row, fresh) {
 	return a;
 }
 // The Listen page's answer, as for an audiobook: a file a track, a chapter a track (with its
-// own artist on a compilation). No paths: those stay here.
+// length and artist, which the player shows under its name on a compilation). No paths: those stay here.
 async function familyAlbumPreview(env, row) {
 	const a = await albumLinks(env, row);
 	let start = 0;
 	const discs = new Set(a.tracks.map((t) => t.disc)).size > 1;
 	const chapters = a.tracks.map((t) => {
-		const c = { start, title: (discs ? t.disc + "." : "") + (t.n ? t.n + ". " : "") + t.title + (t.artist ? " · " + t.artist : "") };
+		const c = { start, duration: t.duration || 0, title: (discs ? t.disc + "." : "") + (t.n ? t.n + ". " : "") + t.title, artist: t.artist || null };
 		start += t.duration || 0;
 		return c;
 	});
@@ -8392,8 +8392,18 @@ const PLAYER_JS = String.raw`var RP = (function () {
 			if (o.fired) o.fired();
 		};
 		s.on = function () { return s.left != null || s.end != null; };
-		// What a Sleep button says, e.g. "Sleep · 12:30" or "Sleep · end of chapter".
-		s.label = function (endWord) { return s.left != null ? "Sleep · " + clock(Math.ceil(s.left)) : s.end != null ? "Sleep · end of " + endWord : "Sleep"; };
+		// What's set, e.g. "12:30" or "end of chapter" ("" when it's off).
+		s.text = function (endWord) { return s.left != null ? clock(Math.ceil(s.left)) : s.end != null ? "end of " + endWord : ""; };
+		s.label = function (endWord) { var t = s.text(endWord); return t ? "Sleep · " + t : "Sleep"; };
+		// A Sleep button: the crescent moon, and beside it what's set (or note,
+		// e.g. "paused" once it has fired).
+		s.paint = function (btn, endWord, note) {
+			var t = note || s.text(endWord), sp = document.createElement("span");
+			btn.innerHTML = ICONS.moon;
+			if (t) { sp.className = "sltx"; sp.textContent = t; btn.append(sp); }
+			btn.setAttribute("aria-label", "Sleep timer: " + (t || "off"));
+			btn.classList.toggle("on", s.on());
+		};
 		return s;
 	}
 	// The choices under a Sleep button. cls: the buttons' class on this page.
@@ -8464,6 +8474,9 @@ const PLAYER_JS = String.raw`var RP = (function () {
 		next: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.8 5H18v14h-2.2zM5 5v14l9.5-7z"/></svg>',
 		play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
 		pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>',
+		// Line icons (class ic): filled when their button is on.
+		mark: '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 3.5h11v17L12 16.2l-5.5 4.3z"/></svg>',
+		moon: '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 14.6A8 8 0 0 1 9.4 4.5a8 8 0 1 0 10.1 10.1z"/></svg>',
 	};
 
 	// The player page's player, the same layout in both: the square cover; the
@@ -8471,8 +8484,11 @@ const PLAYER_JS = String.raw`var RP = (function () {
 	// that chapter (the whole book with no chapters) with the time into it,
 	// the chapter and time left in the book, and the time left in the chapter;
 	// previous chapter, back 15, play, forward 30, next chapter; then speed,
-	// Sleep, Bookmark and ⋯, which opens a card with Voice, Car mode and
-	// whatever else the page adds. The page wires the buttons to its player.
+	// Sleep (a moon), Bookmark (an icon) and ⋯, which opens a card with Voice,
+	// Car mode and whatever else the page adds. The page wires the buttons to
+	// its player. o.music: an album, so just previous track, play and next
+	// track, no speed or Voice, Bookmark favorites the track, and the track
+	// list shows each track's length (and its artist, when it has its own).
 	// o.ids: a prefix for the elements' ids ("lp" gives lpPlay, lpSeek, ...),
 	// or none. o.cls: the page's classes for {btn, play, small, seek}.
 	// o.heading: an eyebrow, title and author over the chapter. o.menu: the
@@ -8480,7 +8496,7 @@ const PLAYER_JS = String.raw`var RP = (function () {
 	// o.sleepEnd: the sleep timer's last choice ("End of chapter").
 	function playerView(o) {
 		// o.unit: what a part is called ("Chapter", or "Track" for an album).
-		var C = o.cls || {}, v = { drag: null, lists: [], cur: null }, unit = o.unit || "Chapter";
+		var C = o.cls || {}, v = { drag: null, lists: [], cur: null }, music = !!o.music, unit = o.unit || (music ? "Track" : "Chapter");
 		var el = function (tag, cls, name, html) {
 			var e = document.createElement(tag);
 			if (cls) e.className = cls;
@@ -8518,19 +8534,21 @@ const PLAYER_JS = String.raw`var RP = (function () {
 		v.left = el("span", null, "Left");
 		times.append(v.pos, v.info, v.left);
 		var ctl = el("div", "lpctl");
-		v.prev = button(C.btn, "Prev", ICONS.prev, "Previous chapter");
+		v.prev = button(C.btn, "Prev", ICONS.prev, "Previous " + unit.toLowerCase());
 		v.back = button(C.btn, "Back", "&#8634;15", "Back 15 seconds");
 		v.play = button(C.play, "Play", ICONS.play, "Play");
 		v.fwd = button(C.btn, "Fwd", "30&#8635;", "Forward 30 seconds");
-		v.next = button(C.btn, "Next", ICONS.next, "Next chapter");
-		ctl.append(v.prev, v.back, v.play, v.fwd, v.next);
+		v.next = button(C.btn, "Next", ICONS.next, "Next " + unit.toLowerCase());
+		if (music) ctl.append(v.prev, v.play, v.next);
+		else ctl.append(v.prev, v.back, v.play, v.fwd, v.next);
 		var more = el("div", "lpmore");
 		v.rate = button(C.small, "Rate", "1&times;", "Playback speed");
-		v.sleep = button((C.small ? C.small + " " : "") + "sleepbtn", "Sleep", "Sleep");
-		v.mark = button(C.small, "Mark", "Bookmark");
+		v.sleep = button((C.small ? C.small + " " : "") + "sleepbtn", "Sleep", ICONS.moon, "Sleep timer: off");
+		v.mark = button((C.small ? C.small + " " : "") + "markbtn", "Mark", ICONS.mark, music ? "Favorite this track" : "Bookmark this place");
 		v.dots = button((C.small ? C.small + " " : "") + "lpdots", "MoreBtn", "&middot;&middot;&middot;", "More");
 		v.dots.setAttribute("aria-expanded", "false");
-		more.append(v.rate, v.sleep, v.mark, v.dots);
+		if (music) more.append(v.sleep, v.mark, v.dots);
+		else more.append(v.rate, v.sleep, v.mark, v.dots);
 		v.menu = el("div", "lpmenu", "Menu");
 		v.menu.setAttribute("role", "group");
 		v.menu.setAttribute("aria-label", "More");
@@ -8538,7 +8556,10 @@ const PLAYER_JS = String.raw`var RP = (function () {
 		v.voice = button((C.small ? C.small + " " : "") + "voicebtn", "Voice", "Voice", "Voice boost: off");
 		v.car = button(C.small, "Car", "Car mode");
 		v.car.setAttribute("aria-haspopup", "dialog");
-		(o.menu || ["voice", "car"]).forEach(function (x) { v.menu.append(x === "voice" ? v.voice : x === "car" ? v.car : x); });
+		(o.menu || ["voice", "car"]).forEach(function (x) {
+			if (x === "voice" && music) return;
+			v.menu.append(x === "voice" ? v.voice : x === "car" ? v.car : x);
+		});
 		v.sleepOpts = sleepOptions(o.sleepEnd || "End of chapter", C.small);
 		if (o.ids) {
 			v.sleepOpts.id = o.ids + "SleepOpts";
@@ -8547,6 +8568,13 @@ const PLAYER_JS = String.raw`var RP = (function () {
 		}
 		v.main.append(v.chap, v.seek, times, ctl, more, v.menu, v.sleepOpts);
 		v.root.append(v.cover, v.main);
+		if (music) v.root.classList.add("lpmusic");
+		// Bookmark lit (the track is a favorite) or not. label: what it says.
+		v.markOn = function (on, label) {
+			v.mark.classList.toggle("on", !!on);
+			v.mark.setAttribute("aria-pressed", String(!!on));
+			if (label) v.mark.setAttribute("aria-label", label);
+		};
 
 		// ⋯ opens and closes the card; a tap anywhere else closes it, and so
 		// does Car mode (it covers the page).
@@ -8585,7 +8613,10 @@ const PLAYER_JS = String.raw`var RP = (function () {
 
 		// The chapter lists (the one under the player, the one in the picker):
 		// each chapter's name and start, a tap on one goes there with pick(c).
-		v.fillChapters = function (lists, chapters, pick) {
+		// An album's: each track's length instead (c.duration, or up to the
+		// next one's start, or total for the last), and under its name its own
+		// artist (c.artist) when that isn't the album's (o.artist).
+		v.fillChapters = function (lists, chapters, pick, total) {
 			v.lists = lists;
 			v.cur = null;
 			lists.forEach(function (ol) {
@@ -8596,6 +8627,16 @@ const PLAYER_JS = String.raw`var RP = (function () {
 					name.textContent = c.title || unit + " " + (i + 1);
 					at.className = "chtime";
 					at.textContent = clock(c.start);
+					if (music) {
+						var next = chapters[i + 1], len = c.duration != null ? c.duration : (next ? next.start : total || c.start) - c.start;
+						at.textContent = clock(len);
+						if (c.artist && c.artist !== o.artist) {
+							var who = document.createElement("span");
+							who.className = "chartist";
+							who.textContent = c.artist;
+							name.append(who);
+						}
+					}
 					b.append(name, at);
 					b.addEventListener("click", function () { pick(c, i); });
 					li.append(b);
@@ -8619,7 +8660,7 @@ const PLAYER_JS = String.raw`var RP = (function () {
 			var c = n > 1 && ch.i >= 0 ? tl.chapters[ch.i] : null;
 			v.chap.textContent = c ? tl.title(ch.i) : "";
 			v.chap.hidden = !c;
-			if (c) v.chap.setAttribute("aria-label", "Chapter: " + v.chap.textContent + ". Choose a chapter");
+			if (c) v.chap.setAttribute("aria-label", unit + ": " + v.chap.textContent + ". Choose a " + unit.toLowerCase());
 			else v.chap.removeAttribute("aria-label");
 			if (!v.drag) {
 				v.seek.value = len ? Math.round((p.t - ch.start) / len * 1000) : 0;
@@ -8651,8 +8692,9 @@ const PLAYER_JS = String.raw`var RP = (function () {
 	// playing (the whole book or episode with no chapters), which moves on a
 	// drag and not a tap, so a tap meant for the buttons under it doesn't
 	// skip; under it the cover, the title and time (a tap opens the player
-	// page), back 15, play, forward 30, speed and ×. The page wires the
-	// buttons to its player. o.ids: a prefix for the elements' ids ("p" gives
+	// page), back 15, play, forward 30, speed and ×; for an album
+	// (v.setMusic) previous track, play and next track instead, and no speed.
+	// The page wires the buttons to its player. o.ids: a prefix for the elements' ids ("p" gives
 	// pPlay, pSeek, ...). o.seek: the page's class for sliders.
 	function barView(o) {
 		var v = { drag: null, grab: null };
@@ -8686,13 +8728,21 @@ const PLAYER_JS = String.raw`var RP = (function () {
 		v.time = el("span", "rbtime", "Time");
 		text.append(v.name, v.time);
 		v.title.append(v.cover, text);
+		v.prev = button("rbstep", "Prev", ICONS.prev, "Previous track");
 		v.back = button("rbskip", "Back", "&#8634;15", "Back 15 seconds");
 		v.play = button("rbplay", "Play", ICONS.play, "Play");
 		v.fwd = button("rbskip", "Fwd", "30&#8635;", "Forward 30 seconds");
+		v.next = button("rbstep", "Next", ICONS.next, "Next track");
 		v.rate = button("rbrate", "Rate", "1&times;", "Playback speed");
 		v.close = button("rbclose", "Close", "&times;", "Stop and close the player");
-		row.append(v.title, v.back, v.play, v.fwd, v.rate, v.close);
+		v.prev.hidden = v.next.hidden = true;
+		row.append(v.title, v.prev, v.back, v.play, v.fwd, v.next, v.rate, v.close);
 		v.root.append(v.seek, row);
+		v.setMusic = function (on) {
+			on = !!on;
+			v.prev.hidden = v.next.hidden = !on;
+			v.back.hidden = v.fwd.hidden = v.rate.hidden = on;
+		};
 
 		// The cover: a node the page made, or none (it's left out).
 		v.setCover = function (node) {
@@ -8761,11 +8811,12 @@ const PLAYER_JS = String.raw`var RP = (function () {
 				v.seek.value = len ? Math.round(Math.min(1, Math.max(0, into / len)) * 1000) : 0;
 				fill();
 			}
-			v.seek.setAttribute("aria-label", sp.label ? "Place in the chapter" : "Place in the " + (p.what || "book"));
+			v.seek.setAttribute("aria-label", "Place in the " + (p.what === "track" ? "track" : sp.label ? "chapter" : p.what || "book"));
 			v.seek.setAttribute("aria-valuetext", clock(Math.max(0, into)) + " of " + clock(len));
 			v.play.innerHTML = p.playing ? ICONS.pause : ICONS.play;
 			v.play.setAttribute("aria-label", p.playing ? "Pause" : "Play");
 			v.rate.textContent = (p.rate || 1) + "×";
+			if (p.nextOff != null) v.next.disabled = !!p.nextOff;
 		};
 		return v;
 	}
@@ -9752,6 +9803,17 @@ const PLAYER_CSS = String.raw`
 	/* A narrow phone keeps the buttons and the title, not the cover. */
 	@media (max-width: 420px) { .rbar .rbrate, .rbar .rbclose { padding-inline: 2px; min-width: 32px; } }
 	@media (max-width: 380px) { .rbcov { display: none; } }
+	.rbar button[hidden] { display: none; }
+	.rbar .rbstep svg { width: 22px; height: 22px; fill: currentColor; }
+	.rbar .rbstep:disabled { opacity: .35; }
+	/* Line icons in the player (RP.ICONS mark and moon): filled when on. */
+	.lpmore .ic, .sleepbtn .ic { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; vertical-align: -4px; }
+	.lpmore .on > .ic, .sleepbtn.on > .ic { fill: currentColor; }
+	.lpmore .markbtn.on { border-color: var(--accent); color: var(--accent); }
+	.sleepbtn .sltx { margin-left: 6px; }
+	/* An album's three buttons sit closer to play: half the spread of the five. */
+	.lpmusic .lpctl { box-sizing: border-box; padding-inline: min(78px, 21%); }
+	.chapters .chartist { display: block; font-size: 13px; font-weight: 400; color: var(--muted); margin-top: 1px; }
 `;
 
 // The family page: a separate small page, so none of the app's code or data
@@ -10240,6 +10302,8 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	#carPrev { grid-column: 1 / 2; }
 	#carNext { grid-column: 3 / 4; }
 	#carPrev, #carNext { grid-row: 2; }
+	.car.music #carBack, .car.music #carFwd { display: none; }
+	.car.music #carPrev, .car.music #carNext { grid-row: 1 / 3; }
 	@media (max-aspect-ratio: 3/4) {
 		.carctl { grid-template-columns: 1fr 1fr; grid-template-rows: 2fr 1.4fr 1fr; }
 		#carPlay { grid-column: 1 / 3; grid-row: 1; }
@@ -10248,6 +10312,7 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 		#carPrev, #carNext { grid-row: 3; }
 		#carPrev { grid-column: 1; }
 		#carNext { grid-column: 2; }
+		.car.music #carPrev, .car.music #carNext { grid-row: 2 / 4; }
 	}
 	@media (max-width: 600px) {
 		.lplay { grid-template-columns: minmax(0, 1fr); gap: 18px; padding: 18px 14px; }
@@ -11395,9 +11460,12 @@ function carPaint() {
 	var e = car.eng;
 	if (!e || $("carMode").hidden) return;
 	var t = e.now(), ch = e.chapter(t), n = e.chapters();
-	$("carBook").textContent = e.b.title + (e.b.author ? " · " + e.b.author : "");
-	$("carChap").textContent = e.label(t) || e.b.title;
-	$("carTime").textContent = (n > 1 ? "Chapter " + (ch.i + 1) + " of " + n + " · " : "") + clock(Math.max(0, ch.end - t)) + " left";
+	// An album: the track and its artist, and previous and next track only (no skips).
+	$("carMode").classList.toggle("music", !!e.music);
+	var tr = e.music ? e.track(t) : null;
+	$("carBook").textContent = e.b.title + (tr ? (tr.artist ? " · " + tr.artist : "") : e.b.author ? " · " + e.b.author : "");
+	$("carChap").textContent = tr ? tr.name : e.label(t) || e.b.title;
+	$("carTime").textContent = (n > 1 ? (e.music ? "Track " : "Chapter ") + (ch.i + 1) + " of " + n + " · " : "") + clock(Math.max(0, ch.end - t)) + " left";
 	var playing = !e.paused();
 	$("carPlay").innerHTML = playing ? SVG_PAUSE : SVG_PLAY;
 	$("carPlay").setAttribute("aria-label", playing ? "Pause" : "Play");
@@ -11880,7 +11948,8 @@ var SVG_PAUSE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h4v14H
 // (RP, at the top of this script): kept on this device. An audio context
 // starts only from a tap, so it starts with the first tap on a player (not
 // anywhere on the page, since a running one can stop music in another app).
-RP.voiceInit({ key: "voiceBoost" });
+// Music doesn't go through it (audio.noVoice): it's for speech.
+RP.voiceInit({ key: "voiceBoost", allowed: function (a) { return !a.noVoice; } });
 document.addEventListener("click", function (e) {
 	if (RP.voice.level && e.target.closest && e.target.closest(".lplay, #lbar")) RP.voiceCtx();
 }, true);
@@ -11894,11 +11963,13 @@ function previewAudio(sess, b, d) {
 	var files = d.files || [], starts = [], total = 0;
 	files.forEach(function (f) { starts.push(total); total += f.duration || 0; });
 	var audio = h("audio"), cur = -1, pending = null, saved = 0;
-	var rate = RP.speedOf(read("listenRate")), part = h("p", "pfile muted");
+	// Music plays at its own speed: the speed setting is for audiobooks.
+	var rate = d.music ? 1 : RP.speedOf(read("listenRate")), part = h("p", "pfile muted");
 	var eng = { id: b.id, b: b, audio: audio, alive: true, note: $("pvNote").textContent, total: total };
 	var onPage = function () { return !!pv && pv.id === b.id && eng.alive; };
 	$("lbAudio").append(audio);
 	audio.preload = "metadata";
+	audio.noVoice = !!d.music;
 	var chapters = (d.chapters || []).length > 1 ? d.chapters : [];
 	// The files and chapters end to end (RP.timeline): the chapter at t is
 	// {i, start, end}, the whole book when it has no chapters.
@@ -11911,7 +11982,8 @@ function previewAudio(sess, b, d) {
 		audio.src = apiOf(b) + "/audio/" + n;
 		audio.defaultPlaybackRate = audio.playbackRate = rate;
 		part.textContent = (d.music ? "Track " : "Part ") + (n + 1) + " of " + files.length;
-		part.hidden = files.length < 2;
+		// An album says which track it's on under the slider already.
+		part.hidden = files.length < 2 || !!d.music;
 		if (play) audio.play().catch(function () {});
 	};
 	// A place in the whole book -> the file it's in, and the time in it.
@@ -12072,7 +12144,7 @@ function previewAudio(sess, b, d) {
 	var skip = function (by) { seek(now() + by, !audio.paused); };
 	// The player: the shared layout (RP.playerView), the same as the app's
 	// player page. Its buttons are wired to this book here.
-	var v = RP.playerView({ cls: { btn: "", play: "pplay", small: "small", seek: "pseek" }, unit: d.music ? "Track" : "Chapter",
+	var v = RP.playerView({ cls: { btn: "", play: "pplay", small: "small", seek: "pseek" }, music: !!d.music, artist: d.artist || "",
 		sleepEnd: chapters.length ? (d.music ? "End of track" : "End of chapter") : d.music ? "End of album" : "End of book" });
 	var parts = d.music ? "Tracks" : "Chapters";
 	var wire = function (x, fn) { x.addEventListener("click", fn); return x; };
@@ -12110,6 +12182,7 @@ function previewAudio(sess, b, d) {
 	var saveMarks = function () { store(markKey, JSON.stringify(marks)); };
 	var markLabel = function (m) { return clock(m.t) + (m.end_t != null ? "–" + clock(m.end_t) : ""); };
 	var markBtn = wire(v.mark, function () {
+		if (d.music) return favToggle();
 		var t = Math.floor(now() * 10) / 10;
 		marks.push({ id: Date.now(), t: t, end_t: null, note: null, created_at: Date.now() });
 		saveMarks();
@@ -12117,12 +12190,44 @@ function previewAudio(sess, b, d) {
 		// Short, so the row doesn't wrap while it shows.
 		markBtn.textContent = "✓ " + clock(t);
 		clearTimeout(markBtn.timer);
-		markBtn.timer = setTimeout(function () { markBtn.textContent = "Bookmark"; }, 2500);
+		markBtn.timer = setTimeout(function () { markBtn.innerHTML = RP.ICONS.mark; }, 2500);
 	});
+	// An album's Bookmark favorites the track playing instead (tap again to
+	// take it off): kept on this device, by track number, under the player
+	// as Favorites, where a tap plays one.
+	var favKey = "favs:" + b.id;
+	var favs = (function () { try { return (JSON.parse(read(favKey) || "[]") || []).filter(function (n) { return n >= 0 && n < files.length; }); } catch (e) { return []; } })();
+	var trackAt = function (t) { return chapters.length ? Math.max(0, chapterAt(t).i) : 0; };
+	var trackName = function (i) { var c = chapters[i]; return c ? c.title || "Track " + (i + 1) : b.title; };
+	var favToggle = function () {
+		var i = trackAt(now()), k = favs.indexOf(i);
+		if (k < 0) favs.push(i); else favs.splice(k, 1);
+		store(favKey, JSON.stringify(favs));
+		paintMarks();
+		paintFav();
+	};
+	var paintFav = function () {
+		if (!d.music) return;
+		var i = trackAt(now()), on = favs.indexOf(i) >= 0;
+		v.markOn(on, on ? "Favorite: " + trackName(i) + ". Tap to take it off" : "Favorite this track");
+	};
 	var markSec = h("section", "lpchaps marksec"), markList = h("ol", "chapters marks");
-	markSec.append(h("h2", null, "Bookmarks"), markList);
+	markSec.append(h("h2", null, d.music ? "Favorites" : "Bookmarks"), markList);
 	var paintMarks = function () {
 		markList.textContent = "";
+		if (d.music) {
+			favs.sort(function (x, y) { return x - y; }).forEach(function (i) {
+				var c = chapters[i] || { start: 0 }, li = h("li"), go = h("button"), name = h("span", null, trackName(i));
+				go.type = "button";
+				if (c.artist && c.artist !== d.artist) name.append(h("span", "chartist", c.artist));
+				go.append(name, h("span", "chtime", clock(c.duration != null ? c.duration : files[i] ? files[i].duration : 0)));
+				go.addEventListener("click", function () { seek(c.start, true); });
+				li.append(go);
+				markList.append(li);
+			});
+			markSec.hidden = !favs.length;
+			return paintTabs();
+		}
 		marks.sort(function (x, y) { return x.t - y.t || x.id - y.id; }).forEach(function (m) {
 			var li = h("li", "markrow"), go = h("button", "markgo"), top = h("span", "marktop"), ci = chapterAt(m.end_t != null ? m.end_t : m.t).i, c = chapters[ci];
 			go.type = "button";
@@ -12219,7 +12324,7 @@ function previewAudio(sess, b, d) {
 			if (secs[k]) secs[k].classList.toggle("tabbed", many);
 		});
 	};
-	[["chapters", parts], ["marks", "Bookmarks"]].forEach(function (o) {
+	[["chapters", parts], ["marks", d.music ? "Favorites" : "Bookmarks"]].forEach(function (o) {
 		var b = h("button", null, o[1]);
 		b.type = "button";
 		b.addEventListener("click", function () { tabOn = o[0]; paintTabs(); });
@@ -12256,7 +12361,7 @@ function previewAudio(sess, b, d) {
 		v.fillChapters(lists, chapters, function (c) {
 			if (dlg.open) dlg.close();
 			seek(c.start, true);
-		});
+		}, total);
 		// A tap on the dimmed page around it closes it.
 		dlg.addEventListener("click", function (e) {
 			var r = dlg.getBoundingClientRect();
@@ -12269,7 +12374,8 @@ function previewAudio(sess, b, d) {
 	// What moves as it plays: the shared player paints it (RP.playerView).
 	var render = function (t) {
 		var ch = chapterAt(t);
-		v.paint({ t: t, tl: tl, playing: !audio.paused && !soft, whole: "book", nextOff: !(chapters.length && ch.i + 1 < chapters.length) });
+		v.paint({ t: t, tl: tl, playing: !audio.paused && !soft, whole: d.music ? "album" : "book", nextOff: !(chapters.length && ch.i + 1 < chapters.length) });
+		if (d.music && ch.i !== shownTrack) { shownTrack = ch.i; paintFav(); if (ms && nowPlaying === eng) setMeta(); }
 		if (car.eng === eng) carPaint();
 	};
 
@@ -12279,13 +12385,12 @@ function previewAudio(sess, b, d) {
 		audio: function () { return audio; },
 		soft: function () { return !!soft; },
 		paint: function () { paintSleep(); },
-		fired: function () { sleepBtn.textContent = "Sleep · paused"; },
+		fired: function () { sl.paint(sleepBtn, "", "paused"); },
 	});
 	var setSleep = function (v) { sl.set(v, v === "chapter" ? chapterAt(now()).end : null); };
 	var sleepNow = sl.fire;
 	var paintSleep = function () {
-		sleepBtn.textContent = sl.label(d.music ? (chapters.length ? "track" : "album") : chapters.length ? "chapter" : "book");
-		sleepBtn.classList.toggle("on", sl.on());
+		sl.paint(sleepBtn, d.music ? (chapters.length ? "track" : "album") : chapters.length ? "chapter" : "book");
 	};
 
 	// The lock screen and Control Center: the title, the cover, and the
@@ -12299,6 +12404,13 @@ function previewAudio(sess, b, d) {
 		seekforward: function (e) { skip((e && e.seekOffset) || 30); },
 		seekto: function (e) { if (e && e.seekTime != null) seek(e.seekTime, !audio.paused); },
 	};
+	// An album: the lock screen and headphones go to the previous and next
+	// track instead of skipping back and forward (null takes those off).
+	if (d.music) {
+		handlers.seekbackward = handlers.seekforward = null;
+		handlers.previoustrack = function () { step(-1); };
+		handlers.nexttrack = function () { step(1); };
+	}
 	// The first play makes it the book in the bar, and stops the one there before.
 	var playing = function () {
 		if (nowPlaying === eng) return;
@@ -12306,15 +12418,24 @@ function previewAudio(sess, b, d) {
 		nowPlaying = eng;
 		if (ms) lockScreen();
 	};
-	var lockScreen = function () {
+	// An album shows the track playing: its name, its artist and the album.
+	var shownTrack = null, lockArt = null;
+	var setMeta = function () {
 		var meta = { title: b.title, artist: b.author || "", album: "The Back Alley Library" };
-		var setMeta = function (art) { try { ms.metadata = new MediaMetadata(art ? Object.assign({}, meta, { artwork: [art] }) : meta); } catch (e) {} };
-		setMeta(null);
+		if (d.music) {
+			var i = trackAt(now()), c = chapters[i];
+			meta = { title: c ? trackName(i) : b.title, artist: (c && c.artist) || d.artist || "", album: b.title };
+		}
+		try { ms.metadata = new MediaMetadata(lockArt ? Object.assign({}, meta, { artwork: [lockArt] }) : meta); } catch (e) {}
+	};
+	var lockScreen = function () {
+		setMeta();
 		Object.keys(handlers).forEach(function (k) { try { ms.setActionHandler(k, handlers[k]); } catch (e) {} });
 		// The cover as a data: URL (RP.artwork).
 		var src = b.cover === "none" ? null : apiOf(b) + "/cover";
 		if (src) fetch(src).then(RP.artwork).then(function (art) {
-			if (art && nowPlaying === eng) setMeta(art);
+			lockArt = art;
+			if (art && nowPlaying === eng) setMeta();
 		}).catch(function () {});
 	};
 
@@ -12377,6 +12498,8 @@ function previewAudio(sess, b, d) {
 	eng.chapter = chapterAt;
 	eng.step = step;
 	eng.chapters = function () { return chapters.length; };
+	eng.music = !!d.music;
+	eng.track = function (t) { var i = trackAt(t), c = chapters[i]; return { name: trackName(i), artist: (c && c.artist) || d.artist || "", last: !chapters.length || i + 1 >= chapters.length }; };
 	sess.cleanup.push(detach);
 	previewEnd(b, "");
 }
@@ -12396,6 +12519,12 @@ function paintBar() {
 	// Like the player page: the slider and time are for the chapter playing
 	// (the whole book when it has no chapters).
 	var t = e.now();
+	lbView.setMusic(e.music);
+	// An album: the track and its artist, previous and next track, no speed.
+	if (e.music) {
+		var tr = e.track(t), ch = e.chapter(t);
+		return lbView.paint({ title: tr.name, t: t, span: { start: ch.start, end: ch.end, label: "" }, before: tr.artist, playing: !e.paused(), rate: 1, what: "track", nextOff: tr.last });
+	}
 	lbView.paint({ title: e.b.title, t: t, span: barSpan(e, t), playing: !e.paused(), rate: e.rate() });
 }
 function barSpan(e, t) {
@@ -12404,6 +12533,8 @@ function barSpan(e, t) {
 }
 lbView.play.addEventListener("click", function () { if (nowPlaying) nowPlaying.toggle(); });
 lbView.back.addEventListener("click", function () { if (nowPlaying) nowPlaying.skip(-15); });
+lbView.prev.addEventListener("click", function () { if (nowPlaying) nowPlaying.step(-1); });
+lbView.next.addEventListener("click", function () { if (nowPlaying) nowPlaying.step(1); });
 lbView.fwd.addEventListener("click", function () { if (nowPlaying) nowPlaying.skip(30); });
 lbView.rate.addEventListener("click", function () { if (nowPlaying) nowPlaying.nextRate(); });
 lbView.close.addEventListener("click", function () { if (nowPlaying) nowPlaying.teardown(); });
@@ -20320,8 +20451,7 @@ function paintSleep() {
 			show(b, here);
 			if (!here) { show($(b.getAttribute("aria-controls")), false); b.setAttribute("aria-expanded", "false"); }
 		}
-		b.textContent = sleep.label(end);
-		b.classList.toggle("on", sleep.on());
+		sleep.paint(b, end);
 	});
 }
 // The choices under a Sleep button, as on the player page, and the button
