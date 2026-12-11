@@ -4381,6 +4381,15 @@ async function familyApi(request, env, url, who) {
 	if (part) return previewPart(env, toId(part[1]), url);
 	const audio = p.match(/^\/api\/family\/books\/(\d+)\/audio\/(\d+)$/);
 	if (audio) return audioFile(request, env, toId(audio[1]), Number(audio[2]));
+	// Music (see "Family music").
+	if (p === "/api/family/music") return familyMusic(env);
+	const album = p.match(/^\/api\/family\/music\/(\d+)\/(cover|preview|audio\/(\d+))$/);
+	if (album) {
+		const row = await familyAlbum(env, toId(album[1]));
+		if (album[2] === "cover") return catalogCover(env, row.id);
+		if (album[2] === "preview") return familyAlbumPreview(env, row);
+		return familyAlbumTrack(request, env, row, Number(album[3]));
+	}
 	return null;
 }
 
@@ -4510,7 +4519,7 @@ function familyHides(book) { return bookType(book) === "cbz" && (book.size || 0)
 // entries between shelves all drop it. A new cover can take up to FAMILY_LIST_SECONDS to show.
 const FAMILY_LIST_R2 = "cache/family-books-v1.json", FAMILY_LIST_SECONDS = 900;
 const FAMILY_LIST_STALE = /^\/api\/(books|booktags|audiobooks|catalog-entries|catalog-agent)(\/|$)/;
-async function familyListStale(env) { await env.BOOKS.delete(FAMILY_LIST_R2).catch(() => {}); }
+async function familyListStale(env) { await env.BOOKS.delete([FAMILY_LIST_R2, FAMILY_MUSIC_R2]).catch(() => {}); }
 async function familyBooks(env) {
 	const kept = await env.BOOKS.get(FAMILY_LIST_R2).catch(() => null);
 	if (kept && Date.now() - (Number(kept.customMetadata?.made) || 0) < FAMILY_LIST_SECONDS * 1000) {
@@ -4538,6 +4547,100 @@ async function familyBooksBody(env) {
 		if (b.type !== "audiobook") { delete b.narrator; delete b.duration; }
 	}
 	return JSON.stringify({ books: results });
+}
+
+// Family music: the albums in Plex's music libraries (the catalog's "music" entries from Plex),
+// played on the library's Listen page like a many-file audiobook, a track a file. The links come
+// from the media-library Worker over a service binding (MEDIA, its MediaLinks entrypoint), so the
+// Plex token never reaches Reader. Its signed paths stay here too: a track is streamed through
+// media-library over the same binding, so nothing a family member's browser sees opens Plex.
+// Without the binding there's no music: the list is empty and the Music button doesn't show.
+// The list is kept in R2 like the books list (FAMILY_LIST_SECONDS, dropped with it); an album's
+// links are kept in this data center's cache for ALBUM_LINK_SECONDS, well inside the 12 hours
+// media-library signs them for.
+const FAMILY_MUSIC_R2 = "cache/family-music-v1.json", ALBUM_LINK_SECONDS = 6 * 3600;
+async function familyMusic(env) {
+	if (!env.MEDIA) return json({ albums: [] });
+	const kept = await env.BOOKS.get(FAMILY_MUSIC_R2).catch(() => null);
+	if (kept && Date.now() - (Number(kept.customMetadata?.made) || 0) < FAMILY_LIST_SECONDS * 1000) {
+		return new Response(kept.body, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Cache": "r2" } });
+	}
+	if (kept) await kept.body?.cancel?.().catch(() => {});
+	const body = await familyMusicBody(env);
+	await env.BOOKS.put(FAMILY_MUSIC_R2, body, { httpMetadata: { contentType: "application/json" }, customMetadata: { made: String(Date.now()) } }).catch(() => {});
+	return new Response(body, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Cache": "miss" } });
+}
+const FAMILY_ALBUMS = "type = 'music' AND source = 'plex' AND gone_at IS NULL";
+async function familyMusicBody(env) {
+	const { results } = await env.DB.prepare(
+		`SELECT id, title, year, creators, cover_key,
+			(SELECT json_group_array(json_array(s.shelf, s.sub)) FROM catalog_shelves s WHERE s.entry_id = catalog_entries.id) AS shelves
+		FROM catalog_entries WHERE ${FAMILY_ALBUMS} ORDER BY COALESCE(sort_title, title) COLLATE NOCASE, id`,
+	).all();
+	const albums = results.map((r) => ({
+		id: r.id, title: r.title, artist: albumArtist(r.creators), year: r.year || null,
+		cover: r.cover_key ? "yes" : "none", shelves: JSON.parse(r.shelves || "[]"),
+	}));
+	return JSON.stringify({ albums });
+}
+// The album's artist: its first Artist in the catalog, else whoever's first.
+function albumArtist(creators) {
+	let list = [];
+	try { list = JSON.parse(creators || "[]"); } catch {}
+	const a = list.find((c) => /artist/i.test(c.role || "")) || list[0];
+	return a ? a.name : null;
+}
+async function familyAlbum(env, id) {
+	if (!env.MEDIA) throw new HttpError(404, "No music here");
+	const row = await env.DB.prepare(`SELECT id, source_id, title, creators FROM catalog_entries WHERE id = ? AND ${FAMILY_ALBUMS}`).bind(id).first();
+	if (!row) throw new HttpError(404, "No such album");
+	return row;
+}
+// -> media-library's answer for the album ({title, artist, year, tracks: [{disc, n, title, artist, duration, path, seek}]}).
+async function albumLinks(env, row, fresh) {
+	const cache = typeof caches !== "undefined" ? caches.default : null;
+	const key = `https://reader.internal/family-album/${row.id}?v=1`;
+	if (cache && !fresh) {
+		const hit = await cache.match(key).catch(() => null);
+		if (hit) return hit.json();
+	}
+	let a;
+	try { a = await env.MEDIA.album(String(row.source_id)); }
+	catch (e) { throw new HttpError(502, "The music server didn't answer"); }
+	if (!a || !a.tracks?.length) throw new HttpError(404, "That album isn't in Plex any more");
+	if (cache) await cache.put(key, new Response(JSON.stringify(a), { headers: { "Content-Type": "application/json", "Cache-Control": `max-age=${ALBUM_LINK_SECONDS}` } })).catch(() => {});
+	return a;
+}
+// The Listen page's answer, as for an audiobook: a file a track, a chapter a track (with its
+// own artist on a compilation). No paths: those stay here.
+async function familyAlbumPreview(env, row) {
+	const a = await albumLinks(env, row);
+	let start = 0;
+	const discs = new Set(a.tracks.map((t) => t.disc)).size > 1;
+	const chapters = a.tracks.map((t) => {
+		const c = { start, title: (discs ? t.disc + "." : "") + (t.n ? t.n + ". " : "") + t.title + (t.artist ? " · " + t.artist : "") };
+		start += t.duration || 0;
+		return c;
+	});
+	return json({
+		type: "audiobook", music: true, title: a.title || row.title, artist: a.artist || albumArtist(row.creators), year: a.year || null,
+		duration: start, files: a.tracks.map((t) => ({ duration: t.duration || 0 })), chapters,
+	});
+}
+async function familyAlbumTrack(request, env, row, n) {
+	const range = request.headers.get("Range");
+	const get = async (fresh) => {
+		const t = (await albumLinks(env, row, fresh)).tracks[n];
+		if (!t) throw new HttpError(404, "No such track");
+		return env.MEDIA.fetch(new Request("https://media-library" + t.path, { headers: range ? { Range: range } : {} }));
+	};
+	let res = await get(false);
+	// Links that ran out (or an album Plex has since changed): ask for new ones, once.
+	if (res.status === 403 || res.status === 404) { await res.body?.cancel(); res = await get(true); }
+	if (!res.ok) { await res.body?.cancel(); throw new HttpError(res.status === 416 ? 416 : 502, `The music server answered ${res.status}`); }
+	const headers = new Headers({ "Content-Type": res.headers.get("Content-Type") || "audio/mpeg", "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" });
+	for (const k of AUDIO_PASS) if (res.headers.get(k)) headers.set(k, res.headers.get(k));
+	return new Response(res.body, { status: res.status, headers });
 }
 
 // A hidden book answers as if it weren't there.
@@ -8073,7 +8176,7 @@ function page() {
 		"frame-ancestors 'none'",
 	].join("; ");
 	const html = PAGE.replaceAll("__NONCE__", nonce).replaceAll("__ICON__", ICON_URI).replaceAll("__WORDMARK__", WORDMARK_SVG)
-		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS + "\n" + READER_JS + "\n" + ART_JS.replace("__READ_SHELVES__", () => JSON.stringify(SHELVES_READ.map((x) => x[0])))).replace("__PLAYER_CSS__", () => PLAYER_CSS + READER_CSS);
+		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS + "\n" + READER_JS + "\n" + ART_JS.replace("__READ_SHELVES__", () => JSON.stringify(CAT_SHELF_ORDER.read)).replace("__HEAR_SHELVES__", () => JSON.stringify(CAT_SHELF_ORDER.hear))).replace("__PLAYER_CSS__", () => PLAYER_CSS + READER_CSS);
 	return new Response(html, {
 		headers: {
 			"Content-Type": "text/html; charset=utf-8",
@@ -8373,7 +8476,8 @@ const PLAYER_JS = String.raw`var RP = (function () {
 	// card's contents in order, with "voice" and "car" for those two.
 	// o.sleepEnd: the sleep timer's last choice ("End of chapter").
 	function playerView(o) {
-		var C = o.cls || {}, v = { drag: null, lists: [], cur: null };
+		// o.unit: what a part is called ("Chapter", or "Track" for an album).
+		var C = o.cls || {}, v = { drag: null, lists: [], cur: null }, unit = o.unit || "Chapter";
 		var el = function (tag, cls, name, html) {
 			var e = document.createElement(tag);
 			if (cls) e.className = cls;
@@ -8486,7 +8590,7 @@ const PLAYER_JS = String.raw`var RP = (function () {
 				chapters.forEach(function (c, i) {
 					var li = document.createElement("li"), b = document.createElement("button"), name = document.createElement("span"), at = document.createElement("span");
 					b.type = "button";
-					name.textContent = c.title || "Chapter " + (i + 1);
+					name.textContent = c.title || unit + " " + (i + 1);
 					at.className = "chtime";
 					at.textContent = clock(c.start);
 					b.append(name, at);
@@ -8520,12 +8624,12 @@ const PLAYER_JS = String.raw`var RP = (function () {
 				v.pos.textContent = clock(Math.max(0, p.t - ch.start));
 				v.left.textContent = "−" + clock(Math.max(0, ch.end - p.t));
 			}
-			v.seek.setAttribute("aria-label", n > 1 ? "Place in the chapter" : "Place in the " + (p.whole || "book"));
+			v.seek.setAttribute("aria-label", n > 1 ? "Place in the " + unit.toLowerCase() : "Place in the " + (p.whole || "book"));
 			v.seek.setAttribute("aria-valuetext", clock(Math.max(0, p.t - ch.start)) + " of " + clock(len));
 			v.play.innerHTML = p.playing ? ICONS.pause : ICONS.play;
 			v.play.setAttribute("aria-label", p.playing ? "Pause" : "Play");
 			v.next.disabled = !!p.nextOff;
-			v.info.textContent = (c ? "Chapter " + (ch.i + 1) + " of " + n + (p.left !== false ? " · " : "") : "") +
+			v.info.textContent = (c ? unit + " " + (ch.i + 1) + " of " + n + (p.left !== false ? " · " : "") : "") +
 				(p.left !== false ? hours(Math.max(0, tl.total - p.t)) + " left" : "");
 			if (ch.i !== v.cur) {
 				v.cur = ch.i;
@@ -9590,9 +9694,9 @@ var SHELF_ART = {
 };
 // The Lazy Classification classes, 000 to 900.
 var LCS_ART = ["screen", "philosophy", "religion", "scales", "letters", "science", "gear", "palette", "poetry", "globe"];
-// The reading shelves in their order (SHELVES_READ on the server).
-var READ_SHELVES = __READ_SHELVES__;
-return { art: ART, svg: svgArt, shelf: function (name) { return SHELF_ART[name] || null; }, lcs: LCS_ART, readShelves: READ_SHELVES };
+// The reading and listening shelves in their order (SHELVES_READ and SHELVES_HEAR on the server).
+var READ_SHELVES = __READ_SHELVES__, HEAR_SHELVES = __HEAR_SHELVES__;
+return { art: ART, svg: svgArt, shelf: function (name) { return SHELF_ART[name] || null; }, lcs: LCS_ART, readShelves: READ_SHELVES, hearShelves: HEAR_SHELVES };
 })();`;
 
 // The reader parts' look, the same in both pages (with PLAYER_CSS). How dark
@@ -9676,7 +9780,7 @@ function familyPage(env) {
 	].join("; ");
 	const siteKey = turnstileOn(env) ? env.TURNSTILE_SITE_KEY.replace(/[^\w-]/g, "") : "";
 	const html = FAMILY_PAGE.replaceAll("__NONCE__", nonce).replaceAll("__ICON__", FAMILY_ICON_URI).replaceAll("__TURNSTILE__", siteKey)
-		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS + "\n" + READER_JS + "\n" + ART_JS.replace("__READ_SHELVES__", () => JSON.stringify(SHELVES_READ.map((x) => x[0])))).replace("__PLAYER_CSS__", () => PLAYER_CSS + READER_CSS);
+		.replaceAll("__PDFJS__", PDFJS_URL).replaceAll("__PDFJS_DATA__", PDFJS_DATA_URL).replace("__PLAYER__", () => PLAYER_JS + "\n" + READER_JS + "\n" + ART_JS.replace("__READ_SHELVES__", () => JSON.stringify(CAT_SHELF_ORDER.read)).replace("__HEAR_SHELVES__", () => JSON.stringify(CAT_SHELF_ORDER.hear))).replace("__PLAYER_CSS__", () => PLAYER_CSS + READER_CSS);
 	return new Response(html, {
 		headers: {
 			"Content-Type": "text/html; charset=utf-8",
@@ -9761,6 +9865,7 @@ const FAMILY_PAGE = String.raw`<!doctype html>
 	.covers a { display: flex; flex-direction: column; gap: 3px; color: inherit; text-decoration: none; min-width: 0; }
 	.cover { position: relative; aspect-ratio: 2 / 3; border-radius: 5px; overflow: hidden; background: var(--sel); box-shadow: 0 1px 4px rgba(0,0,0,.22); margin-bottom: 5px; }
 	.cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+	.album .cover { aspect-ratio: 1; }
 	.gencover { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 10px; padding: 16% 12%; text-align: center;
 		color: #fbf7ee; font-family: var(--display); outline: 1px solid rgba(255,255,255,.35); outline-offset: -7px;
 		background-image: linear-gradient(90deg, rgba(0,0,0,.28), rgba(0,0,0,0) 7%, rgba(255,255,255,.06) 9%, rgba(0,0,0,0) 12%); }
@@ -10408,16 +10513,28 @@ var lbView = (function () {
 })();
 function h(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 function say(msg) { $("note").textContent = msg; $("note").hidden = !msg; }
-var FORMATS = { epub: "EPUB", pdf: "PDF", cbz: "Comics", txt: "Text", audiobook: "Audiobooks" };
-var KIND = { epub: "EPUB", pdf: "PDF", cbz: "Comic", txt: "Text", audiobook: "Audiobook" };
+var FORMATS = { epub: "EPUB", pdf: "PDF", cbz: "Comics", txt: "Text", audiobook: "Audiobooks", music: "Music" };
+var KIND = { epub: "EPUB", pdf: "PDF", cbz: "Comic", txt: "Text", audiobook: "Audiobook", music: "Album" };
 var COLORS = ["#7a3b2e", "#2f4f6f", "#3d5a3a", "#5b3f6e", "#8a6a1f", "#1f5e5e", "#6b2f45", "#4a4f63", "#7b4a1c", "#35524a"];
 var books = [], format = "", query = "", tag = "", me = {};
+// Music: the albums in Plex (see "Family music" on the server), shown in place of the books
+// when the Music button is on. An album's id is "m" and its catalog id, so it can't be taken
+// for a book's; its Listen page is #preview=m<id>, and its files come from base.
+var albums = [];
+function albumOf(a) {
+	return { id: "m" + a.id, type: "music", title: a.title, author: a.artist || "", year: a.year, cover: a.cover,
+		shelves: a.shelves || [], tags: [], base: "/api/family/music/" + a.id };
+}
+// What's being browsed: the albums with Music on, else the books.
+function pool() { return format === "music" ? albums : books; }
+// Where a book's or an album's cover, Listen page and files are.
+function apiOf(b) { return b.base || "/api/family/books/" + b.id; }
 // Showing one series' volumes: the address carries it (#series=Name) so Back returns to all books.
 function openSeries() { var m = /^#series=(.+)$/.exec(location.hash); return m ? decodeURIComponent(m[1]) : null; }
 // A book's Record: #book=<id>.
 function openBook() { var m = /^#book=(\d+)$/.exec(location.hash); return m ? Number(m[1]) : null; }
 // Its preview: #preview=<id>.
-function openPreview() { var m = /^#preview=(\d+)$/.exec(location.hash); return m ? Number(m[1]) : null; }
+function openPreview() { var m = /^#preview=(m?\d+)$/.exec(location.hash); return m ? (m[1][0] === "m" ? m[1] : Number(m[1])) : null; }
 var listScroll = 0, viaList = false, viaRecord = false, onRecord = false, onPreview = false, onShelf = false, records = {}, common = {};
 function store(k, v) { try { localStorage.setItem(k, v); } catch (e) {} if (PLACE_KEY.test(k)) placeChanged(k, v); }
 function read(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
@@ -10470,7 +10587,7 @@ function fillCover(cov, b) {
 		img.loading = "lazy";
 		img.decoding = "async";
 		img.addEventListener("error", function () { img.remove(); });
-		img.src = "/api/family/books/" + b.id + "/cover";
+		img.src = apiOf(b) + "/cover";
 		cov.append(img);
 	}
 	return cov;
@@ -10481,6 +10598,7 @@ var READ_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 4.5h6a4
 var LISTEN_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>';
 // Tapping a book opens its Record; Back returns to the same place in the list.
 function card(b) {
+	if (b.type === "music") return albumCard(b);
 	var li = h("li"), a = h("a"), cov = fillCover(h("div", "cover"), b);
 	a.href = "#book=" + b.id;
 	a.addEventListener("click", function () { listScroll = window.scrollY; viaList = true; });
@@ -10491,6 +10609,19 @@ function card(b) {
 	var fm = h("span", "dl fmt");
 	fm.innerHTML = (b.type === "audiobook" ? "" : READ_ICON) + (b.type === "audiobook" || b.audio ? LISTEN_ICON : "");
 	a.append(fm);
+	li.append(a);
+	return li;
+}
+
+// An album opens straight to its Listen page, its tracks listed there; Back comes back here.
+function albumCard(b) {
+	var li = h("li", "album"), a = h("a"), cov = fillCover(h("div", "cover"), b);
+	a.href = "#preview=" + b.id;
+	a.addEventListener("click", function () { listScroll = window.scrollY; viaRecord = true; });
+	a.setAttribute("aria-label", b.title + (b.author ? " by " + b.author : "") + ", album");
+	a.append(cov, h("span", "ct", b.title));
+	var by = [b.author, b.year].filter(Boolean).join(" · ");
+	if (by) a.append(h("span", "ca", by));
 	li.append(a);
 	return li;
 }
@@ -10525,6 +10656,10 @@ function pairAudio(list) {
 	});
 }
 function findBook(id) {
+	if (typeof id === "string") {
+		for (var j = 0; j < albums.length; j++) if (albums[j].id === id) return albums[j];
+		return null;
+	}
 	for (var i = 0; i < books.length; i++) {
 		if (books[i].id === id) return books[i];
 		if (books[i].audio && books[i].audio.id === id) return books[i].audio;
@@ -10537,6 +10672,7 @@ function renderFormats() {
 		have[b.type] = (have[b.type] || 0) + 1;
 		if (b.audio) have.audiobook = (have.audiobook || 0) + 1;
 	});
+	have.music = albums.length;
 	var kinds = Object.keys(FORMATS).filter(function (k) { return have[k]; });
 	box.textContent = "";
 	box.hidden = kinds.length < 2;
@@ -10545,8 +10681,12 @@ function renderFormats() {
 		btn.type = "button";
 		btn.setAttribute("aria-pressed", String(k === format));
 		btn.addEventListener("click", function () {
+			// Music has shelves of its own: going to it or from it lets go of the shelf picked.
+			var swap = (k === "music") !== (format === "music");
 			format = k;
-			if (k && pick) { pick = null; renderRecs(); }
+			if ((k && pick) || swap) { pick = null; renderRecs(); }
+			$("tag").hidden = k === "music" || !$("tag").options.length || $("tag").options.length < 2;
+			if (k === "music") { tag = ""; $("tag").value = ""; }
 			renderFormats();
 			render();
 		});
@@ -10618,19 +10758,32 @@ function isFact(b) {
 	return b.tags.some(function (t) { return NONFIC.test(fold(t)); }) && !b.tags.some(function (t) { return STORY.test(fold(t)); });
 }
 var pick = null, anyRecs = false;
+// Music's shelves have no drawings of their own yet: each is a record, its label and sleeve in
+// one of these colours, in turn.
+var DISCS = [["#3b4a6e", "#f2c66d"], ["#7a2f2a", "#f2c66d"], ["#2f6b5f", "#ef9a52"], ["#5b3f6e", "#f2c66d"], ["#8a6a1f", "#fbf7ee"],
+	["#1f5e5e", "#ef9a52"], ["#6b2f45", "#f2c66d"], ["#4a4f63", "#ef9a52"]];
+function discArt(i) {
+	var key = "disc" + (i % DISCS.length), c = DISCS[i % DISCS.length];
+	if (!ART[key]) ART[key] = [c[0], '<circle cx="40" cy="30" r="21" fill="#1c1a22"/>'
+		+ '<g fill="none" stroke="#fbf7ee" stroke-opacity=".14" stroke-width=".8"><circle cx="40" cy="30" r="17.5"/><circle cx="40" cy="30" r="14.5"/><circle cx="40" cy="30" r="11.5"/></g>'
+		+ '<path d="M27 20a16 16 0 0 1 9-5" fill="none" stroke="#fbf7ee" stroke-opacity=".35" stroke-width="1.4" stroke-linecap="round"/>'
+		+ '<circle cx="40" cy="30" r="7" fill="' + c[1] + '"/><circle cx="40" cy="30" r="1.4" fill="#1c1a22"/>'];
+	return key;
+}
 function genreButton(g) {
 	var btn = h("button", "genre"), art = h("span", "art");
 	btn.type = "button";
 	btn.setAttribute("aria-pressed", String(!!pick && (pick.id === g.id || (g.kind === "shelf" && pick.shelf === g.shelf))));
 	art.innerHTML = svgArt(g.art);
-	btn.append(art, h("span", "gl", g.label), h("span", "gn", g.n + (g.n === 1 ? " book" : " books")));
+	var unit = format === "music" ? [" album", " albums"] : [" book", " books"];
+	btn.append(art, h("span", "gl", g.label), h("span", "gn", g.n + (g.n === 1 ? unit[0] : unit[1])));
 	btn.addEventListener("click", function () {
 		// A shelf's card lets go of the shelf (and its subgenre); a subgenre's goes back to its shelf.
 		if (g.kind === "shelf") pick = pick && pick.shelf === g.shelf ? null : g;
 		else pick = pick && pick.id === g.id ? shelfPick(g.shelf) : g;
 		// A pick starts from the whole library: a format or tag left on would
 		// narrow it, often to nothing.
-		if (pick) { tag = ""; $("tag").value = ""; if (format) { format = ""; renderFormats(); } }
+		if (pick) { tag = ""; $("tag").value = ""; if (format && format !== "music") { format = ""; renderFormats(); } }
 		renderRecs();
 		render();
 	});
@@ -10652,8 +10805,8 @@ function subChip(g) {
 	return b;
 }
 function renderRecs() {
-	var counts = {}, subs = {};
-	books.forEach(function (b) {
+	var counts = {}, subs = {}, music = format === "music";
+	pool().forEach(function (b) {
 		var seen = {};
 		shelvesOf(b).forEach(function (x) {
 			var sh = x[0], sub = x[1] || "";
@@ -10666,8 +10819,8 @@ function renderRecs() {
 	books.forEach(function (b) { b.tags.forEach(function (t) { everywhere[t] = (everywhere[t] || 0) + 1; }); });
 	common = {};
 	Object.keys(everywhere).forEach(function (t) { if (everywhere[t] === books.length && books.length > 1) common[t] = 1; });
-	shelfList = RA.readShelves.filter(function (name) { return counts[name]; }).map(function (name) {
-		return { id: "s:" + name, kind: "shelf", shelf: name, label: name, art: RA.shelf(name) || "book", n: counts[name],
+	shelfList = (music ? RA.hearShelves : RA.readShelves).filter(function (name) { return counts[name]; }).map(function (name, i) {
+		return { id: "s:" + name, kind: "shelf", shelf: name, label: name, art: music ? discArt(i) : RA.shelf(name) || "book", n: counts[name],
 			test: function (b) { return shelvesOf(b).some(function (x) { return x[0] === name; }); } };
 	});
 	// A pick whose books have all gone lets go.
@@ -10685,11 +10838,12 @@ function renderRecs() {
 		return { id: "s:" + open + "\t" + sub, kind: "sub", shelf: open, sub: sub, label: sub, art: d ? RA.lcs[+d[1]] : "book", n: subs[open][sub],
 			test: function (b) { return shelvesOf(b).some(function (x) { return x[0] === open && x[1] === sub; }); } };
 	}) : [];
-	var cards = open === "Nonfiction";
+	var cards = open === "Nonfiction" && !music;
 	list.sort(cards ? function (a, b) { return a.sub < b.sub ? -1 : 1; } : function (a, b) { return b.n - a.n || (a.sub < b.sub ? -1 : 1); });
 	box.textContent = ""; chips.textContent = "";
 	list.forEach(function (g) { (cards ? box : chips).append(cards ? genreButton(g) : subChip(g)); });
 	$("hNon").textContent = open || "";
+	$("hFic").textContent = music ? "Music shelves" : "Shelves";
 	box.hidden = !(cards && list.length);
 	chips.hidden = !(!cards && list.length);
 	$("hNon").hidden = !list.length;
@@ -10748,9 +10902,10 @@ function render() {
 	document.title = "The Back Alley Library";
 	$("head").hidden = false;
 	var series = openSeries(), words = fold(query).split(/\s+/).filter(Boolean);
-	var shown = books.filter(function (b) {
+	var list = pool(), music = format === "music";
+	var shown = list.filter(function (b) {
 		if (series != null && fold(b.series) !== fold(series)) return false;
-		if (format && b.type !== format && !(format === "audiobook" && b.audio)) return false;
+		if (format && !music && b.type !== format && !(format === "audiobook" && b.audio)) return false;
 		if (tag && b.tags.indexOf(tag) < 0) return false;
 		if (pick && !pick.test(b)) return false;
 		var text = fold([b.title, b.author, b.series, b.fileTitle].join(" "));
@@ -10775,8 +10930,9 @@ function render() {
 		ul.append(card(b));
 	});
 	$("none").hidden = shown.length > 0;
+	var unit = music ? [" album", " albums"] : [" book", " books"];
 	$("count").textContent = series != null ? shown.length + (shown.length === 1 ? " volume" : " volumes")
-		: shown.length === books.length ? books.length + (books.length === 1 ? " book" : " books") : shown.length + " of " + books.length;
+		: shown.length === list.length ? list.length + (list.length === 1 ? unit[0] : unit[1]) : shown.length + " of " + list.length;
 }
 
 function showSub() {
@@ -11639,11 +11795,11 @@ function closePreview() {
 	pv = null;
 }
 function showPreview(b) {
-	var listen = b.type === "audiobook";
+	var music = b.type === "music", listen = b.type === "audiobook" || music;
 	document.title = (listen ? "Listen: " : "Read: ") + b.title + " · The Back Alley Library";
 	$("pvEye").textContent = listen ? "Listen" : "Read online";
-	$("pvBack").href = "#book=" + (b.parent || b).id;
-	$("pvBack").textContent = "‹ Back to the record";
+	$("pvBack").href = music ? "#" : "#book=" + (b.parent || b).id;
+	$("pvBack").textContent = music ? "‹ Back to music" : "‹ Back to the record";
 	$("pvTitle").textContent = b.title;
 	$("pvBy").textContent = b.author ? "by " + b.author : "";
 	$("pvBy").hidden = !b.author;
@@ -11671,7 +11827,7 @@ function showPreview(b) {
 	});
 }
 function previewPiece(b, at) {
-	return fetch("/api/family/books/" + b.id + "/preview" + (at ? "?at=" + at : "")).then(function (res) {
+	return fetch(apiOf(b) + "/preview" + (at ? "?at=" + at : "")).then(function (res) {
 		return res.json().catch(function () { return {}; }).then(function (d) {
 			if (!res.ok) throw new Error(d.error || "Couldn't load the book.");
 			return d;
@@ -11694,6 +11850,8 @@ function goToPlace(el) {
 	if (el) window.scrollTo(0, el.getBoundingClientRect().top + window.scrollY - window.innerHeight / 3 + 8);
 }
 function previewEnd(b, text) {
+	// Music is only to listen to here: nothing to download.
+	if (b.type === "music") { $("pvEnd").hidden = true; return; }
 	$("pvEndText").textContent = text;
 	$("pvEndText").hidden = !text;
 	downloadButton($("pvDl"), $("pvLeft"), b);
@@ -11727,7 +11885,9 @@ document.addEventListener("click", function (e) {
 // counts across a reload; and only when the place is still where it paused
 // (not after a jump to a chapter).
 function previewAudio(sess, b, d) {
-	$("pvNote").textContent = [b.narrator ? "Read by " + b.narrator : "", hours(d.duration || b.duration)].filter(Boolean).join(" · ");
+	var tracks = (d.files || []).length;
+	$("pvNote").textContent = (d.music ? [d.year, tracks === 1 ? "1 track" : tracks + " tracks", hours(d.duration)]
+		: [b.narrator ? "Read by " + b.narrator : "", hours(d.duration || b.duration)]).filter(Boolean).join(" · ");
 	var files = d.files || [], starts = [], total = 0;
 	files.forEach(function (f) { starts.push(total); total += f.duration || 0; });
 	var audio = h("audio"), cur = -1, pending = null, saved = 0;
@@ -11745,9 +11905,9 @@ function previewAudio(sess, b, d) {
 	var load = function (n, at, play) {
 		cur = n;
 		pending = at;
-		audio.src = "/api/family/books/" + b.id + "/audio/" + n;
+		audio.src = apiOf(b) + "/audio/" + n;
 		audio.defaultPlaybackRate = audio.playbackRate = rate;
-		part.textContent = "Part " + (n + 1) + " of " + files.length;
+		part.textContent = (d.music ? "Track " : "Part ") + (n + 1) + " of " + files.length;
 		part.hidden = files.length < 2;
 		if (play) audio.play().catch(function () {});
 	};
@@ -11788,7 +11948,8 @@ function previewAudio(sess, b, d) {
 	var pauseKey = "listenPause:" + b.id;
 	var placeNow = function () { return cur < 0 ? 0 : starts[cur] + (pending != null ? pending : audio.currentTime || 0); };
 	var rewind = function () {
-		if (soft) return;
+		// Music starts again where it stopped: backing up is for a sentence cut off.
+		if (soft || d.music) return;
 		var p = null;
 		try { p = JSON.parse(read(pauseKey) || "null"); } catch (e) {}
 		store(pauseKey, "");
@@ -11908,7 +12069,9 @@ function previewAudio(sess, b, d) {
 	var skip = function (by) { seek(now() + by, !audio.paused); };
 	// The player: the shared layout (RP.playerView), the same as the app's
 	// player page. Its buttons are wired to this book here.
-	var v = RP.playerView({ cls: { btn: "", play: "pplay", small: "small", seek: "pseek" }, sleepEnd: chapters.length ? "End of chapter" : "End of book" });
+	var v = RP.playerView({ cls: { btn: "", play: "pplay", small: "small", seek: "pseek" }, unit: d.music ? "Track" : "Chapter",
+		sleepEnd: chapters.length ? (d.music ? "End of track" : "End of chapter") : d.music ? "End of album" : "End of book" });
+	var parts = d.music ? "Tracks" : "Chapters";
 	var wire = function (x, fn) { x.addEventListener("click", fn); return x; };
 	var playBtn = wire(v.play, function () { if (audio.paused) audio.play().catch(function () {}); else audio.pause(); });
 	var prev = wire(v.prev, function () { step(-1); }), next = wire(v.next, function () { step(1); });
@@ -12053,7 +12216,7 @@ function previewAudio(sess, b, d) {
 			if (secs[k]) secs[k].classList.toggle("tabbed", many);
 		});
 	};
-	[["chapters", "Chapters"], ["marks", "Bookmarks"]].forEach(function (o) {
+	[["chapters", parts], ["marks", "Bookmarks"]].forEach(function (o) {
 		var b = h("button", null, o[1]);
 		b.type = "button";
 		b.addEventListener("click", function () { tabOn = o[0]; paintTabs(); });
@@ -12078,11 +12241,11 @@ function previewAudio(sess, b, d) {
 	};
 	if (chapters.length) {
 		var sec = h("section", "lpchaps");
-		sec.append(h("h2", null, "Chapters"));
+		sec.append(h("h2", null, parts));
 		dlg = h("dialog", "chapdlg");
-		dlg.setAttribute("aria-label", "Chapters");
+		dlg.setAttribute("aria-label", parts);
 		var hd = h("div", "chapdlghd");
-		hd.append(h("h2", null, "Chapters"), btn("x", "&times;", "Close", function () { dlg.close(); }));
+		hd.append(h("h2", null, parts), btn("x", "&times;", "Close", function () { dlg.close(); }));
 		dlg.append(hd);
 		lists = [h("ol", "chapters"), h("ol", "chapters")];
 		sec.append(lists[0]);
@@ -12118,7 +12281,7 @@ function previewAudio(sess, b, d) {
 	var setSleep = function (v) { sl.set(v, v === "chapter" ? chapterAt(now()).end : null); };
 	var sleepNow = sl.fire;
 	var paintSleep = function () {
-		sleepBtn.textContent = sl.label(chapters.length ? "chapter" : "book");
+		sleepBtn.textContent = sl.label(d.music ? (chapters.length ? "track" : "album") : chapters.length ? "chapter" : "book");
 		sleepBtn.classList.toggle("on", sl.on());
 	};
 
@@ -12146,7 +12309,7 @@ function previewAudio(sess, b, d) {
 		setMeta(null);
 		Object.keys(handlers).forEach(function (k) { try { ms.setActionHandler(k, handlers[k]); } catch (e) {} });
 		// The cover as a data: URL (RP.artwork).
-		var src = b.cover === "none" ? null : "/api/family/books/" + b.id + "/cover";
+		var src = b.cover === "none" ? null : apiOf(b) + "/cover";
 		if (src) fetch(src).then(RP.artwork).then(function (art) {
 			if (art && nowPlaying === eng) setMeta(art);
 		}).catch(function () {});
@@ -12461,8 +12624,10 @@ async function load() {
 	if (invite || !read("familyWelcomed")) welcome(true);
 	shelf.on = !!me.name;
 	var got = await Promise.all([fetch("/api/family/books").then(function (r) { return r.json(); }),
-		shelf.on ? shelfCall("GET", "/api/family/places").catch(function () { return null; }) : null]);
+		shelf.on ? shelfCall("GET", "/api/family/places").catch(function () { return null; }) : null,
+		fetch("/api/family/music").then(function (r) { return r.ok ? r.json() : {}; }).catch(function () { return {}; })]);
 	var data = got[0];
+	albums = (got[2].albums || []).map(albumOf);
 	books = pairAudio((data.books || []).slice()).sort(function (a, b) {
 		return fold(a.series || a.title).localeCompare(fold(b.series || b.title)) || (parseFloat(a.volume) || 0) - (parseFloat(b.volume) || 0) || fold(a.title).localeCompare(fold(b.title));
 	});
@@ -12498,7 +12663,8 @@ window.addEventListener("hashchange", function () {
 	if (/[#&]invite=/.test(location.hash)) return location.reload();
 	// Not signed in: the landing page stays as it is, with nothing of the library under it.
 	if (!$("landing").hidden) return;
-	var back = onRecord && !openBook() && !openPreview();
+	// Back from a Record opened from the list, or from an album's Listen page, goes back to where the list was.
+	var back = onRecord && !openBook() && !openPreview() || onPreview && !openPreview() && format === "music" && viaRecord;
 	if (back) viaList = false;
 	if (onPreview && !openPreview()) viaRecord = false;
 	render();
