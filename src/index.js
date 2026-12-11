@@ -9811,6 +9811,8 @@ const PLAYER_CSS = String.raw`
 	.lpmore .on > .ic, .sleepbtn.on > .ic { fill: currentColor; }
 	.lpmore .markbtn.on { border-color: var(--accent); color: var(--accent); }
 	.sleepbtn .sltx { margin-left: 6px; }
+	/* An album's three buttons sit closer to play: half the spread of the five. */
+	.lpmusic .lpctl { box-sizing: border-box; padding-inline: min(78px, 21%); }
 	.chapters .chartist { display: block; font-size: 13px; font-weight: 400; color: var(--muted); margin-top: 1px; }
 `;
 
