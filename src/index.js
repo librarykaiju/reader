@@ -21119,6 +21119,8 @@ function libQuery(offset) {
 }
 async function loadLibEntries(more) {
 	var key = JSON.stringify([lib.cats, lib.shelf, lib.sub, state.libSearch.trim()]);
+	// The books, to put a book and its audiobook on one card (mergedLibEntries).
+	if (!state.books) await loadBooks().catch(function () {});
 	if (!more && key === lib.key && lib.shelves) return paintLibEntries();
 	if (!lib.cats.length) { lib.key = key; lib.entries = []; lib.total = 0; return paintLibEntries(); }
 	var mine = ++lib.seq;
@@ -21142,10 +21144,44 @@ async function loadLibEntries(more) {
 		show($("libEntriesNote"), true);
 	}
 }
+// One card a work, as in the family library: the catalog has a book entry and an
+// audiobook entry for the same work (Audiobookshelf keeps them as two items), and
+// their copies are one Library entry (libEntries pairs them by title and author).
+// The first of the two to load keeps the card, with both copies.
+function mergedLibEntries(list) {
+	var pairOf = {}, seen = {}, out = [];
+	libEntries(state.books || []).forEach(function (b) {
+		pairOf[b.id] = b.id;
+		if (b.audio) pairOf[b.audio.id] = b.id;
+	});
+	list.forEach(function (e) {
+		var k = pairOf[e.read_id] || pairOf[e.listen_id];
+		if (!k || e.type === "comic") return out.push(e);
+		var m = seen[k];
+		if (!m) {
+			m = seen[k] = Object.assign({}, e, { work: k });
+			return out.push(m);
+		}
+		// The book entry leads (its cover and the drawn cover's "Book"), as the ebook does in the family library.
+		if (e.type === "book" && m.type !== "book") {
+			// Without a cover of its own, the book keeps the audiobook's.
+			if (e.cover) m.coverOf = null;
+			else if (m.cover && !m.coverOf) m.coverOf = { id: m.id, v: m.v };
+			m.type = "book";
+			m.id = e.id;
+			m.v = e.v;
+			m.cover = m.cover || e.cover;
+		}
+		if (!m.read_id && e.read_id) m.read_id = e.read_id;
+		if (!m.listen_id && e.listen_id) m.listen_id = e.listen_id;
+		if (!m.cover && e.cover) { m.cover = e.cover; m.coverOf = e; }
+	});
+	return out;
+}
 function paintLibEntries() {
 	var ul = $("libEntries");
 	ul.textContent = "";
-	lib.entries.forEach(function (e) { ul.append(libEntryCard(e)); });
+	mergedLibEntries(lib.entries).forEach(function (e) { ul.append(libEntryCard(e)); });
 	var q = state.libSearch.trim();
 	$("libEntriesNote").textContent = !lib.cats.length ? "Pick what to show." : q ? "Nothing matches “" + q + "”." : "Nothing on this shelf yet.";
 	show($("libEntriesNote"), !lib.entries.length);
@@ -21155,18 +21191,23 @@ function libEntryCard(e) {
 	var li = h("li"), a = h("a"), cov = h("div", "cover");
 	var lead = (e.creators || [])[0], by = lead ? lead.name : e.year ? String(e.year) : "";
 	cov.append(drawnCover({ title: e.title, author: by, type: e.type }));
-	if (e.cover) libCover(e, cov);
-	// A comic series opens its issues; a copy opens its Record; the rest, the catalog's record.
+	if (e.cover) libCover(e.coverOf || e, cov);
+	// The card opens the work's Record, where Read and Listen are, as in the family
+	// library. A comic series opens its issues; a record with no copy, the catalog's.
 	if (e.type === "comic" && e.copy_series) a.href = "#/library?series=" + encodeURIComponent(e.copy_series);
-	else if (e.read_id || e.listen_id) a.href = "#/record/" + (e.read_id || e.listen_id);
+	else if (e.work || e.read_id || e.listen_id) a.href = "#/record/" + (e.work || e.read_id || e.listen_id);
 	else { a.href = "/catalog#entry-" + e.id; a.target = "_blank"; a.rel = "noopener"; }
 	a.append(cov, h("span", "ct", e.title));
 	if (by) a.append(h("span", "ca", by));
+	// Which formats it has: the open book and headphones, as on the Shelf's cards.
+	if (e.listen_id) {
+		var f = h("span", "fmt");
+		f.innerHTML = (e.read_id ? READ_ICON : "") + LISTEN_ICON;
+		f.title = e.read_id ? "Ebook and audiobook" : "Audiobook";
+		a.append(f);
+	}
+	a.setAttribute("aria-label", e.title + (by ? ", " + by : "") + (e.listen_id ? (e.read_id ? ", ebook and audiobook" : ", audiobook") : ""));
 	li.append(a);
-	var acts = h("div", "acts");
-	if (e.listen_id) acts.append(button("Listen", "btn small primary", function () { location.hash = "#/listen/" + e.listen_id; }));
-	if (e.read_id) acts.append(button(e.type === "comic" ? "Read #1" : "Read", e.listen_id ? "btn small" : "btn small primary", function () { location.hash = "#/book/" + e.read_id; }));
-	if (acts.children.length) li.append(acts);
 	return li;
 }
 // A catalog cover, fetched with the token (the address needs it) and kept for the visit.
