@@ -14056,7 +14056,7 @@ __PLAYER_CSS__
 		<button id="refresh" class="btn" type="button">Refresh</button>
 		<button id="bookMenuBtn" class="btn" type="button" aria-label="Book options" aria-expanded="false" aria-controls="bookMenu" hidden>&#8943;</button>
 		<a id="dlBtn" class="btn dlbtn" href="#/downloads" hidden><span class="dlring" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 6v10M8 12.5l4 4 4-4"/></svg></span></a>
-		<button id="settingsBtn" class="btn" type="button" aria-label="Display settings" aria-expanded="false" aria-controls="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span class="reqdot" hidden></span></button>
+		<button id="settingsBtn" class="btn" type="button" aria-label="Settings" aria-expanded="false" aria-controls="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span class="reqdot" hidden></span></button>
 	</div>
 	<nav id="tabs" class="tabs" aria-label="Views">
 		<a href="#/unread" data-view="news" class="icon" aria-label="Feeds" title="Feeds"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/></svg></a>
@@ -14134,6 +14134,17 @@ __PLAYER_CSS__
 		<button type="button" data-on="1">On</button>
 	</div>
 	<p class="hint">While a book or the audiobook player is open, so it doesn't dim and lock as you read or listen. Car mode always keeps it on.</p>
+	<div id="libUpload">
+		<h2>Add books</h2>
+		<div class="uploadrow">
+			<label class="vh" for="uploadTag">Tag for uploads</label>
+			<select id="uploadTag"></select>
+			<button id="uploadBtn" class="btn primary" type="button">Upload</button>
+		</div>
+		<input id="bookFile" class="vh" type="file" accept=".txt,.pdf,.cbz,.epub,text/plain,application/pdf,application/vnd.comicbook+zip,application/x-cbz,application/zip,application/epub+zip" multiple tabindex="-1" aria-hidden="true">
+		<p class="hint">.txt, .pdf, DRM-free .epub, or .cbz comics. A file with the same name as a book in the Library replaces that book's file.</p>
+		<ul id="uploads" class="uploads"></ul>
+	</div>
 	<h2>Notes</h2>
 	<button id="exportNotes" class="btn small" type="button">Export notes</button>
 	<p class="hint">Every book's highlights and audiobook bookmarks, one Markdown file per book, in a zip for an Obsidian vault.</p>
@@ -14288,16 +14299,6 @@ __PLAYER_CSS__
 		<a id="libShelfBtn" class="btn ghost small" href="#/shelf">Shelf</a>
 		<button id="editBooks" class="btn ghost small" type="button">Edit</button>
 	</div>
-	<div id="libUpload">
-		<div class="uploadrow">
-			<label class="vh" for="uploadTag">Tag for uploads</label>
-			<select id="uploadTag"></select>
-			<button id="uploadBtn" class="btn primary" type="button">Upload</button>
-		</div>
-		<input id="bookFile" class="vh" type="file" accept=".txt,.pdf,.cbz,.epub,text/plain,application/pdf,application/vnd.comicbook+zip,application/x-cbz,application/zip,application/epub+zip" multiple tabindex="-1" aria-hidden="true">
-		<div class="hint">.txt, .pdf, DRM-free .epub, or .cbz comics. A file with the same name as a book here replaces that book's file. ⤓ keeps a book on this device for reading offline.</div>
-		<ul id="uploads" class="uploads"></ul>
-	</div>
 	<p id="libNote" class="hint" hidden>You're offline. These are the books downloaded on this device; your place syncs when you're back online.</p>
 	<div id="libBrowse" class="libbrowse" hidden>
 		<div id="libCats" class="libcats" role="group" aria-label="What to show"></div>
@@ -14346,7 +14347,7 @@ __PLAYER_CSS__
 	<ul id="libEntries" class="covers libentries" hidden></ul>
 	<p id="libEntriesNote" class="empty" hidden></p>
 	<button id="libMore" class="btn" type="button" hidden>More</button>
-	<p id="booksEmpty" class="empty" hidden>No books yet. Upload a .txt, .pdf, .epub or .cbz to start.</p>
+	<p id="booksEmpty" class="empty" hidden>No books yet. Upload a .txt, .pdf, .epub or .cbz from the ⚙ menu to start.</p>
 </section>
 
 <section id="bookView" hidden>
@@ -21065,7 +21066,6 @@ function renderBooks() {
 		show($("libLayout"), false);
 		show($("booksEmpty"), false);
 		show($("libNote"), false);
-		show($("libUpload"), true);
 		show($("editBooks"), true);
 		$("editBooks").textContent = "Edit";
 		state.libShown = [];
@@ -21094,7 +21094,7 @@ function renderBooks() {
 		: one ? "No books in this series" + (sel.length ? " with " + (sel.length > 1 ? "these tags." : "this tag.") : ".")
 		: sel.length && (state.books || []).length ? (sel.length > 1 ? "No books have all of these tags." : "No books with this tag.")
 		: fmt && (state.books || []).length ? (state.libFormat === "listen" ? "No audiobooks here yet." : "No ebooks here yet.")
-		: off ? "You're offline, and no books are downloaded on this device." : "No books yet. Upload a .txt, .pdf, .epub or .cbz to start.";
+		: off ? "You're offline, and no books are downloaded on this device." : "No books yet. Upload a .txt, .pdf, .epub or .cbz from the ⚙ menu to start.";
 	show($("booksEmpty"), !books.length);
 	// The offline bar says it now (offlineBar); this is for when it's not showing.
 	show($("libNote"), off && !!books.length && !isNetDown());
