@@ -22,3 +22,14 @@ Some parts are only in one page, and stay that way unless asked:
 The place syncs across devices in both, separately: the app through `books.position`, the family through their shelf (`family_places`, keyed per person; see "The shelf" in `src/index.js`). The family player still saves to `listen:<id>` with `store()`, which is what sends it to the shelf.
 
 When a change touches the shared code, say in the PR that both pages get it, and update both entries in `docs/setup.md` (the app's Library entry and the family library's **Listen** or reading entries). If a change can only go in one page, say so in the PR.
+
+## Records and items
+
+Follow the library standard of a bibliographic record and the items attached to it. A catalog entry (`catalog_entries`) is the bibliographic record. A row in `books` linked to it by `books.catalog_id` is an item: an upload joined to it, or an audiobook or ebook from Audiobookshelf. The record governs its items:
+
+- An item shows its record's details (title, author, series and number, description, cover) in the app and the family library, through `catalogPushToCopies` and `bookCover`. The item's own details (its file, an Audiobookshelf sync) don't override the record.
+- An edit to an item's details goes to its record (`catalogForwardBookEdit`), and from there to every item attached to it.
+- One work has one record. A new item joins the existing record for it (`catUploadMatch`) instead of making a second one.
+- A comic issue on a series record takes only the series name. The record is the series, not the issue.
+
+New features that touch titles, authors, descriptions or covers should read from the record, not from the item.
