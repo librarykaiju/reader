@@ -341,6 +341,13 @@ def iso_ms(v):
         return 0
 
 
+def komga_version(se):
+    """A series' version: when Komga last changed it, in seconds, and its book count (a new book doesn't
+    always change lastModified). Seconds, not milliseconds: Reader is JavaScript, which can't hold a whole
+    number past 2**53 exactly, and a rounded version never matches, so the series is resent every run."""
+    return iso_ms(se.get("lastModified")) // 1000 * 10000 + int(se.get("booksCount") or 0) % 10000
+
+
 def year_of(v):
     m = re.search(r"\b(1[5-9]\d\d|20\d\d)\b", str(v or ""))
     return int(m.group(1)) if m else None
@@ -454,7 +461,7 @@ class KomgaSource:
             d = self.get("/api/v1/series", page=page, size=PAGE, deleted="false")
             for se in d.get("content") or []:
                 # A new book doesn't always change the series' lastModified: the count goes in too.
-                ver = iso_ms(se.get("lastModified")) * 10000 + int(se.get("booksCount") or 0) % 10000
+                ver = komga_version(se)
                 yield se["id"], ver, True, (libs.get(se.get("libraryId")), se)
             page += 1
             if d.get("last", True):
@@ -485,7 +492,7 @@ class KomgaSource:
             "blurb": plain(md.get("summary") or bm.get("summary")),
             "genres": [g.title() if g.islower() else g for g in (md.get("genres") or []) if g][:20], "creators": cr,
             "link": f"{KOMGA_PUBLIC_URL}/series/{se['id']}", "cover": f"komga:{se['id']}:{se.get('lastModified')}",
-            "updated": iso_ms(se.get("lastModified")) * 10000 + int(se.get("booksCount") or 0) % 10000,
+            "updated": komga_version(se),
             "added": iso_ms(se.get("created")) or None,
             "details": {k: v for k, v in d.items() if v not in (None, "", 0)}, "children": children, "origin": lib,
         }
