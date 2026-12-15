@@ -6366,7 +6366,9 @@ function imageSize(buf) {
 	return null;
 }
 function catIsSquare(buf) { const s = imageSize(buf); return !!s && s.h > 0 && s.w / s.h > 0.85; }
-function catIsTall(buf) { const s = imageSize(buf); return !!s && s.w >= 150 && s.h / s.w > 1.2; }
+// Tall like a book, and big enough to show on a record page (Google's thumbnails are about 128 px wide).
+const CATALOG_PRINT_MIN_W = 300;
+function catIsTall(buf) { const s = imageSize(buf); return !!s && s.w >= CATALOG_PRINT_MIN_W && s.h / s.w > 1.2; }
 // The title to search for: no subtitle, edition note or "(Unabridged)".
 function catPrintTitle(t) {
 	return String(t || "").replace(/\([^)]*\)|\[[^\]]*\]/g, " ").split(/:| - | — /)[0].replace(/\b(un)?abridged\b/gi, " ").replace(/\s+/g, " ").trim();
@@ -6399,6 +6401,8 @@ async function catFindPrintCover(env, e) {
 	try {
 		const gb = await catGoogleBooks(env, "volumes", { q: `intitle:${title} inauthor:${author}`, maxResults: "5", printType: "books" });
 		for (const it of (gb.items || []).filter((x) => x.volumeInfo?.imageLinks && fits(x.volumeInfo.authors)).slice(0, 2)) {
+			const big = await catFetchCover(catGoogleBig(it.id));
+			if (big) return big;
 			const full = await catGoogleBooks(env, `volumes/${encodeURIComponent(it.id)}`, {}).catch(() => it);
 			const u = catGoogleCover(full.volumeInfo?.imageLinks || it.volumeInfo.imageLinks, false);
 			const got = u && await catFetchCover(u);
@@ -6419,7 +6423,15 @@ async function catalogPrintCover(env, id, given) {
 		if (!obj) return "kept";
 		const print = obj.customMetadata?.print || "";
 		const bytes = await obj.arrayBuffer();
-		if (/^https:/.test(print)) return "kept";
+		// A print cover kept before small ones were turned away (Google's thumbnails) is looked for again.
+		if (/^https:/.test(print) && ((imageSize(bytes) || {}).w || 0) >= CATALOG_PRINT_MIN_W) return "kept";
+		if (/^https:/.test(print)) {
+			const got = await catFindPrintCover(env, e);
+			if (!got) return "kept";
+			await env.BOOKS.put(key, got.bytes, { httpMetadata: { contentType: got.type }, customMetadata: { src: obj.customMetadata?.src || e.cover_src || "", print: got.from } });
+			await env.DB.prepare("UPDATE catalog_entries SET updated_at = ? WHERE id = ?").bind(Date.now(), id).run();
+			return "print";
+		}
 		if (print.startsWith("none:") && Date.now() - Number(print.slice(5)) < CATALOG_PRINT_RETRY) return "tried";
 		cur = { bytes, type: obj.httpMetadata?.contentType || "image/jpeg", src: obj.customMetadata?.src || e.cover_src || "" };
 	}
@@ -7425,6 +7437,15 @@ async function catGoogleBooks(env, path, params) {
 		throw e;
 	}
 }
+// Google Books' full-size front cover: the publisher image, asked for at up to 800 × 1200. The API's own
+// imageLinks top out at thumbnail size (about 128 px wide) for most books, too small for a record.
+function catGoogleBig(id) { return `https://books.google.com/books/publisher/content/images/frontcover/${encodeURIComponent(id)}?fife=w800-h1200&source=gbs_api`; }
+// -> the URL of a Google Books volume's cover worth keeping: the full-size one when it comes back big
+// enough, else the largest imageLinks has.
+async function catGoogleBestCover(id, links) {
+	const got = await catFetchCover(catGoogleBig(id));
+	return got ? got.from : catGoogleCover(links, false);
+}
 // Google Books' cover, on https and without its curled corner; small for a result, the largest it has for a match.
 function catGoogleCover(links, small) {
 	if (!links) return null;
@@ -7568,7 +7589,7 @@ async function catalogLookupMatch(env, url) {
 			title: [i.title, i.subtitle].filter(Boolean).join(": "), year: catYear(i.publishedDate), genres,
 			creators: (i.authors || []).map((name) => ({ role: "Author", name })),
 			blurb: i.description ? catPlainText(i.description).slice(0, 6000) : null,
-			cover: catGoogleCover(i.imageLinks, false), link: i.canonicalVolumeLink || `https://books.google.com/books?id=${ref}`, from: "Google Books",
+			cover: await catGoogleBestCover(ref, i.imageLinks), link: i.canonicalVolumeLink || `https://books.google.com/books?id=${ref}`, from: "Google Books",
 		} });
 	}
 	if (kind === "ol" && /^OL\d+W$/.test(ref)) {
