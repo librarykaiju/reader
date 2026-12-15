@@ -14783,10 +14783,6 @@ __PLAYER_CSS__
 			<div id="recActs" class="racts"></div>
 		</div>
 	</div>
-	<section id="recChapSec" class="rsec" hidden>
-		<h3>Chapters</h3>
-		<ol id="recChapters" class="chapters"></ol>
-	</section>
 	<section id="recBlurbSec" class="rsec" hidden>
 		<h3>From the jacket</h3>
 		<div id="recBlurb" class="blurb"></div>
@@ -14795,6 +14791,10 @@ __PLAYER_CSS__
 	<section id="recAppealSec" class="rsec" hidden>
 		<h3>Appeal</h3>
 		<dl id="recAppeal" class="appeal"></dl>
+	</section>
+	<section id="recChapSec" class="rsec" hidden>
+		<h3>Chapters</h3>
+		<ol id="recChapters" class="chapters"></ol>
 	</section>
 </section>
 
