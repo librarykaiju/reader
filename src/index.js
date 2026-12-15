@@ -3050,6 +3050,7 @@ async function bookPart(env, id, url) {
 const COMIC_LAYOUTS = ["pages", "scroll", "rtl"];
 async function updateBook(request, env, id) {
 	const body = await readJSON(request);
+	await catalogForwardBookEdit(env, id, body);
 	const sets = [];
 	const params = [];
 	if (body.title !== undefined) {
@@ -3636,6 +3637,15 @@ async function absSharesItem(env, book) {
 	return !!(await env.DB.prepare("SELECT 1 FROM books WHERE abs_id = ? AND gone_at IS NULL LIMIT 1").bind(book.abs_ebook).first());
 }
 async function bookCover(env, id) {
+	// A joined upload (not a comic issue) shows its record's cover, when the record has one.
+	const rec = await env.DB.prepare(
+		`SELECT c.id FROM books b JOIN catalog_entries c ON c.id = b.catalog_id WHERE b.id = ? AND b.abs_id IS NULL AND b.abs_ebook IS NULL
+			AND c.gone_at IS NULL AND c.cover_key IS NOT NULL AND c.type != 'comic' AND NOT (c.source = 'reader' AND c.source_id = CAST(b.id AS TEXT))`,
+	).bind(id).first().catch(() => null);
+	if (rec) {
+		const obj = await env.BOOKS.get(`catalog/covers/${rec.id}`);
+		if (obj) return coverResponse(obj.body, obj.httpMetadata?.contentType || "image/jpeg");
+	}
 	const book = await getBook(env, id);
 	const shared = await absSharesItem(env, book);
 	const stored = await env.BOOKS.get(coverKey(id));
@@ -6793,6 +6803,73 @@ function catUploadMatch(cands, b) {
 async function catalogReaderJoin(env, bookId, to) {
 	await env.DB.prepare("UPDATE books SET catalog_id = ? WHERE id = ?").bind(to, bookId).run();
 	await catalogReaderGone(env, bookId);
+	await catalogPushToUploads(env, to);
+}
+// A joined upload shows its record's details in Reader and the family library: the title, author, series
+// and number, and the description (unless that's only a download note). A comic on a Komga series takes
+// just the series name, since the record is the series, not the issue. Run whenever the record changes
+// (a catalog edit, an agent run) and after each change to the book, so the file's own details give way.
+const UPLOAD_SQL = "abs_id IS NULL AND abs_ebook IS NULL AND gone_at IS NULL";
+function catRecordAuthor(creators) {
+	const list = Array.isArray(creators) ? creators.filter((c) => c && c.name) : [];
+	const authors = list.filter((c) => /author|writer/i.test(c.role || ""));
+	return (authors.length ? authors : list.slice(0, 1)).map((c) => c.name).slice(0, 3).join(", ") || null;
+}
+// One query for the record and its joined uploads (all records with any, when entryId is null),
+// then only the books whose details differ are written.
+async function catalogPushToUploads(env, entryId) {
+	try {
+		const { results: rows } = await env.DB.prepare(
+			`SELECT c.id AS eid, c.type, c.title AS e_title, c.creators, c.series AS e_series, c.series_no, c.blurb AS e_blurb,
+				b.id, b.filename, b.title, b.author, b.series, b.volume, b.blurb
+			FROM books b JOIN catalog_entries c ON c.id = b.catalog_id
+			WHERE b.abs_id IS NULL AND b.abs_ebook IS NULL AND b.gone_at IS NULL AND c.gone_at IS NULL
+				AND NOT (c.source = 'reader' AND c.source_id = CAST(b.id AS TEXT))${entryId ? " AND c.id = ?" : ""}`,
+		).bind(...(entryId ? [entryId] : [])).all();
+		const stmts = [];
+		for (const r of rows) {
+			let creators = [];
+			try { creators = JSON.parse(r.creators || "[]"); } catch {}
+			const want = r.type === "comic" || /\.cbz$/i.test(r.filename || "")
+				? { series: r.e_title || r.series }
+				: { title: r.e_title || r.title, author: catRecordAuthor(creators) || r.author, series: r.e_series || null,
+					volume: r.series_no != null ? String(r.series_no) : null, ...(r.e_blurb && !blurbJunk(r.e_blurb) ? { blurb: r.e_blurb } : {}) };
+			const keys = Object.keys(want).filter((k) => (want[k] ?? null) !== (r[k] ?? null));
+			if (keys.length) stmts.push(env.DB.prepare(`UPDATE books SET ${keys.map((k) => k + " = ?").join(", ")} WHERE id = ?`).bind(...keys.map((k) => want[k] ?? null), r.id));
+		}
+		for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+		return stmts.length;
+	} catch (err) {
+		console.warn("record to uploads", entryId, err);
+		return 0;
+	}
+}
+// Every record with a joined upload, after an agent run brought new details.
+function catalogPushAllUploads(env) { return catalogPushToUploads(env, null); }
+// Edit details in Reader on a joined upload edits its record instead (which then shows on the book).
+// Details read from the file (fromFile) don't: the record wins over the file.
+async function catalogForwardBookEdit(env, id, body) {
+	const keys = ["title", "author", "series", "volume"].filter((k) => body[k] !== undefined);
+	if (!keys.length || body.fromFile) return;
+	const b = await env.DB.prepare(`SELECT id, catalog_id FROM books WHERE id = ? AND ${UPLOAD_SQL}`).bind(id).first();
+	if (!b || !b.catalog_id) return;
+	const e = await env.DB.prepare("SELECT id, source, source_id, type, creators FROM catalog_entries WHERE id = ? AND gone_at IS NULL").bind(b.catalog_id).first();
+	if (!e || (e.source === "reader" && e.source_id === String(id))) return;
+	const edit = {};
+	if (e.type === "comic") { if (body.series !== undefined && str(body.series, 300)) edit.title = str(body.series, 300); }
+	else {
+		if (body.title !== undefined && str(body.title, 300)) edit.title = str(body.title, 300);
+		if (body.series !== undefined) edit.series = str(body.series, 300) || null;
+		if (body.volume !== undefined) edit.series_no = str(body.volume, 40) || null;
+		if (body.author !== undefined) {
+			let creators = [];
+			try { creators = JSON.parse(e.creators || "[]"); } catch {}
+			const rest = creators.filter((c) => c && !/author|writer/i.test(c.role || ""));
+			const names = String(str(body.author, 300) || "").split(/\s*(?:,|&| and )\s*/).filter(Boolean);
+			edit.creators = [...names.map((name) => ({ role: "Author", name })), ...rest];
+		}
+	}
+	if (Object.keys(edit).length) await catalogEdit(new Request("https://reader/edit", { method: "PATCH", body: JSON.stringify(edit) }), env, e.id);
 }
 // After each Audiobookshelf or Komga run and each Reader sync that adds books: uploads that weren't
 // matched when they came in (their record came later) join theirs now.
@@ -6803,13 +6880,14 @@ async function catalogLinkUploads(env) {
 			JOIN catalog_entries c ON c.id = b.catalog_id AND c.source = 'reader' AND c.source_id = CAST(b.id AS TEXT)
 			WHERE b.gone_at IS NULL AND b.abs_id IS NULL AND b.abs_ebook IS NULL AND (c.edited IS NULL OR c.edited NOT LIKE '%"separate"%')`,
 		).all();
-		if (!rows.length) return 0;
+		if (!rows.length) { await catalogPushAllUploads(env); return 0; }
 		const cands = await catUploadCandidates(env);
 		let n = 0;
 		for (const b of rows) {
 			const to = catUploadMatch(cands, b);
 			if (to) { await catalogReaderJoin(env, b.id, to); n++; }
 		}
+		await catalogPushAllUploads(env);
 		return n;
 	} catch (err) {
 		console.warn("upload links", err);
@@ -6831,7 +6909,7 @@ async function catalogReaderSync(env, id, keepOwn) {
 			// Joined to another record that's still there: no entry of its own.
 			if (b.catalog_id && (!cur || b.catalog_id !== cur.id)) {
 				const to = await env.DB.prepare("SELECT id FROM catalog_entries WHERE id = ? AND gone_at IS NULL").bind(b.catalog_id).first();
-				if (to) { if (cur && !cur.gone_at) await catalogReaderGone(env, id); return; }
+				if (to) { if (cur && !cur.gone_at) await catalogReaderGone(env, id); await catalogPushToUploads(env, b.catalog_id); return; }
 			}
 			if (!(cur && catEdited(cur).includes("separate"))) {
 				const to = catUploadMatch(await catUploadCandidates(env), b);
@@ -7062,6 +7140,7 @@ async function catalogEdit(request, env, id) {
 	await env.DB.batch(stmts);
 	await catFacetsEdit(env, row, { ...row, edited: edited.size ? "x" : null, genres: cur.genres });
 	if (changes.some((c) => c.f === "genres")) await catalogShelvesUpdate(env);
+	await catalogPushToUploads(env, id);
 	return catalogGet(env, id);
 }
 
@@ -24535,6 +24614,7 @@ function epubDetails(b, meta) {
 	if (meta.title && b.title === made && meta.title !== b.title) patch.title = meta.title;
 	["author", "series", "volume"].forEach(function (k) { if (meta[k] && meta[k] !== b[k]) patch[k] = meta[k]; });
 	if (!Object.keys(patch).length) return Promise.resolve();
+	patch.fromFile = true;
 	return apiJSON("/api/books/" + b.id, { method: "PATCH", json: patch }).then(function (d) {
 		Object.assign(b, d.book);
 		keepBookDetails(b);
