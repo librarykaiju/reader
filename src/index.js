@@ -5637,6 +5637,9 @@ function blurbText(s) {
 		.replace(/[ \t]+/g, " ")
 		.split(/\n\s*\n/).map((p) => p.replace(/\s*\n\s*/g, " ").trim()).filter(Boolean).join("\n\n");
 	if (t.length > BLURB_MAX) t = t.slice(0, BLURB_MAX).replace(/\s+\S*$/, "") + "…";
+	// A download's note in the description field ("Downloaded from Z-Library") isn't jacket copy:
+	// none, so the record looks further (Open Library, Google Books, then the model).
+	if (blurbJunk(t)) return null;
 	return t || null;
 }
 
@@ -5834,7 +5837,7 @@ function recordDue(book, soon) {
 	if (!r.from.catalog) return true;
 	// No jacket copy (the sources were down, or out of quota) is tried again, as appeal terms are.
 	const stale = soon || Date.now() - book.record_at > RECORD_RETRY_MS;
-	if (!r.blurb && r.from.blurb !== "edited" && stale) return true;
+	if ((!r.blurb || blurbJunk(r.blurb)) && r.from.blurb !== "edited" && stale) return true;
 	return !r.appeal && r.from.appeal !== "edited" && (soon || Date.now() - book.record_at > RECORD_RETRY_MS);
 }
 
@@ -5842,7 +5845,8 @@ function recordDue(book, soon) {
 // and saves it. book: a books row (with r2_key). -> the record.
 async function fillRecord(env, book, refresh) {
 	const had = recordJSON(book), from = { ...had.from };
-	const keep = (k) => from[k] === "edited" || (!refresh && had[k]);
+	// A kept blurb that's only a download's note (kept before those were turned away) is looked up again.
+	const keep = (k) => from[k] === "edited" || (!refresh && had[k] && !(k === "blurb" && blurbJunk(had.blurb)));
 	let blurb = keep("blurb") ? had.blurb : null, pages = keep("pages") ? had.pages : null, appeal = keep("appeal") ? had.appeal : null;
 	if (!keep("blurb")) delete from.blurb;
 	if (!keep("pages")) delete from.pages;
@@ -6343,9 +6347,8 @@ async function catalogList(env, url) {
 	const type = url.searchParams.get("type") || "", genre = str(url.searchParams.get("genre"), 60);
 	const offset = clampInt(url.searchParams.get("offset"), 0, 1e6, 0);
 	const where = ["gone_at IS NULL"], args = [];
-	// Needs a look: from the folders without good metadata, and not edited yet.
-	const folders = JSON.stringify(catalogLookFolders(env));
-	if (url.searchParams.get("look") === "1") { where.push("edited IS NULL AND origin IN (SELECT value FROM json_each(?))"); args.push(folders); }
+	// Needs a look: from the folders without good metadata, or a book with no real description, and not edited yet.
+	if (url.searchParams.get("look") === "1") { const lw = catLookWhere(env); where.push(lw.sql); args.push(...lw.args); }
 	if (CATALOG_TYPES.has(type)) { where.push("type = ?"); args.push(type); }
 	// types=book,audiobook: more than one type (the app's Library cards).
 	const types = (url.searchParams.get("types") || "").split(",").filter((t) => CATALOG_TYPES.has(t));
@@ -6405,19 +6408,19 @@ function catTopGenres(counts) {
 	return Object.entries(counts || {}).filter(([, n]) => n > 0).map(([name, n]) => ({ name, n }))
 		.sort((a, b) => b.n - a.n || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)).slice(0, CATALOG_GENRES_SHOWN);
 }
-function catLookKey(env) { return "catalog_look:" + JSON.stringify(catalogLookFolders(env)); }
+function catLookKey(env) { return "catalog_look:2:" + JSON.stringify(catalogLookFolders(env)); }
 // Just the Needs a look count (the Library's link), from the same kept number.
 async function catalogLookCount(env) {
 	const lookKey = catLookKey(env);
 	const kept = await env.DB.prepare("SELECT v FROM sync_state WHERE k = ?").bind(lookKey).first("v").catch(() => null);
 	if (kept != null && Number.isFinite(Number(kept))) return Number(kept);
-	const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM catalog_entries WHERE gone_at IS NULL AND edited IS NULL AND origin IN (SELECT value FROM json_each(?))")
-		.bind(JSON.stringify(catalogLookFolders(env))).first("n");
+	const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE gone_at IS NULL AND ${catLookWhere(env).sql}`)
+		.bind(...catLookWhere(env).args).first("n");
 	await env.DB.prepare("INSERT INTO sync_state (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(lookKey, String(n)).run().catch(() => {});
 	return n;
 }
 async function catalogFacets(env) {
-	const lookKey = catLookKey(env), folders = JSON.stringify(catalogLookFolders(env));
+	const lookKey = catLookKey(env);
 	const { results } = await env.DB.prepare("SELECT k, v FROM sync_state WHERE k IN (?, ?)").bind(CAT_GENRES_KEY, lookKey).all();
 	const kept = new Map(results.map((r) => [r.k, r.v]));
 	let counts = null, look = null;
@@ -6433,8 +6436,8 @@ async function catalogFacets(env) {
 		save.push([CAT_GENRES_KEY, JSON.stringify(counts)]);
 	}
 	if (look === null) {
-		look = await env.DB.prepare("SELECT COUNT(*) AS n FROM catalog_entries WHERE gone_at IS NULL AND edited IS NULL AND origin IN (SELECT value FROM json_each(?))")
-			.bind(folders).first("n");
+		const lw = catLookWhere(env);
+		look = await env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE gone_at IS NULL AND ${lw.sql}`).bind(...lw.args).first("n");
 		save.push([lookKey, String(look)]);
 	}
 	if (save.length) await env.DB.batch(save.map(([k, v]) => env.DB.prepare("INSERT INTO sync_state (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(k, v)));
@@ -6767,7 +6770,7 @@ async function catalogReaderSync(env, id) {
 		).bind(String(id), r.type, r.title, r.sort_title, JSON.stringify(r.creators), r.series, r.series_no, r.year, JSON.stringify(r.genres), r.blurb,
 			r.call_override, catSearch(r), b.created_at || now, now).first();
 		if (row && b.catalog_id !== row.id) await env.DB.prepare("UPDATE books SET catalog_id = ? WHERE id = ?").bind(row.id, id).run();
-		await catFacetsEdit(env, cur || { gone_at: 1 }, { ...r, gone_at: null, edited: null, origin: null });
+		await catFacetsEdit(env, cur || { gone_at: 1 }, { ...r, gone_at: null, edited: cur ? cur.edited : null, origin: null });
 	} catch (err) {
 		// The book's own change already went through; the entry catches up on its next change.
 		console.warn("catalog entry for book", id, err);
@@ -6786,7 +6789,7 @@ function catFacetsClear(env) {
 }
 // One entry changed from before to after ({gone_at, edited, origin, type, genres}): move the kept counts to match.
 // A count that isn't kept stays missing and is counted on the next visit.
-function catInLook(env, r) { return !r.gone_at && !r.edited && catalogLookFolders(env).includes(r.origin) ? 1 : 0; }
+function catInLook(env, r) { return !r.gone_at && !r.edited && catNeedsLook(env, r) ? 1 : 0; }
 function catGenresOf(r) {
 	if (r.gone_at) return [];
 	try { const g = Array.isArray(r.genres) ? r.genres : JSON.parse(r.genres || "[]"); return Array.isArray(g) ? [...new Set(g.filter((x) => typeof x === "string"))] : []; } catch { return []; }
@@ -6841,7 +6844,7 @@ async function catalogGet(env, id) {
 	const ed = catEdited(r);
 	entry.edited = ed.filter((f) => f !== "checked");
 	entry.checked = ed.includes("checked");
-	entry.look = !!r.origin && catalogLookFolders(env).includes(r.origin);
+	entry.look = catNeedsLook(env, r);
 	// Each edited field's latest write-back: waiting, applied or failed (with why).
 	const { results } = await env.DB.prepare(
 		"SELECT field, status, error, applied_at FROM catalog_edits WHERE entry_id = ? AND status IN ('waiting', 'applied', 'failed', 'local') ORDER BY id DESC LIMIT 60",
@@ -6886,6 +6889,30 @@ const CATALOG_UA = "reader-catalog/1.0 (https://github.com/librarykaiju/reader)"
 function catalogLookFolders(env) {
 	return (env.CATALOG_LOOK_FOLDERS || "Bandcamp,YouTube Music,YouTube,Vocaloid").split(",").map((x) => x.trim()).filter(Boolean).slice(0, 20);
 }
+// Books and audiobooks with no real description also need a look: none at all, or only a
+// note a download left in the description field ("Downloaded from Z-Library", "Downloaded at
+// libro.fm"). A long description that happens to name one of these is a real one.
+const CATALOG_JUNK_BLURB = ["libro.fm", "z-lib", "zlib", "z-library", "downloaded from", "downloaded at", "downloaded with", "annas-archive", "anna's archive"];
+const CATALOG_JUNK_BLURB_MAX = 400;
+// Only a download's note, not a description.
+function blurbJunk(text) {
+	const b = String(text || "").trim().toLowerCase();
+	return !!b && b.length < CATALOG_JUNK_BLURB_MAX && CATALOG_JUNK_BLURB.some((w) => b.includes(w));
+}
+function catBlurbJunk(r) {
+	if (r.type !== "book" && r.type !== "audiobook") return false;
+	return !String(r.blurb || "").trim() || blurbJunk(r.blurb);
+}
+// The same in SQL: where = an entry that needs a look, given the folders as ?1-style args (args).
+function catLookWhere(env) {
+	const junk = CATALOG_JUNK_BLURB.map(() => "lower(blurb) LIKE ?").join(" OR ");
+	return {
+		sql: `(edited IS NULL AND (origin IN (SELECT value FROM json_each(?)) OR (type IN ('book', 'audiobook') AND (blurb IS NULL OR trim(blurb) = ''
+			OR (length(blurb) < ${CATALOG_JUNK_BLURB_MAX} AND (${junk}))))))`,
+		args: [JSON.stringify(catalogLookFolders(env)), ...CATALOG_JUNK_BLURB.map((w) => "%" + w + "%")],
+	};
+}
+function catNeedsLook(env, r) { return (!!r.origin && catalogLookFolders(env).includes(r.origin)) || catBlurbJunk(r); }
 function catEdited(row) {
 	try { const v = JSON.parse(row.edited || "[]"); return Array.isArray(v) ? v.filter((x) => typeof x === "string") : []; } catch { return []; }
 }
@@ -6945,12 +6972,12 @@ async function catalogEdit(request, env, id) {
 }
 
 // Covers a lookup may offer: the Cover Art Archive (and archive.org, where it redirects), Bandcamp's image host, YouTube's.
-const CATALOG_COVER_HOSTS = /^(?:coverartarchive\.org|(?:[\w-]+\.)*archive\.org|(?:[\w-]+\.)*bcbits\.com|i\d?\.ytimg\.com)$/i;
+const CATALOG_COVER_HOSTS = /^(?:coverartarchive\.org|(?:[\w-]+\.)*archive\.org|(?:[\w-]+\.)*bcbits\.com|i\d?\.ytimg\.com|books\.google\.com|books\.googleusercontent\.com|covers\.openlibrary\.org)$/i;
 function catCoverHostOk(u) { try { const x = new URL(u); return x.protocol === "https:" && CATALOG_COVER_HOSTS.test(x.hostname); } catch { return false; } }
 
 // PUT /api/catalog-entries/:id/cover: the image itself (an upload), or {"url"} of a lookup's cover.
 async function catalogEditCover(request, env, id) {
-	const row = await env.DB.prepare("SELECT id, source, edited, origin, gone_at FROM catalog_entries WHERE id = ?").bind(id).first();
+	const row = await env.DB.prepare("SELECT id, source, type, blurb, edited, origin, gone_at FROM catalog_entries WHERE id = ?").bind(id).first();
 	if (!row) throw new HttpError(404, "No such entry");
 	let type = (request.headers.get("Content-Type") || "").split(";")[0].trim(), bytes;
 	if (type === "application/json") {
@@ -6982,7 +7009,7 @@ async function catalogEditCover(request, env, id) {
 // PUT /api/catalog-entries/:id/checked {checked}: Looks fine. Needs a look lists what's in its folders with nothing
 // in edited, so this puts "checked" there (not a field: the agent's runs and write-back ignore it), or takes it out.
 async function catalogChecked(request, env, id) {
-	const row = await env.DB.prepare("SELECT id, edited, origin, gone_at FROM catalog_entries WHERE id = ?").bind(id).first();
+	const row = await env.DB.prepare("SELECT id, type, blurb, edited, origin, gone_at FROM catalog_entries WHERE id = ?").bind(id).first();
 	if (!row) throw new HttpError(404, "No such entry");
 	const on = !!(await readJSON(request)).checked, edited = catEdited(row).filter((f) => f !== "checked");
 	if (on) edited.push("checked");
@@ -6994,7 +7021,7 @@ async function catalogChecked(request, env, id) {
 // DELETE /api/catalog-entries/:id/cover: back to the app's cover, on the next run.
 // For Plex, the agent unlocks the poster there first (a cover edit with no value).
 async function catalogUnlockCover(env, id) {
-	const row = await env.DB.prepare("SELECT id, source, edited, origin, gone_at FROM catalog_entries WHERE id = ?").bind(id).first();
+	const row = await env.DB.prepare("SELECT id, source, type, blurb, edited, origin, gone_at FROM catalog_entries WHERE id = ?").bind(id).first();
 	if (!row) throw new HttpError(404, "No such entry");
 	const edited = catEdited(row).filter((f) => f !== "cover"), now = Date.now();
 	// An uploaded book's entry has no app to send a cover back: the book's own shows again.
@@ -7046,7 +7073,9 @@ async function catalogAgentEditCover(env, source, url) {
 }
 
 // Lookups. GET /api/catalog-lookup?source=&q=&by= -> {hits}; GET /api/catalog-lookup/match?key= or ?url= -> {match}.
-// Keys: mb:<release group id>, bc:<Bandcamp album address>, yt:<YouTube video id>.
+// Keys: mb:<release group id>, bc:<Bandcamp album address>, yt:<YouTube video id>, gb:<Google Books volume id>,
+// ol:<Open Library work id>. Google Books has the fuller descriptions and categories; Open Library, the
+// older and odder books Google lacks. Neither needs a key.
 async function catJSON(u, init) {
 	const go = () => fetch(u, { ...init, headers: { "User-Agent": CATALOG_UA, Accept: "application/json", ...(init && init.headers) } })
 		.catch(() => { throw new HttpError(502, `${new URL(u).hostname} couldn't be reached. Try again.`); });
@@ -7056,6 +7085,31 @@ async function catJSON(u, init) {
 	if (res.status === 503) throw new HttpError(503, `${new URL(u).hostname} is busy. Try again in a few seconds.`);
 	if (!res.ok) throw new HttpError(502, `${new URL(u).hostname} answered ${res.status}`);
 	return res.json();
+}
+// Google Books answers a few requests a day without a key from a shared address like a Worker's:
+// GOOGLE_BOOKS_KEY (the same key the Record blurbs use) lifts that.
+async function catGoogleBooks(env, path, params) {
+	const key = (env.GOOGLE_BOOKS_KEY || "").trim();
+	try {
+		return await catJSON(`https://www.googleapis.com/books/v1/${path}?` + new URLSearchParams({ ...params, ...(key ? { key } : {}) }));
+	} catch (e) {
+		if (/answered 429/.test(e.message)) throw new HttpError(429, key ? "Google Books is busy. Try again in a minute, or use Open Library."
+			: "Google Books is turning away searches without a key. Add a GOOGLE_BOOKS_KEY secret, or use Open Library.");
+		throw e;
+	}
+}
+// Google Books' cover, on https and without its curled corner; small for a result, the largest it has for a match.
+function catGoogleCover(links, small) {
+	if (!links) return null;
+	const u = small ? links.thumbnail || links.smallThumbnail : links.extraLarge || links.large || links.medium || links.thumbnail;
+	if (!u) return null;
+	const x = new URL(String(u).replace(/^http:/, "https:"));
+	x.searchParams.delete("edge");
+	return catCoverHostOk(x.href) ? x.href : null;
+}
+// Google's descriptions come as HTML: paragraphs kept as blank lines, the rest plain.
+function catPlainText(html) {
+	return htmlEntities(String(html).replace(/<\/p>\s*<p[^>]*>|<br\s*\/?>/gi, "\n\n").replace(/<[^>]+>/g, "")).replace(/\n{3,}/g, "\n\n").trim();
 }
 function catYear(v) { const m = String(v || "").match(/\b(1[89]\d\d|20\d\d)\b/); return m ? Number(m[1]) : null; }
 function catTitleCase(g) { return String(g).replace(/(^|[\s/-])(\p{L})/gu, (_, a, b) => a + b.toUpperCase()); }
@@ -7081,6 +7135,25 @@ async function catalogLookup(env, url) {
 		});
 		return json({ hits: (((d.auto || {}).results) || []).filter((r) => r.type === "a" && httpUrl(r.item_url_path)).slice(0, 10).map((r) => ({
 			key: "bc:" + r.item_url_path, title: r.name, by: r.band_name || "", year: null, note: "Bandcamp", thumb: catCoverHostOk(r.img) ? r.img : null,
+		})) });
+	}
+	if (source === "googlebooks") {
+		const query = [`intitle:${q}`, by ? `inauthor:${by}` : ""].filter(Boolean).join(" ");
+		const d = await catGoogleBooks(env, "volumes", { q: query, maxResults: "10", printType: "books" });
+		return json({ hits: (d.items || []).filter((v) => v.id && v.volumeInfo).map((v) => {
+			const i = v.volumeInfo;
+			return { key: "gb:" + v.id, title: [i.title, i.subtitle].filter(Boolean).join(": "), by: (i.authors || []).join(", "), year: catYear(i.publishedDate),
+				note: [i.publisher, i.description ? "has a description" : "no description"].filter(Boolean).join(" · "), thumb: catGoogleCover(i.imageLinks, true) };
+		}) });
+	}
+	if (source === "openlibrary") {
+		const d = await catJSON("https://openlibrary.org/search.json?" + new URLSearchParams({
+			title: q, ...(by ? { author: by } : {}), limit: "10", fields: "key,title,subtitle,author_name,first_publish_year,cover_i,edition_count",
+		}));
+		return json({ hits: (d.docs || []).filter((w) => /^\/works\/OL\d+W$/.test(w.key || "")).map((w) => ({
+			key: "ol:" + w.key.split("/")[2], title: [w.title, w.subtitle].filter(Boolean).join(": "), by: (w.author_name || []).slice(0, 3).join(", "),
+			year: w.first_publish_year || null, note: w.edition_count ? w.edition_count + " edition" + (w.edition_count === 1 ? "" : "s") : "Open Library",
+			thumb: w.cover_i ? `https://covers.openlibrary.org/b/id/${w.cover_i}-M.jpg` : null,
 		})) });
 	}
 	if (source === "youtube") {
@@ -7110,7 +7183,11 @@ async function catKeyFromUrl(u) {
 		const r = await catJSON(`https://musicbrainz.org/ws/2/release/${mb[2]}?inc=release-groups&fmt=json`);
 		if (r["release-group"]) return "mb:" + r["release-group"].id;
 	}
-	throw new HttpError(400, "The catalog can use a YouTube, Bandcamp or MusicBrainz link");
+	const ol = x.pathname.match(/^\/works\/(OL\d+W)/);
+	if (host === "openlibrary.org" && ol) return "ol:" + ol[1];
+	const gbid = x.searchParams.get("id") || (x.pathname.match(/^\/books\/edition\/[^/]*\/([\w-]{8,20})/) || [])[1];
+	if (/^(books\.)?google\.[a-z.]+$/.test(host) && gbid) return "gb:" + gbid;
+	throw new HttpError(400, "The catalog can use a YouTube, Bandcamp, MusicBrainz, Google Books or Open Library link");
 }
 
 async function catHeadOk(u) {
@@ -7153,6 +7230,33 @@ async function catalogLookupMatch(env, url) {
 			genres: [...new Set(kw.map((k) => String(k).trim()).filter(Boolean))].slice(0, 8).map(catTitleCase),
 			blurb: album.description ? htmlEntities(String(album.description)).trim().slice(0, 6000) : null,
 			cover: image && catCoverHostOk(image) ? image : null, link: page, from: "Bandcamp",
+		} });
+	}
+	if (kind === "gb" && /^[\w-]{6,20}$/.test(ref)) {
+		const v = await catGoogleBooks(env, `volumes/${ref}`, {});
+		const i = v.volumeInfo || {};
+		// Categories come as paths ("Fiction / Science Fiction / Space Opera"): each part a genre, without "General".
+		const genres = [...new Set((i.categories || []).flatMap((c) => String(c).split("/")).map((g) => g.trim()).filter((g) => g && !/^general$/i.test(g)))].slice(0, 8);
+		return json({ match: {
+			title: [i.title, i.subtitle].filter(Boolean).join(": "), year: catYear(i.publishedDate), genres,
+			creators: (i.authors || []).map((name) => ({ role: "Author", name })),
+			blurb: i.description ? catPlainText(i.description).slice(0, 6000) : null,
+			cover: catGoogleCover(i.imageLinks, false), link: i.canonicalVolumeLink || `https://books.google.com/books?id=${ref}`, from: "Google Books",
+		} });
+	}
+	if (kind === "ol" && /^OL\d+W$/.test(ref)) {
+		const w = await catJSON(`https://openlibrary.org/works/${ref}.json`);
+		const names = await Promise.all((w.authors || []).slice(0, 4).map((a) => a && a.author && /^\/authors\/OL\d+A$/.test(a.author.key || "")
+			? catJSON(`https://openlibrary.org${a.author.key}.json`).then((x) => x.name || null).catch(() => null) : null));
+		const desc = typeof w.description === "string" ? w.description : w.description && w.description.value;
+		const cover = (w.covers || []).find((c) => c > 0);
+		return json({ match: {
+			title: [w.title, w.subtitle].filter(Boolean).join(": "), year: catYear(w.first_publish_date),
+			// Open Library's subjects run long and loose: the first few, for you to trim.
+			genres: (w.subjects || []).filter((g) => typeof g === "string" && g.length < 40).slice(0, 6).map(catTitleCase),
+			creators: names.filter(Boolean).map((name) => ({ role: "Author", name })),
+			blurb: desc ? String(desc).replace(/\r/g, "").trim().slice(0, 6000) : null,
+			cover: cover ? `https://covers.openlibrary.org/b/id/${cover}-L.jpg` : null, link: `https://openlibrary.org/works/${ref}`, from: "Open Library",
 		} });
 	}
 	if (kind === "yt" && /^[\w-]{6,20}$/.test(ref)) {
@@ -7201,8 +7305,8 @@ function catalogPage(env) {
 		`script-src 'nonce-${nonce}'${ts}`,
 		`frame-src${ts || " 'none'"}`,
 		`style-src 'nonce-${nonce}'`,
-		// Lookup results show their covers straight from the Cover Art Archive, Bandcamp and YouTube.
-		"img-src 'self' data: blob: https://coverartarchive.org https://archive.org https://*.archive.org https://*.bcbits.com https://i.ytimg.com",
+		// Lookup results show their covers straight from the Cover Art Archive, Bandcamp, YouTube, Google Books and Open Library.
+		"img-src 'self' data: blob: https://coverartarchive.org https://archive.org https://*.archive.org https://*.bcbits.com https://i.ytimg.com https://books.google.com https://books.googleusercontent.com https://covers.openlibrary.org",
 		"font-src 'self'",
 		"connect-src 'self'",
 		"base-uri 'none'",
@@ -7561,7 +7665,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		if (state.lookN || state.look) {
 			var lb = h("button", null, "Needs a look" + (state.lookN ? " (" + state.lookN.toLocaleString() + ")" : ""));
 			lb.type = "button";
-			lb.title = "From the Bandcamp, YouTube and YouTube Music folders, not edited yet";
+			lb.title = "From the Bandcamp, YouTube, YouTube Music and Vocaloid folders, and books with no real description, not edited yet";
 			lb.setAttribute("aria-pressed", String(state.look));
 			lb.onclick = function () { state.look = !state.look; if (!state.look) return toLibrary(); load(false); };
 			t.append(lb);
@@ -7763,6 +7867,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		if (e.origin === "Bandcamp") return "bandcamp";
 		if (e.origin === "YouTube" || e.type === "video") return "youtube";
 		if (e.type === "music") return "musicbrainz";
+		if (e.type === "book" || e.type === "audiobook") return "googlebooks";
 		return "";
 	}
 	function creatorsText(cs) { return (cs || []).map(function (c) { return (c.role ? c.role + ": " : "") + c.name; }).join("\n"); }
@@ -7862,7 +7967,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		var src = lookupSource(e), look = h("section", "lookup");
 		look.append(h("h2", null, "Look up"));
 		var row1 = h("div", "lrow"), sel = h("select");
-		[["musicbrainz", "MusicBrainz"], ["bandcamp", "Bandcamp"], ["youtube", "YouTube"]].forEach(function (o) { var op = h("option", null, o[1]); op.value = o[0]; sel.append(op); });
+		[["googlebooks", "Google Books"], ["openlibrary", "Open Library"], ["musicbrainz", "MusicBrainz"], ["bandcamp", "Bandcamp"], ["youtube", "YouTube"]].forEach(function (o) { var op = h("option", null, o[1]); op.value = o[0]; sel.append(op); });
 		sel.value = src || "musicbrainz";
 		sel.setAttribute("aria-label", "Where to look");
 		var qIn = h("input"), byIn = h("input");
@@ -7870,15 +7975,16 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		qIn.placeholder = "Title";
 		qIn.setAttribute("aria-label", "Title to look for");
 		byIn.value = lead(e) || "";
-		byIn.placeholder = e.type === "video" ? "Channel" : "Artist";
-		byIn.setAttribute("aria-label", "Artist or channel");
+		var bookish = e.type === "book" || e.type === "audiobook";
+		byIn.placeholder = e.type === "video" ? "Channel" : bookish ? "Author" : "Artist";
+		byIn.setAttribute("aria-label", bookish ? "Author" : "Artist or channel");
 		var go = h("button", "ghost", "Search");
 		go.type = "button";
 		row1.append(sel, qIn, byIn, go);
 		var row2 = h("div", "lrow"), linkIn = h("input"), useLink = h("button", "ghost", "Use link");
 		linkIn.type = "url";
-		linkIn.placeholder = "Or paste a YouTube, Bandcamp or MusicBrainz link";
-		linkIn.setAttribute("aria-label", "A YouTube, Bandcamp or MusicBrainz link");
+		linkIn.placeholder = bookish ? "Or paste a Google Books or Open Library link" : "Or paste a YouTube, Bandcamp or MusicBrainz link";
+		linkIn.setAttribute("aria-label", bookish ? "A Google Books or Open Library link" : "A YouTube, Bandcamp or MusicBrainz link");
 		useLink.type = "button";
 		row2.style.marginTop = "8px";
 		row2.append(linkIn, useLink);
