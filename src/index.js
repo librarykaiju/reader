@@ -100,6 +100,8 @@
 //   PUT    /api/catalog-entries/:id/cover  an image (JPEG, PNG or WebP), or {"url"} of a lookup's cover -> {"entry"}
 //   DELETE /api/catalog-entries/:id/cover  unlocks the cover, so the app's comes back on the next run -> {"entry"}
 //   PUT    /api/catalog-entries/:id/checked {checked}: "Looks fine", off Needs a look without an edit (or back on) -> {"entry"}
+//   PUT    /api/catalog-entries/:id/same {as}: an uploaded book's entry joins record `as` -> {"entry"} of that record
+//   PUT    /api/catalog-entries/:id/separate {book}: an upload joined to this record gets its own again -> {"entry"}
 //   GET    /api/catalog-lookup?source=musicbrainz|bandcamp|youtube&q=&by= -> {"hits": [{key, title, by, year, thumb}]}
 //   GET    /api/catalog-lookup/match?key= (or ?url= a pasted link) -> {"match": {title, creators, year, genres, blurb, cover, link}}
 //   GET    /api/catalog-agent/edits?source=  (CATALOG_AGENT_TOKEN) -> {"edits": [{id, source_id, type, field, value}]} waiting
@@ -472,6 +474,8 @@ async function api(request, env, url) {
 	if (ccover && m === "PUT") return catalogEditCover(request, env, toId(ccover[1]));
 	const cchecked = p.match(/^\/api\/catalog-entries\/(\d+)\/checked$/);
 	if (cchecked && m === "PUT") return catalogChecked(request, env, toId(cchecked[1]));
+	const csame = p.match(/^\/api\/catalog-entries\/(\d+)\/(same|separate)$/);
+	if (csame && m === "PUT") return csame[2] === "same" ? catalogSameAs(request, env, toId(csame[1])) : catalogKeepSeparate(request, env, toId(csame[1]));
 	if (ccover && m === "DELETE") return catalogUnlockCover(env, toId(ccover[1]));
 	if (p === "/api/catalog-lookup" && m === "GET") return catalogLookup(env, url);
 	if (p === "/api/catalog-lookup/match" && m === "GET") return catalogLookupMatch(env, url);
@@ -4878,7 +4882,7 @@ async function absSync(env, { cron = false } = {}) {
 	}
 	for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
 	const ebookSync = await absSyncEbooks(env, ebooks);
-	if (added || ebookSync?.added) { await catalogLinkHoldings(env); await catalogLinkComics(env); }
+	if (added || ebookSync?.added) { await catalogLinkHoldings(env); await catalogLinkComics(env); await catalogLinkUploads(env); }
 	// Each item's cover file in ABS and when ABS last changed it, for absWarmCovers to tell a new or changed cover.
 	const coverPaths = new Map(items.filter((it) => it.id).map((it) => [it.id, { path: String(it.media?.coverPath || ""), at: Number(it.updatedAt) || 0 }]));
 	return { added, updated, gone, total: seen.size, ebooks: ebookSync, genres: await absGenreTags(env, items, { all: !cron }), coverPaths, mark };
@@ -6279,7 +6283,7 @@ async function catalogPutEntries(request, env) {
 		return r.cover && (!h || ((!h.cover_key || h.cover_src !== r.cover) && !catEdited(h).includes("cover")));
 	}).map((r) => r.source_id);
 	await catFacetsClear(env);
-	if (source === "abs") await catalogLinkHoldings(env);
+	if (source === "abs") { await catalogLinkHoldings(env); await catalogLinkUploads(env); }
 	return json({ saved: rows.length, covers });
 }
 
@@ -6317,7 +6321,7 @@ async function catalogPutCover(request, env, url) {
 async function catalogFinish(request, env) {
 	const body = await readJSON(request);
 	const source = catalogSource(body.source), run = catalogRun(body.run);
-	if (source === "komga") await catalogLinkComics(env);
+	if (source === "komga") { await catalogLinkComics(env); await catalogLinkUploads(env); }
 	await catalogShelvesUpdate(env);
 	// The agent sends every id the app has (ids): what isn't among them is hidden. Two passes over the
 	// source's rows, and writes only for what's gone, instead of marking every unchanged row each run
@@ -6655,10 +6659,16 @@ async function catalogShelfCounts(env) {
 //     batch for Audiobookshelf and each Reader sync that adds books.
 //   * Comics from Audiobookshelf: the Komga series of the same name
 //     (catalogLinkComics), since the agent reads comics from Komga.
-//   * Uploaded to Reader: an entry of its own, source 'reader', source_id =
-//     the book's id, kept in step by catalogReaderSync whenever the book's
-//     title, author, series, volume or tags change. Fields edited in the
-//     catalog stay as edited, the same as for the agent's entries.
+//   * Uploaded to Reader: the record of the same book from Audiobookshelf
+//     (or the Komga series, for a comic) when there is one (catUploadMatch),
+//     so a book you have as an audiobook and an uploaded EPUB is one record.
+//     Otherwise an entry of its own, source 'reader', source_id = the book's
+//     id, kept in step by catalogReaderSync whenever the book's title,
+//     author, series, volume or tags change. Fields edited in the catalog
+//     stay as edited, the same as for the agent's entries. On a record page,
+//     Same book as… joins an upload to another record by hand, and Keep
+//     separate splits it back out ("separate" in its own entry's edited,
+//     which also stops the matching from joining it again).
 // A record lists its copies (catalogGet), and the list marks which records have one.
 
 // audiobook, comic or ebook: what a copy is, from its file name.
@@ -6740,7 +6750,74 @@ function readerEntryOf(b) {
 		call_override: null,
 	};
 }
-async function catalogReaderSync(env, id) {
+// Joining an upload to a record: the title before any subtitle, and the authors by surname.
+function catTitleKey(s) { return catComicKey(String(s || "").split(/:|;| - | — /)[0]); }
+function catSurname(name) {
+	const n = String(name || "").trim();
+	const k = catComicKey(n.includes(",") ? n.split(",")[0] : n).split(" ");
+	return k[k.length - 1] || "";
+}
+// The records an upload could join: from the other apps, still there, of the kinds it can be.
+async function catUploadCandidates(env) {
+	const { results } = await env.DB.prepare(
+		"SELECT id, type, title, series, creators FROM catalog_entries WHERE source != 'reader' AND gone_at IS NULL AND type IN ('book', 'audiobook', 'comic')",
+	).all();
+	return results.map((c) => ({ id: c.id, type: c.type, title: catTitleKey(c.title), name: catComicKey(c.title),
+		by: (() => { try { return JSON.parse(c.creators || "[]").map((x) => catSurname(x && x.name)).filter(Boolean); } catch { return []; } })() }));
+}
+// -> the id of the one record an upload is the same book as, or 0. Same title, and an author in common
+// when the book has one. An EPUB or PDF prefers the ebook's record over the audiobook's; two records
+// of the same kind that both fit are left alone, as is one that only matches without an author.
+// A comic joins the Komga series named like its series (or title), as comics from Audiobookshelf do.
+function catUploadMatch(cands, b) {
+	if (/\.cbz$/i.test(b.filename || "")) {
+		const keys = [b.series, b.title].map(catComicKey).filter(Boolean);
+		for (const k of keys) {
+			const hit = cands.filter((c) => c.type === "comic" && c.name === k);
+			if (hit.length === 1) return hit[0].id;
+			if (hit.length > 1) return 0;
+		}
+		return 0;
+	}
+	const t = catTitleKey(b.title), by = catSurname(b.author);
+	if (!t || !by) return 0;
+	const fit = cands.filter((c) => (c.type === "book" || c.type === "audiobook") && c.title === t && c.by.includes(by));
+	for (const type of ["book", "audiobook"]) {
+		const of = fit.filter((c) => c.type === type);
+		if (of.length === 1) return of[0].id;
+		if (of.length > 1) return 0;
+	}
+	return 0;
+}
+// An upload joined to another record: its own entry is hidden, and its copy shows on that record.
+async function catalogReaderJoin(env, bookId, to) {
+	await env.DB.prepare("UPDATE books SET catalog_id = ? WHERE id = ?").bind(to, bookId).run();
+	await catalogReaderGone(env, bookId);
+}
+// After each Audiobookshelf or Komga run and each Reader sync that adds books: uploads that weren't
+// matched when they came in (their record came later) join theirs now.
+async function catalogLinkUploads(env) {
+	try {
+		const { results: rows } = await env.DB.prepare(
+			`SELECT b.id, b.title, b.author, b.series, b.filename FROM books b
+			JOIN catalog_entries c ON c.id = b.catalog_id AND c.source = 'reader' AND c.source_id = CAST(b.id AS TEXT)
+			WHERE b.gone_at IS NULL AND b.abs_id IS NULL AND b.abs_ebook IS NULL AND (c.edited IS NULL OR c.edited NOT LIKE '%"separate"%')`,
+		).all();
+		if (!rows.length) return 0;
+		const cands = await catUploadCandidates(env);
+		let n = 0;
+		for (const b of rows) {
+			const to = catUploadMatch(cands, b);
+			if (to) { await catalogReaderJoin(env, b.id, to); n++; }
+		}
+		return n;
+	} catch (err) {
+		console.warn("upload links", err);
+		return 0;
+	}
+}
+// keepOwn: Keep separate, which gives the book its own entry again and marks it so.
+async function catalogReaderSync(env, id, keepOwn) {
 	try {
 		const b = await env.DB.prepare(
 			`SELECT id, title, filename, author, series, volume, blurb, catalog, created_at, abs_id, abs_ebook, catalog_id,
@@ -6750,8 +6827,20 @@ async function catalogReaderSync(env, id) {
 		const app = readerEntryOf(b);
 		if (!app) return;
 		const cur = await env.DB.prepare("SELECT * FROM catalog_entries WHERE source = 'reader' AND source_id = ?").bind(String(id)).first();
+		if (!keepOwn) {
+			// Joined to another record that's still there: no entry of its own.
+			if (b.catalog_id && (!cur || b.catalog_id !== cur.id)) {
+				const to = await env.DB.prepare("SELECT id FROM catalog_entries WHERE id = ? AND gone_at IS NULL").bind(b.catalog_id).first();
+				if (to) { if (cur && !cur.gone_at) await catalogReaderGone(env, id); return; }
+			}
+			if (!(cur && catEdited(cur).includes("separate"))) {
+				const to = catUploadMatch(await catUploadCandidates(env), b);
+				if (to) { await catalogReaderJoin(env, id, to); return; }
+			}
+		}
 		// What's been edited in the catalog stays; the rest follows the book.
 		const edited = new Set(cur ? catEdited(cur) : []);
+		if (keepOwn) edited.add("separate");
 		const r = { ...app };
 		if (cur) {
 			const was = { ...cur, creators: JSON.parse(cur.creators || "[]"), genres: JSON.parse(cur.genres || "[]") };
@@ -6770,7 +6859,10 @@ async function catalogReaderSync(env, id) {
 		).bind(String(id), r.type, r.title, r.sort_title, JSON.stringify(r.creators), r.series, r.series_no, r.year, JSON.stringify(r.genres), r.blurb,
 			r.call_override, catSearch(r), b.created_at || now, now).first();
 		if (row && b.catalog_id !== row.id) await env.DB.prepare("UPDATE books SET catalog_id = ? WHERE id = ?").bind(row.id, id).run();
-		await catFacetsEdit(env, cur || { gone_at: 1 }, { ...r, gone_at: null, edited: cur ? cur.edited : null, origin: null });
+		const ed = edited.size ? JSON.stringify([...edited]) : null;
+		if (keepOwn && row) await env.DB.prepare("UPDATE catalog_entries SET edited = ? WHERE id = ?").bind(ed, row.id).run();
+		await catFacetsEdit(env, cur || { gone_at: 1 }, { ...r, gone_at: null, edited: ed, origin: null });
+		return row ? row.id : 0;
 	} catch (err) {
 		// The book's own change already went through; the entry catches up on its next change.
 		console.warn("catalog entry for book", id, err);
@@ -6830,19 +6922,21 @@ async function catalogGet(env, id) {
 	if (entry.source === "reader") entry.link = libraryAppUrl(env) + "/#/book/" + entry.source_id;
 	// The copies Reader can open (books linked by catalog_id; see "Holdings and the catalog").
 	const { results: copies } = await env.DB.prepare(
-		"SELECT id, title, filename, size, duration, volume FROM books WHERE catalog_id = ? AND gone_at IS NULL ORDER BY volume IS NULL, CAST(volume AS REAL), volume, title, id LIMIT 3000",
+		"SELECT id, title, filename, size, duration, volume, abs_id, abs_ebook FROM books WHERE catalog_id = ? AND gone_at IS NULL ORDER BY volume IS NULL, CAST(volume AS REAL), volume, title, id LIMIT 3000",
 	).bind(id).all();
 	// open: where it opens in Reader, the player page for an audiobook (its controls start it), else the reader.
 	const app = libraryAppUrl(env);
 	entry.copies = copies.map((b) => {
 		const kind = bookCopyKind(b.filename);
-		return { id: b.id, title: b.title, kind, size: b.size || null, duration: b.duration || null, volume: b.volume || null,
+		// joined: an upload on another record than its own (Keep separate splits it out).
+		const joined = !b.abs_id && !b.abs_ebook && !(r.source === "reader" && r.source_id === String(b.id));
+		return { id: b.id, title: b.title, kind, size: b.size || null, duration: b.duration || null, volume: b.volume || null, joined,
 			open: app + (kind === "audiobook" ? "/#/listen/" : "/#/book/") + b.id };
 	});
 	delete entry.cover_key;
 	// "checked" in edited is the owner's Looks fine (no field), which also takes it off Needs a look.
 	const ed = catEdited(r);
-	entry.edited = ed.filter((f) => f !== "checked");
+	entry.edited = ed.filter((f) => f !== "checked" && f !== "separate");
 	entry.checked = ed.includes("checked");
 	entry.look = catNeedsLook(env, r);
 	// Each edited field's latest write-back: waiting, applied or failed (with why).
@@ -7015,6 +7109,30 @@ async function catalogChecked(request, env, id) {
 	if (on) edited.push("checked");
 	await env.DB.prepare("UPDATE catalog_entries SET edited = ?, updated_at = ? WHERE id = ?").bind(edited.length ? JSON.stringify(edited) : null, Date.now(), id).run();
 	await catFacetsEdit(env, row, { ...row, edited: edited.length ? "x" : null });
+	return catalogGet(env, id);
+}
+
+// PUT /api/catalog-entries/:id/same {as}: Same book as… An uploaded book's own entry joins another record:
+// its copies move there and the entry is hidden. -> {"entry"} of the record it joined.
+async function catalogSameAs(request, env, id) {
+	const row = await env.DB.prepare("SELECT id, source, gone_at FROM catalog_entries WHERE id = ?").bind(id).first();
+	if (!row || row.gone_at) throw new HttpError(404, "No such entry");
+	if (row.source !== "reader") throw new HttpError(400, "Only a book uploaded to Reader can join another record");
+	const as = toId((await readJSON(request)).as);
+	const to = as && as !== id ? await env.DB.prepare("SELECT id FROM catalog_entries WHERE id = ? AND gone_at IS NULL").bind(as).first() : null;
+	if (!to) throw new HttpError(400, "Pick another record");
+	const { results } = await env.DB.prepare("SELECT id FROM books WHERE catalog_id = ? AND gone_at IS NULL AND abs_id IS NULL AND abs_ebook IS NULL").bind(id).all();
+	for (const b of results) await catalogReaderJoin(env, b.id, to.id);
+	return catalogGet(env, to.id);
+}
+// PUT /api/catalog-entries/:id/separate {book}: Keep separate. An upload joined to this record gets its own
+// entry again, marked so it isn't joined again. -> {"entry"} of this record, without it.
+async function catalogKeepSeparate(request, env, id) {
+	const book = toId((await readJSON(request)).book);
+	const b = book && await env.DB.prepare("SELECT id FROM books WHERE id = ? AND catalog_id = ? AND gone_at IS NULL AND abs_id IS NULL AND abs_ebook IS NULL").bind(book, id).first();
+	if (!b) throw new HttpError(400, "That isn't an uploaded book on this record");
+	const own = await catalogReaderSync(env, book, true);
+	if (!own) throw new HttpError(500, "Couldn't give it its own record. Try again.");
 	return catalogGet(env, id);
 }
 
@@ -7433,6 +7551,13 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	.inside a { color: inherit; }
 	.estat { font-size: 14px; color: var(--muted); margin: 12px 0 0; }
 	.estat.bad { color: light-dark(#b4637a, #eb6f92); }
+	/* Same book as…: pick the record an uploaded book belongs on. */
+	.samebox { margin-top: 14px; max-width: 520px; }
+	.samebox ul { list-style: none; margin: 8px 0 0; padding: 0; }
+	.samebox li button { appearance: none; display: block; width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--line); background: none; padding: 8px 2px; font: inherit; color: inherit; cursor: pointer; }
+	.samebox li button:hover { background: var(--card); }
+	.samebox .ca { display: block; color: var(--muted); font-size: 14px; }
+	.inside .sep { appearance: none; border: 0; background: none; padding: 0; font: inherit; font-size: 14px; color: var(--muted); text-decoration: underline; cursor: pointer; white-space: nowrap; }
 	.edit { max-width: 820px; }
 	.edit h1 { font-size: 30px; margin: 6px 0 4px; }
 	.lookup { border: 1px solid var(--line); background: var(--card); border-radius: 14px; padding: 14px 16px; margin: 16px 0 22px; }
@@ -7716,6 +7841,46 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 			.then(function () { state.facets = false; if (on) location.hash = ""; else record(id); })
 			.catch(function (err) { if (err.message !== "Unauthorized") $("record").prepend(h("p", "estat bad", "Couldn't save that: " + err.message)); });
 	}
+	// Same book as…: search the catalog and pick the record; the upload's own record goes, and that one opens.
+	function sameBox(e) {
+		var box = h("div", "samebox"), q = h("input"), ul = h("ul"), timer = 0, seq = 0;
+		q.type = "search";
+		q.placeholder = "Search for the record";
+		q.setAttribute("aria-label", "Search for the record this book belongs on");
+		q.value = e.title || "";
+		function find() {
+			var my = ++seq, text = q.value.trim();
+			if (!text) { ul.textContent = ""; return; }
+			api("/api/catalog-entries?q=" + encodeURIComponent(text)).then(function (d) {
+				if (my !== seq) return;
+				ul.textContent = "";
+				var hits = (d.entries || []).filter(function (x) { return x.id !== e.id; }).slice(0, 12);
+				if (!hits.length) ul.append(h("li", "muted", "Nothing else by that name."));
+				hits.forEach(function (x) {
+					var li = h("li"), b = h("button");
+					b.type = "button";
+					b.append(h("span", null, x.title), h("span", "ca", [KIND[x.type] || x.type, lead(x), x.year].filter(Boolean).join(" · ")));
+					b.onclick = function () {
+						b.disabled = true;
+						api("/api/catalog-entries/" + e.id + "/same", "PUT", { as: x.id })
+							.then(function () { state.facets = false; location.hash = "#entry-" + x.id; })
+							.catch(function (err) { b.disabled = false; if (err.message !== "Unauthorized") box.append(h("p", "estat bad", "Couldn't join them: " + err.message)); });
+					};
+					li.append(b);
+					ul.append(li);
+				});
+			}).catch(function (err) { if (err.message !== "Unauthorized") { ul.textContent = ""; ul.append(h("li", "estat bad", "Couldn't search: " + err.message)); } });
+		}
+		q.oninput = function () { clearTimeout(timer); timer = setTimeout(find, 300); };
+		box.append(q, ul);
+		setTimeout(function () { q.focus(); find(); }, 0);
+		return box;
+	}
+	function keepSeparate(id, book) {
+		api("/api/catalog-entries/" + id + "/separate", "PUT", { book: book })
+			.then(function () { state.facets = false; record(id); })
+			.catch(function (err) { if (err.message !== "Unauthorized") $("record").prepend(h("p", "estat bad", "Couldn't split it out: " + err.message)); });
+	}
 	function record(id) {
 		show("record");
 		var box = $("record");
@@ -7770,6 +7935,14 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 				ok.onclick = function () { ok.disabled = true; setChecked(e.id, true); };
 				btns.append(ok);
 			}
+			// An uploaded book that's another record's book too (an audiobook you also have as an EPUB): join it there.
+			if (e.source === "reader") {
+				var sb = h("button", "ghost", "Same book as…");
+				sb.type = "button";
+				sb.title = "Put this upload on the record it belongs to, so it isn't listed twice";
+				sb.onclick = function () { sb.disabled = true; info.append(sameBox(e)); };
+				btns.append(sb);
+			}
 			info.append(btns);
 			var st = editStatus(e);
 			if (st) info.append(h("p", "estat" + (st.bad ? " bad" : ""), st.text));
@@ -7804,13 +7977,21 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 				box.append(gs);
 			}
 			// More than one copy (a comic series' issues, or a book's audiobook and ebook): each opens in Reader.
-			if (copies.length > 1) {
+			// An upload joined to this record can be split back out to one of its own.
+			if (copies.length > 1 || copies.some(function (c) { return c.joined; })) {
 				var rs = h("section", "rsec"), rl = h("ul", "inside");
 				rs.append(h("h2", null, "In Reader"));
 				copies.forEach(function (c) {
 					var li = h("li"), a = h("a", null, c.title);
 					a.href = c.open; a.target = "_blank"; a.rel = "noopener";
 					li.append(h("span", "n", c.volume || ""), a, h("span", "d", c.kind === "audiobook" ? "Listen" : "Read"));
+					if (c.joined) {
+						var sp = h("button", "sep", "Keep separate");
+						sp.type = "button";
+						sp.title = "Give this upload its own record again";
+						sp.onclick = function () { sp.disabled = true; keepSeparate(e.id, c.id); };
+						li.append(sp);
+					}
 					rl.append(li);
 				});
 				rs.append(rl);
