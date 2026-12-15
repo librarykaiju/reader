@@ -18,6 +18,11 @@ catalog and writes them back to Plex (title, sort title, year, genres,
 summary, cover), locking those fields so Plex's own refreshes keep them,
 then tells Reader which went through.
 
+A downloaded playlist that Plex took for an album (Various Artists, no online
+match, one folder) is named after its folder and gets the genre "Playlist";
+see playlist_name(). `python agent.py --playlists` lists what that would
+change and writes nothing.
+
 Nothing at home is opened to the internet: the agent only calls out to Reader.
 Settings come from the environment (docs/setup.md, Part 10).
 """
@@ -271,6 +276,100 @@ def sections(plex):
     return out
 
 
+PLAYLIST_GENRE = "Playlist"
+# Plex may still be matching an album online, or its songs still downloading, when it's newer than this.
+PLAYLIST_MIN_HOURS = 6
+# The library folders downloaded playlists land in (MeTube's). Elsewhere an unmatched Various Artists album
+# is as likely a real soundtrack or compilation, whose folder name is worse than its title.
+PLAYLIST_FOLDERS = {x.strip() for x in os.environ.get("PLAYLIST_FOLDERS", "YouTube Music,Vocaloid").split(",") if x.strip()}
+
+
+def locked(full, name):
+    """Whether a field is locked in Plex: edited by hand there, or written from the catalog."""
+    return any(f.get("name") == name and f.get("locked") for f in full.get("Field") or [])
+
+
+def maybe_playlist(m, now=None):
+    """Whether an album could be a downloaded playlist, by what Plex's album list says: Various Artists,
+    not matched online, and not brand new."""
+    return (m.get("parentTitle") == "Various Artists" and str(m.get("guid") or "").startswith("local://")
+            and int(m.get("addedAt") or 0) <= (now or time.time()) - PLAYLIST_MIN_HOURS * 3600)
+
+
+def playlist_name(section, full, tracks):
+    """The name for an album that's really a playlist: its songs' folder. None to leave the album alone:
+    its title is locked, its songs aren't all in one folder of their own inside PLAYLIST_FOLDERS, or the
+    folder says the same as the title (a real compilation) or only which disc it is."""
+    if locked(full, "title") or not tracks:
+        return None
+    files = [first_file(t) for t in tracks]
+    if not all(files):
+        return None
+    folders = {f.rsplit("/", 1)[0] for f in files}
+    if len(folders) != 1:
+        return None
+    folder = folders.pop()
+    if origin(section, files[0]) not in PLAYLIST_FOLDERS or folder in {(loc.get("path") or "").rstrip("/") for loc in section.get("Location") or []}:
+        return None
+    name = folder.rsplit("/", 1)[-1].strip()
+    letters = lambda v: "".join(c for c in str(v or "").casefold() if c.isalnum())
+    if not letters(name) or letters(name) == letters(full.get("title")) or re.fullmatch(r"(?i)(cd|dis[ck])\W*\d+", name):
+        return None
+    return name
+
+
+def find_playlist(plex, section, m):
+    """-> (the album's full metadata, its new name), or None when it isn't a playlist to rename."""
+    if not maybe_playlist(m):
+        return None
+    rk = m["ratingKey"]
+    full = (plex.get(f"/library/metadata/{rk}").get("Metadata") or [None])[0]
+    # The list can be behind: what decides is the album as it is now.
+    if not full or not maybe_playlist(full) or locked(full, "title"):
+        return None
+    name = playlist_name(section, full, plex.get(f"/library/metadata/{rk}/children").get("Metadata") or [])
+    return (full, name) if name else None
+
+
+def fix_playlist(plex, section, m):
+    """Names a playlist album after its folder and adds the genre, as a catalog edit would (written to Plex
+    and locked). -> whether it did. The title goes last: once it's locked the album is left alone, so a run
+    that fails before it tries again."""
+    rk = str(m["ratingKey"])
+    try:
+        found = find_playlist(plex, section, m)
+        if not found:
+            return False
+        full, name = found
+        edit = {"source_id": rk, "type": "music"}
+        have = tags(full, "Genre", 100)
+        if PLAYLIST_GENRE not in have and not locked(full, "genre"):
+            apply_edit(plex, None, {**edit, "field": "genres", "value": have + [PLAYLIST_GENRE]})
+        why = apply_edit(plex, None, {**edit, "field": "title", "value": name})
+        log(f"playlist {rk}: {full.get('title')!r} -> {name!r}" + (f" failed: {why}" if why else ""))
+        return not why
+    except Exception as err:  # one album shouldn't stop the run
+        log(f"playlist {rk} not renamed:", err)
+        return False
+
+
+def list_playlists(plex):
+    """--playlists: what fix_playlist would change, without changing it."""
+    for section, kind, ptype in sections(plex):
+        if kind != "music":
+            continue
+        albums = maybe = hits = 0
+        for m in plex.all(section["key"], ptype):
+            albums += 1
+            if not maybe_playlist(m):
+                continue
+            maybe += 1
+            found = find_playlist(plex, section, m)
+            hits += bool(found)
+            print(f"{m['ratingKey']}: {m.get('title')!r} -> " + (repr(found[1]) if found else "left alone"), flush=True)
+        print(f"{section['title']}: {albums} albums, {maybe} Various Artists without a match, {hits} to rename", flush=True)
+
+
 class PlexSource:
     """Plex as a catalog source: list() -> [(id, version, has cover, item)]; entry(item); cover(entry)."""
     name, label = "plex", "Plex"
@@ -284,7 +383,10 @@ class PlexSource:
             items = list(self.plex.all(section["key"], ptype))
             log(f"{section['title']}: {len(items)} items")
             for m in items:
-                yield str(m["ratingKey"]), version(m), bool(m.get("thumb")), (section, kind, m)
+                ver = version(m)
+                if kind == "music" and fix_playlist(self.plex, section, m):
+                    ver = -1  # Plex keeps updatedAt when a title is edited: no known version matches this, so it's resent
+                yield str(m["ratingKey"]), ver, bool(m.get("thumb")), (section, kind, m)
 
     def entry(self, item):
         return entry(self.plex, self.machine, *item)
@@ -594,6 +696,8 @@ def apply_edits(plex, reader):
 
 
 def main():
+    if "--playlists" in sys.argv[1:]:
+        return list_playlists(Plex(plex_token()))
     if not AGENT_TOKEN:
         sys.exit("CATALOG_AGENT_TOKEN isn't set")
     plex = Plex(plex_token())
