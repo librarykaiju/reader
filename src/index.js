@@ -369,6 +369,8 @@ export default {
 		ctx.waitUntil(adsCleanup(env).catch((err) => console.warn("ad copies", err)));
 		// The Library's shelves for catalog entries that changed (see "Shelves").
 		ctx.waitUntil(catalogShelvesUpdate(env));
+		// Square audiobook covers on book records swapped for print ones (see "Print covers").
+		ctx.waitUntil(catalogPrintCovers(env));
 	},
 };
 
@@ -6324,7 +6326,132 @@ async function catalogPutCover(request, env, url) {
 	const key = `catalog/covers/${row.id}`;
 	await env.BOOKS.put(key, bytes, { httpMetadata: { contentType: type }, customMetadata: { src } });
 	await env.DB.prepare("UPDATE catalog_entries SET cover_key = ?, cover_src = ?, updated_at = ? WHERE id = ?").bind(key, src, Date.now(), row.id).run();
+	// A square audiobook cover gives way to a print edition's, when one is found.
+	await catalogPrintCover(env, row.id, { bytes, type, src }).catch((err) => console.warn("print cover", row.id, err));
 	return json({ ok: true });
+}
+
+// Print covers. A book's record shows a book's cover: tall, like the print edition on a shelf.
+// Audiobook art is square, so when a book or audiobook record's cover comes in square (from the agent,
+// or found so by the cron's pass over the rest), a print edition's cover takes its place: Open Library's
+// first, then Google Books' (with GOOGLE_BOOKS_KEY). The search is by title and author, and a hit counts
+// only if an author's surname matches and its cover is tall. The cover stays under the same key and
+// cover_src, so the agent doesn't send the square one again until the app's own cover changes; the R2
+// object's customMetadata.print says where it came from ("none:<time>" when nothing was found, tried
+// again after a month). A cover edited in the catalog is left alone. Items attached to the record show
+// it too (bookCover).
+const CATALOG_PRINT_RETRY = 30 * 864e5;
+// -> {w, h} of a JPEG, PNG or WebP, from its header; null if it can't tell.
+function imageSize(buf) {
+	const b = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+	if (b.length > 24 && b[0] === 0x89 && b[1] === 0x50) return { w: (b[16] << 24 | b[17] << 16 | b[18] << 8 | b[19]) >>> 0, h: (b[20] << 24 | b[21] << 16 | b[22] << 8 | b[23]) >>> 0 };
+	if (b.length > 4 && b[0] === 0xff && b[1] === 0xd8) {
+		for (let i = 2; i + 9 < b.length;) {
+			if (b[i] !== 0xff) { i++; continue; }
+			const m = b[i + 1];
+			if (m === 0xff) { i++; continue; }
+			if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return { h: b[i + 5] << 8 | b[i + 6], w: b[i + 7] << 8 | b[i + 8] };
+			if (m === 0xd8 || (m >= 0xd0 && m <= 0xd7) || m === 0x01) { i += 2; continue; }
+			i += 2 + (b[i + 2] << 8 | b[i + 3]);
+		}
+		return null;
+	}
+	const tag = (o, n) => String.fromCharCode(...b.subarray(o, o + n));
+	if (b.length > 30 && tag(0, 4) === "RIFF" && tag(8, 4) === "WEBP") {
+		const c = tag(12, 4);
+		if (c === "VP8 ") return { w: (b[26] | b[27] << 8) & 0x3fff, h: (b[28] | b[29] << 8) & 0x3fff };
+		if (c === "VP8L") return { w: 1 + (((b[22] & 0x3f) << 8) | b[21]), h: 1 + (((b[24] & 0x0f) << 10) | (b[23] << 2) | ((b[22] & 0xc0) >> 6)) };
+		if (c === "VP8X") return { w: 1 + (b[24] | b[25] << 8 | b[26] << 16), h: 1 + (b[27] | b[28] << 8 | b[29] << 16) };
+	}
+	return null;
+}
+function catIsSquare(buf) { const s = imageSize(buf); return !!s && s.h > 0 && s.w / s.h > 0.85; }
+function catIsTall(buf) { const s = imageSize(buf); return !!s && s.w >= 150 && s.h / s.w > 1.2; }
+// The title to search for: no subtitle, edition note or "(Unabridged)".
+function catPrintTitle(t) {
+	return String(t || "").replace(/\([^)]*\)|\[[^\]]*\]/g, " ").split(/:| - | — /)[0].replace(/\b(un)?abridged\b/gi, " ").replace(/\s+/g, " ").trim();
+}
+async function catFetchCover(u) {
+	const res = await fetch(u, { headers: { "User-Agent": CATALOG_UA } }).catch(() => null);
+	if (!res || !res.ok) return null;
+	const type = (res.headers.get("Content-Type") || "").split(";")[0].trim();
+	if (!/^image\/(jpeg|png|webp)$/.test(type)) return null;
+	const bytes = await res.arrayBuffer();
+	return bytes.byteLength > 1000 && bytes.byteLength <= CATALOG_COVER_BYTES && catIsTall(bytes) ? { bytes, type, from: u } : null;
+}
+// -> {bytes, type, from} of a print edition's cover for record e, or null.
+async function catFindPrintCover(env, e) {
+	const title = catPrintTitle(e.title);
+	let creators = [];
+	try { creators = JSON.parse(e.creators || "[]"); } catch {}
+	const author = (catRecordAuthor(creators) || "").split(", ")[0];
+	const by = catSurname(author);
+	if (!title || !by) return null;
+	const fits = (names) => (names || []).some((n) => catSurname(n) === by);
+	try {
+		const ol = await catJSON("https://openlibrary.org/search.json?" + new URLSearchParams({ title, author, fields: "cover_i,author_name", limit: "5" }));
+		for (const d of (ol.docs || []).filter((d) => d.cover_i && fits(d.author_name)).slice(0, 3)) {
+			const got = await catFetchCover(`https://covers.openlibrary.org/b/id/${d.cover_i}-L.jpg?default=false`);
+			if (got) return got;
+		}
+	} catch (err) { console.warn("print cover, Open Library", e.id, err.message); }
+	if (!(env.GOOGLE_BOOKS_KEY || "").trim()) return null;
+	try {
+		const gb = await catGoogleBooks(env, "volumes", { q: `intitle:${title} inauthor:${author}`, maxResults: "5", printType: "books" });
+		for (const it of (gb.items || []).filter((x) => x.volumeInfo?.imageLinks && fits(x.volumeInfo.authors)).slice(0, 2)) {
+			const full = await catGoogleBooks(env, `volumes/${encodeURIComponent(it.id)}`, {}).catch(() => it);
+			const u = catGoogleCover(full.volumeInfo?.imageLinks || it.volumeInfo.imageLinks, false);
+			const got = u && await catFetchCover(u);
+			if (got) return got;
+		}
+	} catch (err) { console.warn("print cover, Google Books", e.id, err.message); }
+	return null;
+}
+// One record: if its cover is square, a print one in its place. given: the cover just stored ({bytes, type, src}).
+// -> "print", "none", "kept" (not square, edited, or not a book) or "tried" (a recent miss).
+async function catalogPrintCover(env, id, given) {
+	const e = await env.DB.prepare("SELECT id, type, title, creators, edited, cover_key, cover_src FROM catalog_entries WHERE id = ? AND gone_at IS NULL").bind(id).first();
+	if (!e || !e.cover_key || (e.type !== "book" && e.type !== "audiobook") || catEdited(e).includes("cover")) return "kept";
+	const key = `catalog/covers/${id}`;
+	let cur = given;
+	if (!cur) {
+		const obj = await env.BOOKS.get(key);
+		if (!obj) return "kept";
+		const print = obj.customMetadata?.print || "";
+		const bytes = await obj.arrayBuffer();
+		if (/^https:/.test(print)) return "kept";
+		if (print.startsWith("none:") && Date.now() - Number(print.slice(5)) < CATALOG_PRINT_RETRY) return "tried";
+		cur = { bytes, type: obj.httpMetadata?.contentType || "image/jpeg", src: obj.customMetadata?.src || e.cover_src || "" };
+	}
+	if (!catIsSquare(cur.bytes)) return "kept";
+	const got = await catFindPrintCover(env, e);
+	if (!got) {
+		await env.BOOKS.put(key, cur.bytes, { httpMetadata: { contentType: cur.type }, customMetadata: { src: cur.src, print: "none:" + Date.now() } });
+		return "none";
+	}
+	await env.BOOKS.put(key, got.bytes, { httpMetadata: { contentType: got.type }, customMetadata: { src: cur.src, print: got.from } });
+	await env.DB.prepare("UPDATE catalog_entries SET updated_at = ? WHERE id = ?").bind(Date.now(), id).run();
+	return "print";
+}
+// On the cron: the next few book and audiobook records after the last one looked at, round and round.
+async function catalogPrintCovers(env, n = 12) {
+	try {
+		const at = Number(await env.DB.prepare("SELECT v FROM sync_state WHERE k = 'catalog_print_cursor'").first("v").catch(() => 0)) || 0;
+		const { results } = await env.DB.prepare(
+			"SELECT id FROM catalog_entries WHERE id > ? AND type IN ('book', 'audiobook') AND cover_key IS NOT NULL AND gone_at IS NULL ORDER BY id LIMIT ?",
+		).bind(at, n).all();
+		const out = { print: 0, none: 0 };
+		for (const r of results) {
+			const did = await catalogPrintCover(env, r.id).catch((err) => { console.warn("print cover", r.id, err); return "kept"; });
+			if (out[did] !== undefined) out[did]++;
+		}
+		const next = results.length < n ? 0 : results[results.length - 1].id;
+		await env.DB.prepare("INSERT INTO sync_state (k, v) VALUES ('catalog_print_cursor', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(String(next)).run();
+		return out;
+	} catch (err) {
+		console.warn("print covers", err);
+		return null;
+	}
 }
 
 // POST {source, run, total}: the run is over; total is how many items the app has.
@@ -7601,6 +7728,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	.cover { position: relative; aspect-ratio: 2 / 3; border-radius: 5px; overflow: hidden; background: var(--sel); box-shadow: 0 1px 4px var(--shadow); margin-bottom: 5px; }
 	.cover.sq { aspect-ratio: 1; }
 	.cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+	.cover.whole img { object-fit: contain; }
 	.gencover { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 8px; padding: 14% 11%; text-align: center;
 		color: #fffaf3; font-family: var(--display); outline: 1px solid rgba(255,255,255,.35); outline-offset: -7px;
 		background-image: linear-gradient(90deg, rgba(0,0,0,.28), rgba(0,0,0,0) 7%, rgba(255,255,255,.06) 9%, rgba(0,0,0,0) 12%); }
@@ -7826,7 +7954,8 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 	}
 	function cloth(e) { var n = 0, s = String(e.title); for (var i = 0; i < s.length; i++) n = (n * 31 + s.charCodeAt(i)) >>> 0; return CLOTH[n % CLOTH.length]; }
 	function coverEl(e, big) {
-		var box = h("div", "cover" + (e.type === "music" || e.type === "audiobook" ? " sq" : ""));
+		// Books and audiobooks are tall, like the print book (a square cover still left is shown whole, not cropped).
+		var box = h("div", "cover" + (e.type === "music" ? " sq" : ""));
 		var gen = h("div", "gencover");
 		gen.style.backgroundColor = cloth(e);
 		gen.append(h("span", "gt", e.title));
@@ -7836,7 +7965,11 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 		if (e.cover) loadCover(e.id, e.v).then(function (u) {
 			var img = new Image();
 			img.alt = "";
-			img.onload = function () { gen.remove(); };
+			img.onload = function () {
+				// A square cover with no print one found yet: whole, on the record's cloth, rather than cropped.
+				if (e.type !== "music" && img.naturalWidth / img.naturalHeight > 0.85) { box.classList.add("whole"); box.style.backgroundColor = cloth(e); }
+				gen.remove();
+			};
 			img.src = u;
 			box.insertBefore(img, box.firstChild);
 		}).catch(function () {});
