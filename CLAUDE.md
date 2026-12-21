@@ -29,7 +29,8 @@ Follow the library standard of a bibliographic record and the items attached to 
 
 - An item shows its record's details (title, author, series and number, description, cover) in the app and the family library, through `catalogPushToCopies` and `bookCover`. The item's own details (its file, an Audiobookshelf sync) don't override the record.
 - An edit to an item's details goes to its record (`catalogForwardBookEdit`), and from there to every item attached to it.
-- One work has one record. A new item joins the existing record for it (`catUploadMatch`) instead of making a second one.
+- One work has one record. Book and audiobook records whose title (normalized, ignoring parenthetical edition notes) matches and that share an author surname (`catWorkKey` + `catAuthorSurnames`) are merged into one canonical record by `catalogConsolidateKeys` (`merged_into` on the duplicates; their copies move to the canonical record). New items join the existing record for them (`catUploadMatch`) instead of making a second one.
 - A comic issue on a series record takes only the series name. The record is the series, not the issue.
+- An Audiobookshelf item that is a folder of several EPUB/PDF books is not a record: each file is its own book with its own record (`absFileBook`, `catalogAbsFileSync`, source `absfile`), and the folder's ABS entry is hidden (`merged_into = -1`). Only multi-file CBZ folders stay issues.
 
 New features that touch titles, authors, descriptions or covers should read from the record, not from the item.

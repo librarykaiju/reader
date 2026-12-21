@@ -375,12 +375,16 @@ CREATE TABLE IF NOT EXISTS catalog_entries (
 	added_at INTEGER NOT NULL,
 	edited TEXT,
 	origin TEXT,
-	updated_at INTEGER NOT NULL
+	updated_at INTEGER NOT NULL,
+	work_key TEXT,
+	merged_into INTEGER
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS catalog_entries_source ON catalog_entries (source, source_id);
 CREATE INDEX IF NOT EXISTS catalog_entries_added ON catalog_entries (added_at DESC, id DESC) WHERE gone_at IS NULL;
 CREATE INDEX IF NOT EXISTS catalog_entries_updated ON catalog_entries (updated_at, id);
+CREATE INDEX IF NOT EXISTS catalog_entries_work ON catalog_entries (work_key);
+CREATE INDEX IF NOT EXISTS catalog_entries_merged ON catalog_entries (merged_into);
 
 -- The Library's shelves: one row per entry, shelf and subgenre ('' for none named), kept by the Worker
 -- (see "Shelves" in src/index.js).

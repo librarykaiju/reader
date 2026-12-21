@@ -367,8 +367,12 @@ export default {
 		if (absOn(env)) ctx.waitUntil(absCron(env).catch((err) => console.warn("audiobooks", err)));
 		if ((env.NTFY_TOPIC || "").trim()) ctx.waitUntil(episodeAlerts(env).catch((err) => console.warn("episode alerts", err)));
 		ctx.waitUntil(adsCleanup(env).catch((err) => console.warn("ad copies", err)));
-		// The Library's shelves for catalog entries that changed (see "Shelves").
-		ctx.waitUntil(catalogShelvesUpdate(env));
+		// One record per title/author, then the Library's shelves for catalog entries that changed
+		// (see "Holdings and the catalog" and "Shelves").
+		ctx.waitUntil((async () => {
+			await catalogConsolidateAll(env).catch((err) => console.warn("catalog records", err));
+			await catalogShelvesUpdate(env);
+		})());
 		// Square audiobook covers on book records swapped for print ones (see "Print covers").
 		ctx.waitUntil(catalogPrintCovers(env));
 	},
@@ -4894,6 +4898,7 @@ async function absSync(env, { cron = false } = {}) {
 	}
 	for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
 	const ebookSync = await absSyncEbooks(env, ebooks);
+	if (ebookSync?.added || ebookSync?.updated || ebookSync?.gone) await catalogRepairAbsFiles(env, { force: true });
 	if (added || ebookSync?.added) { await catalogLinkHoldings(env); await catalogLinkComics(env); await catalogLinkUploads(env); }
 	else if (updated || ebookSync?.updated) await catalogPushAllCopies(env);
 	// Each item's cover file in ABS and when ABS last changed it, for absWarmCovers to tell a new or changed cover.
@@ -5000,12 +5005,18 @@ async function absGenreTags(env, items, { all: full = false } = {}) {
 //
 // ABS makes one item of a folder, so a comic series kept as a folder of
 // issues is one item with one ebook and the rest "supplementary". An item
-// with no audio and more than one EPUB, PDF or CBZ is taken as issues: each
-// file is a books row of its own, abs_ebook "<item id>:<file ino>", titled
-// from its file name, with the item's title as the series and its cover from
-// its own first page (absIssue). An item with one keeps abs_ebook = the item id.
+// with no audio and more than one CBZ is taken as a comic folder: each issue
+// is a books row of its own, abs_ebook "<item id>:<file ino>", titled from
+// its file name, with the item's title as the series and its cover from its
+// own first page (absIssue). More than one EPUB or PDF is a folder of books:
+// each file is still a books row of its own, but a separate book with its own
+// record (absFileBook, catalogRepairAbsFiles) — not an issue of the folder's
+// title. An item with one keeps abs_ebook = the item id.
 const ABS_EBOOKS = ["epub", "pdf", "cbz"], ABS_EBOOK_LOOKUPS = 100;
 function absIssue(book) { return String(book.abs_ebook || "").includes(":"); }
+function absFileBook(book) {
+	return !!book && String(book.abs_ebook || "").includes(":") && !/\.cbz$/i.test(book.filename || "");
+}
 // "Invincible 012 (2004) (Digital).cbz" -> ["Invincible 012", "12"]: the
 // number is the last one left once the (year) and [tag] groups are dropped.
 function issueName(filename) {
@@ -5050,8 +5061,12 @@ async function absSyncEbooks(env, items) {
 		const found = [];
 		if (files.length > 1) {
 			for (const f of files) {
+				const ext = f.metadata.ext.replace(/^\./, "").toLowerCase();
 				const [title, volume] = issueName(f.metadata.filename);
-				found.push({ ref: `${it.id}:${f.ino}`, file: f, ext: f.metadata.ext.replace(/^\./, "").toLowerCase(), title: str(title, 300), series: str(md.title, 300), volume: str(volume, 20) });
+				// CBZ files are issues of the folder's series; EPUB/PDF files are separate books.
+				const comic = ext === "cbz";
+				found.push({ ref: `${it.id}:${f.ino}`, file: f, ext, title: str(title, 300),
+					series: comic ? str(md.title, 300) : null, volume: comic ? str(volume, 20) : null });
 			}
 		} else {
 			const file = full.media?.ebookFile, ext = String(file?.ebookFormat || "").toLowerCase();
@@ -6215,9 +6230,12 @@ function catalogRun(v) {
 // An entry sent before migration 0030 (origin NULL) is resent once to get its folder; one outside any folder gets ''
 // so it isn't resent on every run.
 async function catalogKnown(env, source) {
-	const { results } = await env.DB.prepare("SELECT source_id, source_updated, cover_key, cover_src, gone_at, origin FROM catalog_entries WHERE source = ?").bind(source).all();
+	const { results } = await env.DB.prepare("SELECT source_id, source_updated, cover_key, cover_src, gone_at, origin, merged_into FROM catalog_entries WHERE source = ?").bind(source).all();
 	const items = {};
-	for (const r of results) items[r.source_id] = [r.gone_at ? null : r.source_updated, r.cover_key ? r.cover_src : null, r.origin != null ? 1 : 0];
+	// A merged duplicate keeps its source_id so Audiobookshelf keeps syncing it; its cover is the
+	// canonical record's (or not needed), so report it as handled and don't ask for it again.
+	for (const r of results) items[r.source_id] = [r.gone_at ? null : r.source_updated,
+		r.cover_key || r.merged_into ? (r.cover_src || "merged") : null, r.origin != null ? 1 : 0];
 	return json({ items });
 }
 
@@ -6248,6 +6266,7 @@ function catalogEntry(e) {
 		origin: str(e.origin, 100),
 	};
 	row.search = catSearch({ ...row, creators, genres });
+	row.work_key = catWorkKey(type, title, row.creators);
 	return row;
 }
 // The text the search box matches: lowercased, accents folded.
@@ -6274,29 +6293,58 @@ async function catalogPutEntries(request, env) {
 	// Fields edited in the catalog stay as edited: the app's values don't go over them.
 	for (const r of rows) {
 		const h = have.get(r.source_id), edited = h ? catEdited(h) : [];
-		if (!edited.length) continue;
-		for (const f of edited) if (f in r && f !== "cover") r[f] = h[f];
-		r.search = catSearch({ ...r, creators: JSON.parse(r.creators || "[]"), genres: JSON.parse(r.genres || "[]") });
+		if (edited.length) {
+			for (const f of edited) if (f in r && f !== "cover") r[f] = h[f];
+			r.search = catSearch({ ...r, creators: JSON.parse(r.creators || "[]"), genres: JSON.parse(r.genres || "[]") });
+			r.work_key = catWorkKey(r.type, r.title, r.creators);
+		}
 	}
 	await env.DB.batch(rows.map((r) => env.DB.prepare(
 		`INSERT INTO catalog_entries (source, source_id, source_library, type, title, sort_title, creators, series, series_no, year, genres, blurb,
-			details, children, link, search, source_updated, seen_run, origin, added_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			details, children, link, search, source_updated, seen_run, origin, added_at, updated_at, work_key)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (source, source_id) DO UPDATE SET source_library = excluded.source_library, type = excluded.type, title = excluded.title,
 			sort_title = excluded.sort_title, creators = excluded.creators, series = excluded.series, series_no = excluded.series_no,
 			year = excluded.year, genres = excluded.genres, blurb = excluded.blurb, details = excluded.details, children = excluded.children,
 			link = excluded.link, search = excluded.search, source_updated = excluded.source_updated, seen_run = excluded.seen_run,
-			origin = COALESCE(NULLIF(excluded.origin, ''), catalog_entries.origin, ''), gone_at = NULL, updated_at = excluded.updated_at`,
+			origin = COALESCE(NULLIF(excluded.origin, ''), catalog_entries.origin, ''), gone_at = NULL, updated_at = excluded.updated_at,
+			merged_into = CASE WHEN catalog_entries.work_key IS NOT excluded.work_key THEN NULL ELSE catalog_entries.merged_into END,
+			work_key = excluded.work_key`,
 	).bind(source, r.source_id, r.source_library, r.type, r.title, r.sort_title, r.creators, r.series, r.series_no, r.year, r.genres, r.blurb,
-		r.details, r.children, r.link, r.search, r.source_updated, run, r.origin || "", r.added || now, now)));
-	// A cover is wanted when there's none kept, or the app's cover address changed (Plex's carries a timestamp),
-	// unless it was edited in the catalog.
-	const covers = rows.filter((r) => {
-		const h = have.get(r.source_id);
-		return r.cover && (!h || ((!h.cover_key || h.cover_src !== r.cover) && !catEdited(h).includes("cover")));
-	}).map((r) => r.source_id);
+		r.details, r.children, r.link, r.search, r.source_updated, run, r.origin || "", r.added || now, now, r.work_key)));
 	await catFacetsClear(env);
-	if (source === "abs") { await catalogLinkHoldings(env); await catalogLinkUploads(env); }
+	if (source === "abs") {
+		const bookIds = rows.filter((r) => r.type === "book").map((r) => r.source_id);
+		if (bookIds.length) await catalogSuppressFoldersFor(env, bookIds);
+		await catalogConsolidateRows(env, rows);
+		await catalogLinkHoldings(env);
+		await catalogLinkUploads(env);
+	}
+	// A cover is wanted when there's none kept, or the app's cover address changed (Plex's carries a timestamp),
+	// unless it was edited in the catalog. A merged duplicate only needs one when its record has none.
+	const covers = [];
+	const covered = new Map();
+	for (let i = 0; i < ids.length; i += 90) {
+		const part = ids.slice(i, i + 90);
+		const { results: cur } = await env.DB.prepare(
+			`SELECT e.source_id, e.cover_key, e.cover_src, e.edited, e.merged_into, p.cover_key AS target_cover, p.edited AS target_edited
+			FROM catalog_entries e LEFT JOIN catalog_entries p ON p.id = e.merged_into
+			WHERE e.source = ? AND e.source_id IN (SELECT value FROM json_each(?))`,
+		).bind(source, JSON.stringify(part)).all();
+		for (const c of cur) covered.set(c.source_id, c);
+	}
+	for (const r of rows) {
+		if (!r.cover) continue;
+		const c = covered.get(r.source_id);
+		if (!c) { covers.push(r.source_id); continue; }
+		if (c.merged_into) {
+			if (c.merged_into > 0 && !c.target_cover && !catEdited({ edited: c.target_edited }).includes("cover")) covers.push(r.source_id);
+			continue;
+		}
+		if (catEdited(c).includes("cover")) continue;
+		const h = have.get(r.source_id);
+		if (!h || !c.cover_key || c.cover_src !== r.cover) covers.push(r.source_id);
+	}
 	return json({ saved: rows.length, covers });
 }
 
@@ -6320,14 +6368,21 @@ async function catalogPutCover(request, env, url) {
 	if (!/^image\/(jpeg|png|webp)$/.test(type)) throw new HttpError(415, "A cover is JPEG, PNG or WebP");
 	const bytes = await request.arrayBuffer();
 	if (!bytes.byteLength || bytes.byteLength > CATALOG_COVER_BYTES) throw new HttpError(413, "A cover is at most 2 MB");
-	const row = await env.DB.prepare("SELECT id, edited FROM catalog_entries WHERE source = ? AND source_id = ?").bind(source, sourceId).first();
+	const row = await env.DB.prepare(
+		`SELECT e.id, e.merged_into, CASE WHEN e.merged_into IS NOT NULL THEN p.edited ELSE e.edited END AS edited,
+			COALESCE(e.merged_into, e.id) AS target
+		FROM catalog_entries e LEFT JOIN catalog_entries p ON p.id = e.merged_into
+		WHERE e.source = ? AND e.source_id = ?`,
+	).bind(source, sourceId).first();
 	if (!row) throw new HttpError(404, "Send the entry first");
+	if (row.merged_into === -1) return json({ ok: true, kept: "merged" });
 	if (catEdited(row).includes("cover")) return json({ ok: true, kept: "edited" });
-	const key = `catalog/covers/${row.id}`;
+	const id = row.target;
+	const key = `catalog/covers/${id}`;
 	await env.BOOKS.put(key, bytes, { httpMetadata: { contentType: type }, customMetadata: { src } });
-	await env.DB.prepare("UPDATE catalog_entries SET cover_key = ?, cover_src = ?, updated_at = ? WHERE id = ?").bind(key, src, Date.now(), row.id).run();
+	await env.DB.prepare("UPDATE catalog_entries SET cover_key = ?, cover_src = ?, updated_at = ? WHERE id = ?").bind(key, src, Date.now(), id).run();
 	// A square audiobook cover gives way to a print edition's, when one is found.
-	await catalogPrintCover(env, row.id, { bytes, type, src }).catch((err) => console.warn("print cover", row.id, err));
+	await catalogPrintCover(env, id, { bytes, type, src }).catch((err) => console.warn("print cover", id, err));
 	return json({ ok: true });
 }
 
@@ -6414,7 +6469,7 @@ async function catFindPrintCover(env, e) {
 // One record: if its cover is square, a print one in its place. given: the cover just stored ({bytes, type, src}).
 // -> "print", "none", "kept" (not square, edited, or not a book) or "tried" (a recent miss).
 async function catalogPrintCover(env, id, given) {
-	const e = await env.DB.prepare("SELECT id, type, title, creators, edited, cover_key, cover_src FROM catalog_entries WHERE id = ? AND gone_at IS NULL").bind(id).first();
+	const e = await env.DB.prepare("SELECT id, type, title, creators, edited, cover_key, cover_src FROM catalog_entries WHERE id = ? AND gone_at IS NULL AND merged_into IS NULL").bind(id).first();
 	if (!e || !e.cover_key || (e.type !== "book" && e.type !== "audiobook") || catEdited(e).includes("cover")) return "kept";
 	const key = `catalog/covers/${id}`;
 	let cur = given;
@@ -6450,7 +6505,7 @@ async function catalogPrintCovers(env, n = 12) {
 	try {
 		const at = Number(await env.DB.prepare("SELECT v FROM sync_state WHERE k = 'catalog_print_cursor'").first("v").catch(() => 0)) || 0;
 		const { results } = await env.DB.prepare(
-			"SELECT id FROM catalog_entries WHERE id > ? AND type IN ('book', 'audiobook') AND cover_key IS NOT NULL AND gone_at IS NULL ORDER BY id LIMIT ?",
+			"SELECT id FROM catalog_entries WHERE id > ? AND type IN ('book', 'audiobook') AND cover_key IS NOT NULL AND gone_at IS NULL AND merged_into IS NULL ORDER BY id LIMIT ?",
 		).bind(at, n).all();
 		const out = { print: 0, none: 0 };
 		for (const r of results) {
@@ -6472,6 +6527,11 @@ async function catalogFinish(request, env) {
 	const body = await readJSON(request);
 	const source = catalogSource(body.source), run = catalogRun(body.run);
 	if (source === "komga") { await catalogLinkComics(env); await catalogLinkUploads(env); }
+	if (source === "abs") {
+		await catalogConsolidateAll(env);
+		await catalogLinkHoldings(env);
+		await catalogLinkUploads(env);
+	}
 	await catalogShelvesUpdate(env);
 	// The agent sends every id the app has (ids): what isn't among them is hidden. Two passes over the
 	// source's rows, and writes only for what's gone, instead of marking every unchanged row each run
@@ -6483,6 +6543,7 @@ async function catalogFinish(request, env) {
 		const { meta } = await env.DB.prepare("UPDATE catalog_entries SET gone_at = ? WHERE source = ? AND gone_at IS NULL AND source_id NOT IN (SELECT value FROM json_each(?))")
 			.bind(Date.now(), source, JSON.stringify(ids)).run();
 		if (meta.changes) await catFacetsClear(env);
+		if (source === "abs") await catalogRepairCanonicals(env);
 		return json({ hidden: meta.changes, kept: ids.length });
 	}
 	const seen = await env.DB.prepare("SELECT COUNT(*) AS n FROM catalog_entries WHERE source = ? AND seen_run = ?").bind(source, run).first("n");
@@ -6491,6 +6552,7 @@ async function catalogFinish(request, env) {
 	const { meta } = await env.DB.prepare("UPDATE catalog_entries SET gone_at = ? WHERE source = ? AND gone_at IS NULL AND (seen_run IS NULL OR seen_run != ?)")
 		.bind(Date.now(), source, run).run();
 	if (meta.changes) await catFacetsClear(env);
+	if (source === "abs") await catalogRepairCanonicals(env);
 	return json({ hidden: meta.changes, kept: seen });
 }
 
@@ -6500,13 +6562,23 @@ async function catalogList(env, url) {
 	const q = (url.searchParams.get("q") || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").trim().slice(0, 200);
 	const type = url.searchParams.get("type") || "", genre = str(url.searchParams.get("genre"), 60);
 	const offset = clampInt(url.searchParams.get("offset"), 0, 1e6, 0);
-	const where = ["gone_at IS NULL"], args = [];
+	const where = ["gone_at IS NULL AND merged_into IS NULL"], args = [];
 	// Needs a look: from the folders without good metadata, or a book with no real description, and not edited yet.
 	if (url.searchParams.get("look") === "1") { const lw = catLookWhere(env); where.push(lw.sql); args.push(...lw.args); }
-	if (CATALOG_TYPES.has(type)) { where.push("type = ?"); args.push(type); }
+	// A merged record may hold both formats, so a book/audiobook filter also follows its copies:
+	// a book record with an audiobook copy is an audiobook, and an audiobook record with an ebook copy is a book.
+	const typeSql = (t) => {
+		if (t === "book") return ["(type = ? OR (type = 'audiobook' AND EXISTS (SELECT 1 FROM books b WHERE b.catalog_id = catalog_entries.id AND b.gone_at IS NULL AND b.filename NOT LIKE '%.audiobook')))", t];
+		if (t === "audiobook") return ["(type = ? OR (type = 'book' AND EXISTS (SELECT 1 FROM books b WHERE b.catalog_id = catalog_entries.id AND b.gone_at IS NULL AND b.filename LIKE '%.audiobook')))", t];
+		return ["type = ?", t];
+	};
+	if (CATALOG_TYPES.has(type)) { const [sql, arg] = typeSql(type); where.push(sql); args.push(arg); }
 	// types=book,audiobook: more than one type (the app's Library cards).
 	const types = (url.searchParams.get("types") || "").split(",").filter((t) => CATALOG_TYPES.has(t));
-	if (!CATALOG_TYPES.has(type) && types.length) { where.push(`type IN (${types.map(() => "?").join(",")})`); args.push(...types); }
+	if (!CATALOG_TYPES.has(type) && types.length) {
+		const parts = types.map(typeSql);
+		where.push("(" + parts.map(([sql]) => sql).join(" OR ") + ")"); args.push(...parts.map(([, t]) => t));
+	}
 	// shelf= and sub=: a shelf, and one subgenre (or Lazy Classification class) on it (see "Shelves").
 	const shelf = str(url.searchParams.get("shelf"), 60), sub = str(url.searchParams.get("sub"), 80);
 	if (shelf) {
@@ -6568,7 +6640,7 @@ async function catalogLookCount(env) {
 	const lookKey = catLookKey(env);
 	const kept = await env.DB.prepare("SELECT v FROM sync_state WHERE k = ?").bind(lookKey).first("v").catch(() => null);
 	if (kept != null && Number.isFinite(Number(kept))) return Number(kept);
-	const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE gone_at IS NULL AND ${catLookWhere(env).sql}`)
+	const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE gone_at IS NULL AND merged_into IS NULL AND ${catLookWhere(env).sql}`)
 		.bind(...catLookWhere(env).args).first("n");
 	await env.DB.prepare("INSERT INTO sync_state (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(lookKey, String(n)).run().catch(() => {});
 	return n;
@@ -6583,7 +6655,7 @@ async function catalogFacets(env) {
 	const save = [];
 	if (!counts || typeof counts !== "object") {
 		const { results: g } = await env.DB.prepare(
-			"SELECT catalog_entries.type AS type, g.value AS name, COUNT(*) AS n FROM catalog_entries, json_each(catalog_entries.genres) g WHERE gone_at IS NULL GROUP BY catalog_entries.type, g.value",
+			"SELECT catalog_entries.type AS type, g.value AS name, COUNT(*) AS n FROM catalog_entries, json_each(catalog_entries.genres) g WHERE gone_at IS NULL AND merged_into IS NULL GROUP BY catalog_entries.type, g.value",
 		).all();
 		counts = {};
 		for (const r of g) (counts[r.type] ||= {})[r.name] = r.n;
@@ -6591,7 +6663,7 @@ async function catalogFacets(env) {
 	}
 	if (look === null) {
 		const lw = catLookWhere(env);
-		look = await env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE gone_at IS NULL AND ${lw.sql}`).bind(...lw.args).first("n");
+		look = await env.DB.prepare(`SELECT COUNT(*) AS n FROM catalog_entries WHERE gone_at IS NULL AND merged_into IS NULL AND ${lw.sql}`).bind(...lw.args).first("n");
 		save.push([lookKey, String(look)]);
 	}
 	if (save.length) await env.DB.batch(save.map(([k, v]) => env.DB.prepare("INSERT INTO sync_state (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(k, v)));
@@ -6733,7 +6805,7 @@ async function catalogShelvesUpdate(env) {
 			`SELECT id, type, genres, updated_at,
 				(SELECT json_group_array(DISTINCT t.name) FROM books b JOIN book_tag_links l ON l.book_id = b.id JOIN book_tags t ON t.id = l.tag_id
 					WHERE b.catalog_id = catalog_entries.id AND b.gone_at IS NULL) AS book_tags
-			FROM catalog_entries WHERE updated_at > ? OR (updated_at = ? AND id > ?)
+			FROM catalog_entries WHERE merged_into IS NULL AND (updated_at > ? OR (updated_at = ? AND id > ?))
 			ORDER BY updated_at, id LIMIT ?`,
 		).bind(mark.at, mark.at, mark.id, CAT_SHELVES_CHUNK).all();
 		if (!results.length) return 0;
@@ -6767,11 +6839,11 @@ async function catalogShelfCounts(env) {
 	try { if (raw) return JSON.parse(raw); } catch {}
 	const { results } = await env.DB.prepare(
 		`SELECT e.type AS type, s.shelf AS shelf, s.sub AS sub, COUNT(*) AS n FROM catalog_shelves s
-		JOIN catalog_entries e ON e.id = s.entry_id WHERE e.gone_at IS NULL GROUP BY e.type, s.shelf, s.sub`,
+		JOIN catalog_entries e ON e.id = s.entry_id WHERE e.gone_at IS NULL AND e.merged_into IS NULL GROUP BY e.type, s.shelf, s.sub`,
 	).all();
 	const { results: whole } = await env.DB.prepare(
 		`SELECT e.type AS type, s.shelf AS shelf, COUNT(DISTINCT s.entry_id) AS n FROM catalog_shelves s
-		JOIN catalog_entries e ON e.id = s.entry_id WHERE e.gone_at IS NULL GROUP BY e.type, s.shelf`,
+		JOIN catalog_entries e ON e.id = s.entry_id WHERE e.gone_at IS NULL AND e.merged_into IS NULL GROUP BY e.type, s.shelf`,
 	).all();
 	const out = {};
 	for (const r of whole) {
@@ -6831,8 +6903,12 @@ const READER_ABS_REF = "COALESCE(books.abs_id, CASE WHEN instr(books.abs_ebook, 
 function catalogLinkHoldings(env) {
 	// books_unlinked (a partial index) keeps this to the rows without a link.
 	return env.DB.prepare(
-		`UPDATE books SET catalog_id = (SELECT c.id FROM catalog_entries c WHERE c.source = 'abs' AND c.source_id = ${READER_ABS_REF})
-		WHERE catalog_id IS NULL AND (abs_id IS NOT NULL OR abs_ebook IS NOT NULL)`,
+		`UPDATE books SET catalog_id = (
+			SELECT COALESCE(c.merged_into, c.id) FROM catalog_entries c WHERE c.source = 'abs' AND c.source_id = ${READER_ABS_REF}
+		)
+		WHERE catalog_id IS NULL AND (abs_id IS NOT NULL OR (
+			abs_ebook IS NOT NULL AND NOT (abs_ebook LIKE '%:%' AND filename NOT LIKE '%.cbz')
+		))`,
 	).run().catch((err) => console.warn("catalog links", err));
 }
 
@@ -6860,7 +6936,7 @@ async function catalogLinkComics(env) {
 			return loose.get(catComicKey(name)) || 0;
 		};
 		const { results: rows } = await env.DB.prepare(
-			"SELECT id, series, title FROM books WHERE catalog_id IS NULL AND abs_ebook IS NOT NULL AND gone_at IS NULL",
+			"SELECT id, series, title FROM books WHERE catalog_id IS NULL AND abs_ebook IS NOT NULL AND filename LIKE '%.cbz' AND gone_at IS NULL",
 		).all();
 		const by = new Map();
 		for (const b of rows) {
@@ -6903,21 +6979,382 @@ function readerEntryOf(b) {
 // Joining an upload to a record: the title before any subtitle, and the authors by surname.
 function catTitleKey(s) { return catComicKey(String(s || "").split(/:|;| - | — /)[0]); }
 function catSurname(name) {
-	const n = String(name || "").trim();
+	const n = String(name || "").replace(/\s+-\s+(?:editor|translator|illustrator|narrator|author|writer)\b.*$/i, "").trim();
 	const k = catComicKey(n.includes(",") ? n.split(",")[0] : n).split(" ");
 	return k[k.length - 1] || "";
+}
+// A title/author match: the normalized title, ignoring edition and adaptation
+// notes in parentheses or brackets, and any author surname in common. work_key
+// holds the title key; the consolidation step joins records whose author sets
+// overlap (so one record listing Weis and another Hickman & Weis still match,
+// while two different authors with the same title don't).
+function catWorkKey(type, title) {
+	if (type !== "book" && type !== "audiobook") return null;
+	return catComicKey(title) || null;
+}
+function catAuthorSurnames(creators) {
+	let list = creators;
+	if (typeof creators === "string") { try { list = JSON.parse(creators || "[]"); } catch { list = []; } }
+	if (!Array.isArray(list)) return [];
+	const authors = list.filter((c) => c && c.name && /author|writer/i.test(c.role || ""));
+	const use = authors.length ? authors : list.filter((c) => c && c.name);
+	return [...new Set(use.map((c) => catSurname(c.name)).filter(Boolean))];
+}
+// Canonical record in a title/author group: one the owner edited, then the
+// ebook over the audiobook, then one with a cover, then the oldest.
+function catCanonicalOrder(a, b) {
+	const ae = catEdited(a).some((f) => f !== "checked" && f !== "separate") ? 0 : 1;
+	const be = catEdited(b).some((f) => f !== "checked" && f !== "separate") ? 0 : 1;
+	if (ae !== be) return ae - be;
+	const at = a.type === "book" ? 0 : 1, bt = b.type === "book" ? 0 : 1;
+	if (at !== bt) return at - bt;
+	const ac = a.cover_key ? 0 : 1, bc = b.cover_key ? 0 : 1;
+	if (ac !== bc) return ac - bc;
+	return a.id - b.id;
+}
+function catParse(v, fallback) { try { const x = JSON.parse(v); return x == null ? fallback : x; } catch { return fallback; } }
+const CAT_WORK_V = 1;
+async function catalogEnsureWorkKeys(env) {
+	const done = await env.DB.prepare("SELECT v FROM sync_state WHERE k = 'catalog_work_v'").first("v").catch(() => null);
+	if (String(done || "") === String(CAT_WORK_V)) return;
+	for (;;) {
+		const { results } = await env.DB.prepare(
+			"SELECT id, type, title, creators FROM catalog_entries WHERE work_key IS NULL AND type IN ('book', 'audiobook') LIMIT 500",
+		).all();
+		if (!results.length) break;
+		const stmts = results.map((r) => env.DB.prepare("UPDATE catalog_entries SET work_key = ? WHERE id = ?").bind(catWorkKey(r.type, r.title, r.creators) || "", r.id));
+		for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+		if (results.length < 500) break;
+	}
+	await env.DB.prepare("INSERT INTO sync_state (k, v) VALUES ('catalog_work_v', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v")
+		.bind(String(CAT_WORK_V)).run().catch(() => {});
+}
+async function catalogMergeEntry(env, canon, dup) {
+	const now = Date.now(), edC = new Set(catEdited(canon)), edD = new Set(catEdited(dup)), upd = {};
+	const cc = catParse(canon.creators, []), dc = catParse(dup.creators, []);
+	if (!edC.has("creators") && Array.isArray(dc) && dc.length) {
+		const merged = (Array.isArray(cc) ? cc : []).slice();
+		for (const c of dc) if (c && c.name && !merged.some((x) => x && x.name === c.name && (x.role || "") === (c.role || ""))) merged.push(c);
+		if (merged.length !== (Array.isArray(cc) ? cc.length : 0)) upd.creators = JSON.stringify(merged.slice(0, 20));
+	}
+	const cg = catParse(canon.genres, []), dg = catParse(dup.genres, []);
+	if (!edC.has("genres") && Array.isArray(dg) && dg.length) {
+		const merged = (Array.isArray(cg) ? cg : []).slice();
+		for (const g of dg) if (typeof g === "string" && g && !merged.some((x) => typeof x === "string" && x.toLowerCase() === g.toLowerCase())) merged.push(g);
+		if (merged.length !== (Array.isArray(cg) ? cg.length : 0)) upd.genres = JSON.stringify(merged.slice(0, 20));
+	}
+	if (!edC.has("blurb") && (!String(canon.blurb || "").trim() || blurbJunk(canon.blurb)) && String(dup.blurb || "").trim() && !blurbJunk(dup.blurb)) upd.blurb = dup.blurb;
+	if (!edC.has("year") && !canon.year && dup.year) upd.year = dup.year;
+	if (!edC.has("series") && !canon.series && dup.series) upd.series = dup.series;
+	if (!edC.has("series_no") && canon.series_no == null && dup.series_no != null) upd.series_no = dup.series_no;
+	if (!edC.has("sort_title") && !canon.sort_title && dup.sort_title) upd.sort_title = dup.sort_title;
+	const cd = catParse(canon.details, {}), dd = catParse(dup.details, {});
+	if (dd && typeof dd === "object" && !Array.isArray(dd)) {
+		const merged = { ...(cd && typeof cd === "object" && !Array.isArray(cd) ? cd : {}) };
+		let changed = false, n = Object.keys(merged).length;
+		for (const [k, v] of Object.entries(dd)) if (!(k in merged) && n < 20) { merged[k] = v; n++; changed = true; }
+		if (changed) upd.details = JSON.stringify(merged);
+	}
+	const cch = catParse(canon.children, []), dch = catParse(dup.children, []);
+	if ((!Array.isArray(cch) || !cch.length) && Array.isArray(dch) && dch.length) upd.children = dup.children;
+	if (!canon.cover_key && dup.cover_key) {
+		const obj = await env.BOOKS.get(`catalog/covers/${dup.id}`).catch(() => null);
+		if (obj) {
+			const key = `catalog/covers/${canon.id}`;
+			await env.BOOKS.put(key, obj.body, { httpMetadata: obj.httpMetadata, customMetadata: obj.customMetadata }).catch(() => {});
+			upd.cover_key = key; upd.cover_src = dup.cover_src || canon.cover_src || "";
+			if (edD.has("cover")) edC.add("cover");
+		}
+	}
+	if ([...edC].some((f) => !catEdited(canon).includes(f))) upd.edited = edC.size ? JSON.stringify([...edC]) : null;
+	const mergedRow = { ...canon, ...upd };
+	mergedRow.creators = catParse(mergedRow.creators, []);
+	mergedRow.genres = catParse(mergedRow.genres, []);
+	upd.search = catSearch(mergedRow);
+	upd.updated_at = now;
+	const cols = Object.keys(upd), stmts = [env.DB.prepare(`UPDATE catalog_entries SET ${cols.map((k) => k + " = ?").join(", ")} WHERE id = ?`)
+		.bind(...cols.map((k) => upd[k]), canon.id)];
+	stmts.push(env.DB.prepare("UPDATE books SET catalog_id = ? WHERE catalog_id = ?").bind(canon.id, dup.id));
+	if (dup.source === "reader") stmts.push(env.DB.prepare("UPDATE catalog_entries SET gone_at = ?, merged_into = NULL, updated_at = ? WHERE id = ?").bind(now, now, dup.id));
+	else stmts.push(env.DB.prepare("UPDATE catalog_entries SET merged_into = ?, updated_at = ? WHERE id = ?").bind(canon.id, now, dup.id));
+	stmts.push(env.DB.prepare("UPDATE catalog_entries SET merged_into = ? WHERE merged_into = ?").bind(canon.id, dup.id));
+	stmts.push(env.DB.prepare("DELETE FROM catalog_shelves WHERE entry_id = ?").bind(dup.id));
+	await env.DB.batch(stmts);
+	Object.assign(canon, upd);
+	canon.creators = JSON.stringify(mergedRow.creators);
+	canon.genres = JSON.stringify(mergedRow.genres);
+	return true;
+}
+async function catalogConsolidateKeys(env, keys) {
+	const uniq = [...new Set((keys || []).filter(Boolean))];
+	if (!uniq.length) return 0;
+	const rows = [];
+	for (let i = 0; i < uniq.length; i += 80) {
+		const part = uniq.slice(i, i + 80);
+		const { results } = await env.DB.prepare(
+			`SELECT id, source, source_id, type, title, sort_title, creators, series, series_no, year, genres, blurb, details, children,
+				cover_key, cover_src, edited, gone_at, merged_into, work_key
+			FROM catalog_entries WHERE gone_at IS NULL AND work_key IN (${part.map(() => "?").join(",")})`,
+		).bind(...part).all();
+		rows.push(...results);
+	}
+	const groups = new Map();
+	for (const r of rows) {
+		if (!r.work_key || r.merged_into || catEdited(r).includes("separate")) continue;
+		if (!groups.has(r.work_key)) groups.set(r.work_key, []);
+		groups.get(r.work_key).push(r);
+	}
+	const pushed = new Set();
+	let n = 0;
+	for (const list of groups.values()) {
+		if (list.length < 2) continue;
+		const sets = list.map((r) => new Set(catAuthorSurnames(r.creators)));
+		const parent = list.map((_, i) => i);
+		const root = (i) => { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i; };
+		for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
+			if (!sets[i].size || !sets[j].size) continue;
+			if ([...sets[i]].some((s) => sets[j].has(s))) parent[root(i)] = root(j);
+		}
+		const comps = new Map();
+		list.forEach((r, i) => { const k = root(i); if (!comps.has(k)) comps.set(k, []); comps.get(k).push(r); });
+		for (const part of comps.values()) {
+			if (part.length < 2) continue;
+			part.sort(catCanonicalOrder);
+			const canon = part[0];
+			for (const dup of part.slice(1)) {
+				await catalogMergeEntry(env, canon, dup);
+				pushed.add(canon.id);
+				n++;
+			}
+		}
+	}
+	for (const id of pushed) await catalogPushToCopies(env, id);
+	if (n) await catFacetsClear(env);
+	return n;
+}
+async function catalogConsolidateRows(env, rows) {
+	const keys = rows.map((r) => r.work_key || catWorkKey(r.type, r.title, r.creators)).filter(Boolean);
+	if (!keys.length) return 0;
+	await catalogEnsureWorkKeys(env);
+	return catalogConsolidateKeys(env, keys);
+}
+async function catalogRepairCanonicals(env) {
+	const { results } = await env.DB.prepare(
+		`SELECT c.id, c.type, c.title, c.creators, c.edited, c.cover_key, c.work_key, c.merged_into AS old_id
+		FROM catalog_entries c JOIN catalog_entries p ON p.id = c.merged_into
+		WHERE c.gone_at IS NULL AND c.merged_into IS NOT NULL AND (p.gone_at IS NOT NULL OR p.merged_into IS NOT NULL)`,
+	).all();
+	if (!results.length) return 0;
+	const by = new Map();
+	for (const r of results) (by.get(r.old_id) || by.set(r.old_id, []).get(r.old_id)).push(r);
+	let n = 0;
+	for (const [oldId, list] of by) {
+		list.sort(catCanonicalOrder);
+		const canon = list[0], now = Date.now();
+		await env.DB.batch([
+			env.DB.prepare("UPDATE catalog_entries SET merged_into = NULL, updated_at = ? WHERE id = ?").bind(now, canon.id),
+			env.DB.prepare("UPDATE catalog_entries SET merged_into = ? WHERE merged_into = ? AND id != ?").bind(canon.id, oldId, canon.id),
+			env.DB.prepare("UPDATE books SET catalog_id = ? WHERE catalog_id = ?").bind(canon.id, oldId),
+		]);
+		await catalogPushToCopies(env, canon.id);
+		n++;
+	}
+	if (n) await catFacetsClear(env);
+	return n;
+}
+async function catalogConsolidateAll(env) {
+	await catalogRepairAbsFiles(env).catch((err) => console.warn("abs file records", err));
+	await catalogEnsureWorkKeys(env);
+	await catalogRepairCanonicals(env);
+	const done = await env.DB.prepare("SELECT v FROM sync_state WHERE k = 'catalog_work_done'").first("v").catch(() => null);
+	if (String(done || "") === String(CAT_WORK_V)) return 0;
+	const { results } = await env.DB.prepare(
+		`SELECT work_key FROM catalog_entries WHERE gone_at IS NULL AND merged_into IS NULL AND work_key IS NOT NULL AND work_key != ''
+			AND type IN ('book', 'audiobook') GROUP BY work_key HAVING COUNT(*) > 1`,
+	).all();
+	const n = results.length ? await catalogConsolidateKeys(env, results.map((r) => r.work_key)) : 0;
+	await env.DB.prepare("INSERT INTO sync_state (k, v) VALUES ('catalog_work_done', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v")
+		.bind(String(CAT_WORK_V)).run().catch(() => {});
+	return n;
+}
+// --- Multi-file Audiobookshelf ebook items (a folder of EPUB/PDF books, not comic issues) ----------
+// Each non-CBZ file in such an item is its own book and gets its own catalog record (source
+// 'absfile', source_id = books.id). The item's own ABS entry is hidden with merged_into = -1
+// so Audiobookshelf keeps syncing it without it appearing as a record. Old rows whose details
+// the ABS folder record overwrote are repaired from the EPUB's own metadata (or the file name).
+const ABS_FILE_SOURCE = "absfile", CAT_ABS_FILES_V = 1, ABS_FILE_META_PER_RUN = 20;
+function absFileEntryOf(b) {
+	if (!absFileBook(b)) return null;
+	let year = null;
+	try { year = catYear(JSON.parse(b.catalog || "{}").year); } catch {}
+	const tags = (() => { try { return JSON.parse(b.tags || "[]"); } catch { return []; } })();
+	return {
+		type: "book", title: b.title || "Untitled", sort_title: null,
+		creators: b.author ? [{ role: "Author", name: b.author }] : [],
+		series: b.series || null, series_no: catNum(b.volume), year,
+		genres: [...new Set((Array.isArray(tags) ? tags : []).filter((t) => typeof t === "string" && t.toLowerCase() !== HIDE_TAG.toLowerCase()))].slice(0, 20),
+		blurb: b.blurb || null, call_override: null,
+	};
+}
+async function absEpubMeta(env, book) {
+	if (!/\.epub$/i.test(book.filename || "") || !book.r2_key || !book.size) return null;
+	const zip = await r2Zip(env, book.r2_key, book.size);
+	if (!zip) return null;
+	const { opf } = await epubPackage(env, zip);
+	const md = (/<(?:\w+:)?metadata\b[\s\S]*?<\/(?:\w+:)?metadata>/i.exec(opf) || [opf])[0];
+	const first = (name) => {
+		const m = new RegExp(`<dc:${name}\\b[^>]*>([\\s\\S]*?)</dc:${name}>`, "i").exec(md);
+		return m ? xmlText(m[1]).replace(/\s+/g, " ").trim() : "";
+	};
+	const title = first("title"), author = first("creator");
+	return title || author ? { title, author } : null;
+}
+async function catalogAbsFileSync(env, id) {
+	try {
+		const b = await env.DB.prepare(
+			`SELECT b.id, b.title, b.filename, b.author, b.series, b.volume, b.blurb, b.catalog, b.created_at, b.abs_ebook, b.catalog_id,
+				(SELECT json_group_array(t.name) FROM book_tag_links l JOIN book_tags t ON t.id = l.tag_id WHERE l.book_id = b.id) AS tags
+			FROM books b WHERE b.id = ? AND b.gone_at IS NULL`,
+		).bind(id).first();
+		const app = absFileEntryOf(b);
+		if (!app) return 0;
+		const cur = await env.DB.prepare("SELECT * FROM catalog_entries WHERE source = ? AND source_id = ?").bind(ABS_FILE_SOURCE, String(id)).first();
+		const edited = new Set(cur ? catEdited(cur) : []), r = { ...app };
+		if (cur) {
+			const was = { ...cur, creators: catParse(cur.creators, []), genres: catParse(cur.genres, []) };
+			for (const f of CATALOG_EDIT_FIELDS) if (edited.has(f)) r[f] = was[f];
+		}
+		const workKey = catWorkKey(r.type, r.title);
+		if (cur && cur.merged_into > 0 && cur.work_key === workKey) {
+			const target = await env.DB.prepare("SELECT id FROM catalog_entries WHERE id = ? AND gone_at IS NULL AND merged_into IS NULL").bind(cur.merged_into).first();
+			if (target) {
+				if (b.catalog_id !== target.id) await env.DB.prepare("UPDATE books SET catalog_id = ? WHERE id = ?").bind(target.id, id).run();
+				return target.id;
+			}
+			await env.DB.prepare("UPDATE catalog_entries SET merged_into = NULL WHERE id = ?").bind(cur.id).run();
+		}
+		const now = Date.now(), creatorsJson = JSON.stringify(r.creators), genresJson = JSON.stringify(r.genres);
+		const row = await env.DB.prepare(
+			`INSERT INTO catalog_entries (source, source_id, source_library, type, title, sort_title, creators, series, series_no, year, genres, blurb,
+				call_override, cover_key, cover_src, search, added_at, updated_at, work_key)
+			VALUES ('absfile', ?1, 'Audiobookshelf', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'book', 'absfile', ?12, ?13, ?14, ?15)
+			ON CONFLICT (source, source_id) DO UPDATE SET type = excluded.type, title = excluded.title, sort_title = excluded.sort_title,
+				creators = excluded.creators, series = excluded.series, series_no = excluded.series_no, year = excluded.year, genres = excluded.genres,
+				blurb = excluded.blurb, call_override = excluded.call_override, search = excluded.search, gone_at = NULL, updated_at = excluded.updated_at,
+				merged_into = CASE WHEN catalog_entries.work_key IS NOT excluded.work_key THEN NULL ELSE catalog_entries.merged_into END,
+				work_key = excluded.work_key
+			RETURNING id, merged_into`,
+		).bind(String(id), r.type, r.title, r.sort_title, creatorsJson, r.series, r.series_no, r.year, genresJson, r.blurb,
+			r.call_override, catSearch(r), b.created_at || now, now, workKey).first();
+		if (!row) return 0;
+		const target = row.merged_into > 0 ? row.merged_into : row.id;
+		if (b.catalog_id !== target) await env.DB.prepare("UPDATE books SET catalog_id = ? WHERE id = ?").bind(target, id).run();
+		return target;
+	} catch (err) {
+		console.warn("abs file record", id, err);
+		return 0;
+	}
+}
+async function catalogSuppressFoldersFor(env, ids) {
+	const list = [...new Set((ids || []).filter(Boolean))];
+	if (!list.length) return 0;
+	const now = Date.now();
+	let n = 0;
+	for (let i = 0; i < list.length; i += 80) {
+		const part = list.slice(i, i + 80);
+		const { results } = await env.DB.prepare(
+			`SELECT c.id FROM catalog_entries c
+			WHERE c.source = 'abs' AND c.type = 'book' AND c.gone_at IS NULL AND (c.merged_into IS NULL OR c.merged_into = -1)
+				AND c.source_id IN (SELECT value FROM json_each(?))
+				AND EXISTS (SELECT 1 FROM books b WHERE b.gone_at IS NULL AND b.filename NOT LIKE '%.cbz'
+					AND b.abs_ebook >= c.source_id || ':' AND b.abs_ebook < c.source_id || ';')`,
+		).bind(JSON.stringify(part)).all();
+		if (!results.length) continue;
+		const stmts = [];
+		for (const r of results) {
+			stmts.push(env.DB.prepare("UPDATE catalog_entries SET merged_into = -1, updated_at = ? WHERE id = ? AND (merged_into IS NULL OR merged_into = -1)").bind(now, r.id));
+			stmts.push(env.DB.prepare("UPDATE catalog_entries SET merged_into = NULL WHERE merged_into = ?").bind(r.id));
+			stmts.push(env.DB.prepare("DELETE FROM catalog_shelves WHERE entry_id = ?").bind(r.id));
+			n++;
+		}
+		await env.DB.batch(stmts);
+	}
+	if (n) await catFacetsClear(env);
+	return n;
+}
+async function catalogSuppressAbsFolders(env) {
+	const { results } = await env.DB.prepare(
+		`SELECT DISTINCT substr(b.abs_ebook, 1, instr(b.abs_ebook, ':') - 1) AS item
+		FROM books b WHERE b.gone_at IS NULL AND b.abs_ebook LIKE '%:%' AND b.filename NOT LIKE '%.cbz'`,
+	).all();
+	return catalogSuppressFoldersFor(env, results.map((r) => r.item));
+}
+async function catalogRepairAbsFiles(env, { force = false } = {}) {
+	if (!force) {
+		const done = await env.DB.prepare("SELECT v FROM sync_state WHERE k = 'abs_files_v'").first("v").catch(() => null);
+		if (String(done || "") === String(CAT_ABS_FILES_V)) return { pending: 0, changed: 0 };
+	}
+	const { results: rows } = await env.DB.prepare(
+		`SELECT id, title, author, filename, series, volume, blurb, catalog, created_at, abs_ebook, abs_updated, r2_key, size, catalog_id
+		FROM books WHERE gone_at IS NULL AND abs_ebook LIKE '%:%' AND filename NOT LIKE '%.cbz' ORDER BY id`,
+	).all();
+	await catalogSuppressAbsFolders(env);
+	const now = Date.now();
+	await env.DB.prepare(
+		`UPDATE catalog_entries SET gone_at = ?, updated_at = ?
+		WHERE source = 'absfile' AND gone_at IS NULL AND NOT EXISTS (
+			SELECT 1 FROM books b WHERE CAST(catalog_entries.source_id AS INTEGER) = b.id AND b.gone_at IS NULL
+				AND b.abs_ebook LIKE '%:%' AND b.filename NOT LIKE '%.cbz'
+		)`,
+	).bind(now, now).run().catch(() => {});
+	let state = { v: CAT_ABS_FILES_V, done: {} };
+	try {
+		const raw = await env.DB.prepare("SELECT v FROM sync_state WHERE k = 'abs_file_meta'").first("v");
+		const o = raw ? JSON.parse(raw) : null;
+		if (o && o.v === CAT_ABS_FILES_V && o.done) state = o;
+	} catch {}
+	let budget = ABS_FILE_META_PER_RUN, changed = 0, pending = 0;
+	const touched = new Set(), targets = new Set();
+	for (const r of rows) {
+		const stamp = `${r.abs_updated || 0}:${r.r2_key || ""}`;
+		if (state.done[r.id] === stamp) continue;
+		if (budget <= 0) { pending++; continue; }
+		budget--;
+		let meta = null;
+		if (/\.epub$/i.test(r.filename || "")) meta = await absEpubMeta(env, r).catch((err) => { console.warn("abs file meta", r.id, err); return null; });
+		const [ft] = issueName(r.filename);
+		const title = str((meta && meta.title) || ft || r.title || "Untitled", 300);
+		const author = str((meta && meta.author) || r.author || "", 300) || null;
+		if (r.title !== title || (r.author || null) !== author || r.series != null || r.volume != null || r.blurb != null) {
+			await env.DB.prepare("UPDATE books SET title = ?, author = ?, series = NULL, volume = NULL, blurb = NULL WHERE id = ?").bind(title, author, r.id).run();
+		}
+		const target = await catalogAbsFileSync(env, r.id);
+		if (!target) { pending++; continue; }
+		state.done[r.id] = stamp;
+		targets.add(target);
+		const wk = catWorkKey("book", title);
+		if (wk) touched.add(wk);
+		changed++;
+	}
+	await env.DB.prepare("INSERT INTO sync_state (k, v) VALUES ('abs_file_meta', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v")
+		.bind(JSON.stringify(state)).run().catch(() => {});
+	if (touched.size) await catalogConsolidateKeys(env, [...touched]);
+	for (const id of targets) await catalogPushToCopies(env, id);
+	if (pending) await env.DB.prepare("DELETE FROM sync_state WHERE k = 'abs_files_v'").run().catch(() => {});
+	else await env.DB.prepare("INSERT INTO sync_state (k, v) VALUES ('abs_files_v', ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v")
+		.bind(String(CAT_ABS_FILES_V)).run().catch(() => {});
+	if (changed || pending) await catFacetsClear(env);
+	return { pending, changed };
 }
 // The records an upload could join: from the other apps, still there, of the kinds it can be.
 async function catUploadCandidates(env) {
 	const { results } = await env.DB.prepare(
-		"SELECT id, type, title, series, creators FROM catalog_entries WHERE source != 'reader' AND gone_at IS NULL AND type IN ('book', 'audiobook', 'comic')",
+		"SELECT id, type, title, series, creators, work_key FROM catalog_entries WHERE source != 'reader' AND gone_at IS NULL AND merged_into IS NULL AND type IN ('book', 'audiobook', 'comic')",
 	).all();
-	return results.map((c) => ({ id: c.id, type: c.type, title: catTitleKey(c.title), name: catComicKey(c.title),
-		by: (() => { try { return JSON.parse(c.creators || "[]").map((x) => catSurname(x && x.name)).filter(Boolean); } catch { return []; } })() }));
+	return results.map((c) => ({ id: c.id, type: c.type, key: c.work_key || catWorkKey(c.type, c.title), surnames: catAuthorSurnames(c.creators), name: catComicKey(c.title) }));
 }
-// -> the id of the one record an upload is the same book as, or 0. Same title, and an author in common
-// when the book has one. An EPUB or PDF prefers the ebook's record over the audiobook's; two records
-// of the same kind that both fit are left alone, as is one that only matches without an author.
+// -> the id of the record an upload is the same book as, or 0. Same title and author key
+// (catWorkKey). An EPUB or PDF joins the ebook's record if there is one, else the audiobook's.
 // A comic joins the Komga series named like its series (or title), as comics from Audiobookshelf do.
 function catUploadMatch(cands, b) {
 	if (/\.cbz$/i.test(b.filename || "")) {
@@ -6929,15 +7366,11 @@ function catUploadMatch(cands, b) {
 		}
 		return 0;
 	}
-	const t = catTitleKey(b.title), by = catSurname(b.author);
-	if (!t || !by) return 0;
-	const fit = cands.filter((c) => (c.type === "book" || c.type === "audiobook") && c.title === t && c.by.includes(by));
-	for (const type of ["book", "audiobook"]) {
-		const of = fit.filter((c) => c.type === type);
-		if (of.length === 1) return of[0].id;
-		if (of.length > 1) return 0;
-	}
-	return 0;
+	const key = catWorkKey("book", b.title);
+	const by = catAuthorSurnames(b.author ? [{ role: "Author", name: b.author }] : []);
+	if (!key || !by.length) return 0;
+	const fit = cands.filter((c) => (c.type === "book" || c.type === "audiobook") && c.key === key && c.surnames.some((s) => by.includes(s)));
+	return (fit.find((c) => c.type === "book") || fit.find((c) => c.type === "audiobook") || {}).id || 0;
 }
 // An upload joined to another record: its own entry is hidden, and its copy shows on that record.
 async function catalogReaderJoin(env, bookId, to) {
@@ -6965,8 +7398,10 @@ async function catalogPushToCopies(env, entryId) {
 			`SELECT c.id AS eid, c.type, c.title AS e_title, c.creators, c.series AS e_series, c.series_no, c.blurb AS e_blurb,
 				b.id, b.filename, b.title, b.author, b.series, b.volume, b.blurb
 			FROM books b JOIN catalog_entries c ON c.id = b.catalog_id
-			WHERE b.gone_at IS NULL AND c.gone_at IS NULL
-				AND NOT (c.source = 'reader' AND c.source_id = CAST(b.id AS TEXT))${entryId ? " AND c.id = ?" : ""}`,
+			WHERE b.gone_at IS NULL AND c.gone_at IS NULL AND c.merged_into IS NULL
+				AND NOT (c.source = 'reader' AND c.source_id = CAST(b.id AS TEXT))
+				AND NOT (b.abs_ebook LIKE '%:%' AND b.filename NOT LIKE '%.cbz'
+					AND NOT (c.source = 'absfile' AND c.source_id = CAST(b.id AS TEXT)))${entryId ? " AND c.id = ?" : ""}`,
 		).bind(...(entryId ? [entryId] : [])).all();
 		const stmts = [];
 		for (const r of rows) {
@@ -7050,7 +7485,7 @@ async function catalogReaderSync(env, id, keepOwn) {
 		if (!keepOwn) {
 			// Joined to another record that's still there: no entry of its own.
 			if (b.catalog_id && (!cur || b.catalog_id !== cur.id)) {
-				const to = await env.DB.prepare("SELECT id FROM catalog_entries WHERE id = ? AND gone_at IS NULL").bind(b.catalog_id).first();
+				const to = await env.DB.prepare("SELECT id FROM catalog_entries WHERE id = ? AND gone_at IS NULL AND merged_into IS NULL").bind(b.catalog_id).first();
 				if (to) { if (cur && !cur.gone_at) await catalogReaderGone(env, id); await catalogPushToCopies(env, b.catalog_id); return; }
 			}
 			if (!(cur && catEdited(cur).includes("separate"))) {
@@ -7068,16 +7503,18 @@ async function catalogReaderSync(env, id, keepOwn) {
 		}
 		r.source_library = "Reader";
 		const now = Date.now();
+		const creatorsJson = JSON.stringify(r.creators), genresJson = JSON.stringify(r.genres);
 		const row = await env.DB.prepare(
 			`INSERT INTO catalog_entries (source, source_id, source_library, type, title, sort_title, creators, series, series_no, year, genres, blurb,
-				call_override, cover_key, cover_src, search, added_at, updated_at)
-			VALUES ('reader', ?1, 'Reader', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'book', 'reader', ?12, ?13, ?14)
+				call_override, cover_key, cover_src, search, added_at, updated_at, work_key)
+			VALUES ('reader', ?1, 'Reader', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'book', 'reader', ?12, ?13, ?14, ?15)
 			ON CONFLICT (source, source_id) DO UPDATE SET type = excluded.type, title = excluded.title, sort_title = excluded.sort_title,
 				creators = excluded.creators, series = excluded.series, series_no = excluded.series_no, year = excluded.year, genres = excluded.genres,
-				blurb = excluded.blurb, call_override = excluded.call_override, search = excluded.search, gone_at = NULL, updated_at = excluded.updated_at
+				blurb = excluded.blurb, call_override = excluded.call_override, search = excluded.search, gone_at = NULL, updated_at = excluded.updated_at,
+				work_key = excluded.work_key, merged_into = NULL
 			RETURNING id`,
-		).bind(String(id), r.type, r.title, r.sort_title, JSON.stringify(r.creators), r.series, r.series_no, r.year, JSON.stringify(r.genres), r.blurb,
-			r.call_override, catSearch(r), b.created_at || now, now).first();
+		).bind(String(id), r.type, r.title, r.sort_title, creatorsJson, r.series, r.series_no, r.year, genresJson, r.blurb,
+			r.call_override, catSearch(r), b.created_at || now, now, catWorkKey(r.type, r.title, creatorsJson)).first();
 		if (row && b.catalog_id !== row.id) await env.DB.prepare("UPDATE books SET catalog_id = ? WHERE id = ?").bind(row.id, id).run();
 		const ed = edited.size ? JSON.stringify([...edited]) : null;
 		if (keepOwn && row) await env.DB.prepare("UPDATE catalog_entries SET edited = ? WHERE id = ?").bind(ed, row.id).run();
@@ -7131,15 +7568,23 @@ async function catFacetsEdit(env, before, after) {
 	if (stmts.length) await env.DB.batch(stmts).catch(() => {});
 }
 
+// An entry by id; a duplicate merged into its canonical record opens that record.
+async function catEntryRow(env, id) {
+	let r = await env.DB.prepare("SELECT * FROM catalog_entries WHERE id = ?").bind(id).first();
+	if (r && r.merged_into === -1) return null;
+	if (r && r.merged_into > 0) r = await env.DB.prepare("SELECT * FROM catalog_entries WHERE id = ?").bind(r.merged_into).first();
+	return r || null;
+}
 // GET /api/catalog-entries/:id -> {entry}
 async function catalogGet(env, id) {
-	const r = await env.DB.prepare("SELECT * FROM catalog_entries WHERE id = ?").bind(id).first();
+	const r = await catEntryRow(env, id);
 	if (!r) throw new HttpError(404, "No such entry");
-	const { search, seen_run, cover_src, ...entry } = r;
+	id = r.id;
+	const { search, seen_run, cover_src, work_key, merged_into, ...entry } = r;
 	for (const k of ["creators", "genres", "details", "children"]) entry[k] = JSON.parse(entry[k] || (k === "details" ? "{}" : "[]"));
 	entry.cover = !!entry.cover_key;
 	entry.v = entry.updated_at;
-	if (entry.source === "reader") entry.link = libraryAppUrl(env) + "/#/book/" + entry.source_id;
+	if (entry.source === "reader" || entry.source === "absfile") entry.link = libraryAppUrl(env) + "/#/book/" + entry.source_id;
 	// The copies Reader can open (books linked by catalog_id; see "Holdings and the catalog").
 	const { results: copies } = await env.DB.prepare(
 		"SELECT id, title, filename, size, duration, volume, abs_id, abs_ebook FROM books WHERE catalog_id = ? AND gone_at IS NULL ORDER BY volume IS NULL, CAST(volume AS REAL), volume, title, id LIMIT 3000",
@@ -7170,11 +7615,13 @@ async function catalogGet(env, id) {
 
 // GET /api/catalog-entries/:id/cover -> the image. The page fetches it with the token and shows it from a blob.
 async function catalogCover(env, id) {
-	const obj = await env.BOOKS.get(`catalog/covers/${id}`);
+	const e = await env.DB.prepare("SELECT id, merged_into, source, source_id FROM catalog_entries WHERE id = ?").bind(id).first();
+	if (!e || e.merged_into === -1) return json({ error: "No cover" }, 404);
+	const target = e.merged_into > 0 ? e.merged_into : e.id;
+	const obj = await env.BOOKS.get(`catalog/covers/${target}`);
 	if (!obj) {
-		// An uploaded book's entry shows the book's own cover until one is set in the catalog.
-		const e = await env.DB.prepare("SELECT source, source_id FROM catalog_entries WHERE id = ?").bind(id).first();
-		if (e?.source === "reader") return bookCover(env, toId(e.source_id));
+		// A book's own entry shows its own cover until one is set in the catalog.
+		if (e.source === "reader" || e.source === "absfile") return bookCover(env, toId(e.source_id));
 		return json({ error: "No cover" }, 404);
 	}
 	return new Response(obj.body, { headers: { "Content-Type": obj.httpMetadata?.contentType || "image/jpeg", "Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff" } });
@@ -7243,8 +7690,9 @@ function catValText(v) { return v == null ? null : typeof v === "object" ? JSON.
 // PATCH /api/catalog-entries/:id
 async function catalogEdit(request, env, id) {
 	const body = await readJSON(request);
-	const row = await env.DB.prepare("SELECT * FROM catalog_entries WHERE id = ?").bind(id).first();
+	const row = await catEntryRow(env, id);
 	if (!row) throw new HttpError(404, "No such entry");
+	id = row.id;
 	const cur = { ...row, creators: JSON.parse(row.creators || "[]"), genres: JSON.parse(row.genres || "[]") };
 	const edited = new Set(catEdited(row)), changes = [];
 	let unlocked = false;
@@ -7268,12 +7716,12 @@ async function catalogEdit(request, env, id) {
 		changes.push({ f, old, value: v, status: row.source === "plex" && CATALOG_PLEX_FIELDS.has(f) ? "waiting" : "local" });
 	}
 	if (!changes.length) return catalogGet(env, id);
-	const now = Date.now(), batch = crypto.randomUUID();
+	const now = Date.now(), batch = crypto.randomUUID(), newKey = catWorkKey(cur.type, cur.title, JSON.stringify(cur.creators));
 	const stmts = [env.DB.prepare(
 		`UPDATE catalog_entries SET title = ?, sort_title = ?, creators = ?, series = ?, series_no = ?, year = ?, genres = ?, blurb = ?, call_override = ?,
-			search = ?, edited = ?, source_updated = CASE WHEN ? THEN NULL ELSE source_updated END, updated_at = ? WHERE id = ?`,
+			search = ?, edited = ?, source_updated = CASE WHEN ? THEN NULL ELSE source_updated END, work_key = ?, updated_at = ? WHERE id = ?`,
 	).bind(cur.title, cur.sort_title, JSON.stringify(cur.creators), cur.series, cur.series_no, cur.year, JSON.stringify(cur.genres), cur.blurb,
-		cur.call_override, catSearch(cur), edited.size ? JSON.stringify([...edited]) : null, unlocked ? 1 : 0, now, id)];
+		cur.call_override, catSearch(cur), edited.size ? JSON.stringify([...edited]) : null, unlocked ? 1 : 0, newKey, now, id)];
 	for (const c of changes) {
 		stmts.push(env.DB.prepare("UPDATE catalog_edits SET status = 'replaced' WHERE entry_id = ? AND field = ? AND status IN ('waiting', 'failed')").bind(id, c.f));
 		stmts.push(env.DB.prepare("INSERT INTO catalog_edits (entry_id, field, old_value, new_value, batch_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
@@ -7281,6 +7729,7 @@ async function catalogEdit(request, env, id) {
 	}
 	await env.DB.batch(stmts);
 	await catFacetsEdit(env, row, { ...row, edited: edited.size ? "x" : null, genres: cur.genres });
+	if (newKey) await catalogConsolidateKeys(env, [newKey]);
 	if (changes.some((c) => c.f === "genres")) await catalogShelvesUpdate(env);
 	await catalogPushToCopies(env, id);
 	return catalogGet(env, id);
@@ -7292,8 +7741,9 @@ function catCoverHostOk(u) { try { const x = new URL(u); return x.protocol === "
 
 // PUT /api/catalog-entries/:id/cover: the image itself (an upload), or {"url"} of a lookup's cover.
 async function catalogEditCover(request, env, id) {
-	const row = await env.DB.prepare("SELECT id, source, type, blurb, edited, origin, gone_at FROM catalog_entries WHERE id = ?").bind(id).first();
+	const row = await catEntryRow(env, id);
 	if (!row) throw new HttpError(404, "No such entry");
+	id = row.id;
 	let type = (request.headers.get("Content-Type") || "").split(";")[0].trim(), bytes;
 	if (type === "application/json") {
 		const u = httpUrl((await readJSON(request)).url);
@@ -7324,8 +7774,9 @@ async function catalogEditCover(request, env, id) {
 // PUT /api/catalog-entries/:id/checked {checked}: Looks fine. Needs a look lists what's in its folders with nothing
 // in edited, so this puts "checked" there (not a field: the agent's runs and write-back ignore it), or takes it out.
 async function catalogChecked(request, env, id) {
-	const row = await env.DB.prepare("SELECT id, type, blurb, edited, origin, gone_at FROM catalog_entries WHERE id = ?").bind(id).first();
+	const row = await catEntryRow(env, id);
 	if (!row) throw new HttpError(404, "No such entry");
+	id = row.id;
 	const on = !!(await readJSON(request)).checked, edited = catEdited(row).filter((f) => f !== "checked");
 	if (on) edited.push("checked");
 	await env.DB.prepare("UPDATE catalog_entries SET edited = ?, updated_at = ? WHERE id = ?").bind(edited.length ? JSON.stringify(edited) : null, Date.now(), id).run();
@@ -7336,11 +7787,11 @@ async function catalogChecked(request, env, id) {
 // PUT /api/catalog-entries/:id/same {as}: Same book as… An uploaded book's own entry joins another record:
 // its copies move there and the entry is hidden. -> {"entry"} of the record it joined.
 async function catalogSameAs(request, env, id) {
-	const row = await env.DB.prepare("SELECT id, source, gone_at FROM catalog_entries WHERE id = ?").bind(id).first();
-	if (!row || row.gone_at) throw new HttpError(404, "No such entry");
+	const row = await env.DB.prepare("SELECT id, source, gone_at, merged_into FROM catalog_entries WHERE id = ?").bind(id).first();
+	if (!row || row.gone_at || row.merged_into) throw new HttpError(404, "No such entry");
 	if (row.source !== "reader") throw new HttpError(400, "Only a book uploaded to Reader can join another record");
 	const as = toId((await readJSON(request)).as);
-	const to = as && as !== id ? await env.DB.prepare("SELECT id FROM catalog_entries WHERE id = ? AND gone_at IS NULL").bind(as).first() : null;
+	const to = as && as !== id ? await env.DB.prepare("SELECT id FROM catalog_entries WHERE id = ? AND gone_at IS NULL AND merged_into IS NULL").bind(as).first() : null;
 	if (!to) throw new HttpError(400, "Pick another record");
 	const { results } = await env.DB.prepare("SELECT id FROM books WHERE catalog_id = ? AND gone_at IS NULL AND abs_id IS NULL AND abs_ebook IS NULL").bind(id).all();
 	for (const b of results) await catalogReaderJoin(env, b.id, to.id);
@@ -7349,6 +7800,9 @@ async function catalogSameAs(request, env, id) {
 // PUT /api/catalog-entries/:id/separate {book}: Keep separate. An upload joined to this record gets its own
 // entry again, marked so it isn't joined again. -> {"entry"} of this record, without it.
 async function catalogKeepSeparate(request, env, id) {
+	const target = await catEntryRow(env, id);
+	if (!target) throw new HttpError(404, "No such entry");
+	id = target.id;
 	const book = toId((await readJSON(request)).book);
 	const b = book && await env.DB.prepare("SELECT id FROM books WHERE id = ? AND catalog_id = ? AND gone_at IS NULL AND abs_id IS NULL AND abs_ebook IS NULL").bind(book, id).first();
 	if (!b) throw new HttpError(400, "That isn't an uploaded book on this record");
@@ -7360,8 +7814,9 @@ async function catalogKeepSeparate(request, env, id) {
 // DELETE /api/catalog-entries/:id/cover: back to the app's cover, on the next run.
 // For Plex, the agent unlocks the poster there first (a cover edit with no value).
 async function catalogUnlockCover(env, id) {
-	const row = await env.DB.prepare("SELECT id, source, type, blurb, edited, origin, gone_at FROM catalog_entries WHERE id = ?").bind(id).first();
+	const row = await catEntryRow(env, id);
 	if (!row) throw new HttpError(404, "No such entry");
+	id = row.id;
 	const edited = catEdited(row).filter((f) => f !== "cover"), now = Date.now();
 	// An uploaded book's entry has no app to send a cover back: the book's own shows again.
 	if (row.source === "reader") await env.BOOKS.delete(`catalog/covers/${id}`);
@@ -21642,8 +22097,6 @@ function libQuery(offset) {
 }
 async function loadLibEntries(more) {
 	var key = JSON.stringify([lib.cats, lib.shelf, lib.sub, state.libSearch.trim()]);
-	// The books, to put a book and its audiobook on one card (mergedLibEntries).
-	if (!state.books) await loadBooks().catch(function () {});
 	if (!more && key === lib.key && lib.shelves) return paintLibEntries();
 	if (!lib.cats.length) { lib.key = key; lib.entries = []; lib.total = 0; return paintLibEntries(); }
 	var mine = ++lib.seq;
@@ -21667,44 +22120,13 @@ async function loadLibEntries(more) {
 		show($("libEntriesNote"), true);
 	}
 }
-// One card a work, as in the family library: the catalog has a book entry and an
-// audiobook entry for the same work (Audiobookshelf keeps them as two items), and
-// their copies are one Library entry (libEntries pairs them by title and author).
-// The first of the two to load keeps the card, with both copies.
-function mergedLibEntries(list) {
-	var pairOf = {}, seen = {}, out = [];
-	libEntries(state.books || []).forEach(function (b) {
-		pairOf[b.id] = b.id;
-		if (b.audio) pairOf[b.audio.id] = b.id;
-	});
-	list.forEach(function (e) {
-		var k = pairOf[e.read_id] || pairOf[e.listen_id];
-		if (!k || e.type === "comic") return out.push(e);
-		var m = seen[k];
-		if (!m) {
-			m = seen[k] = Object.assign({}, e, { work: k });
-			return out.push(m);
-		}
-		// The book entry leads (its cover and the drawn cover's "Book"), as the ebook does in the family library.
-		if (e.type === "book" && m.type !== "book") {
-			// Without a cover of its own, the book keeps the audiobook's.
-			if (e.cover) m.coverOf = null;
-			else if (m.cover && !m.coverOf) m.coverOf = { id: m.id, v: m.v };
-			m.type = "book";
-			m.id = e.id;
-			m.v = e.v;
-			m.cover = m.cover || e.cover;
-		}
-		if (!m.read_id && e.read_id) m.read_id = e.read_id;
-		if (!m.listen_id && e.listen_id) m.listen_id = e.listen_id;
-		if (!m.cover && e.cover) { m.cover = e.cover; m.coverOf = e; }
-	});
-	return out;
-}
+// One card per bibliographic record: the server has already merged a work's
+// ebook and audiobook entries into one catalog entry (catWorkKey), so the list
+// needs no client-side pairing.
 function paintLibEntries() {
 	var ul = $("libEntries");
 	ul.textContent = "";
-	mergedLibEntries(lib.entries).forEach(function (e) { ul.append(libEntryCard(e)); });
+	lib.entries.forEach(function (e) { ul.append(libEntryCard(e)); });
 	var q = state.libSearch.trim();
 	$("libEntriesNote").textContent = !lib.cats.length ? "Pick what to show." : q ? "Nothing matches “" + q + "”." : "Nothing on this shelf yet.";
 	show($("libEntriesNote"), !lib.entries.length);
@@ -21714,11 +22136,11 @@ function libEntryCard(e) {
 	var li = h("li"), a = h("a"), cov = h("div", "cover");
 	var lead = (e.creators || [])[0], by = lead ? lead.name : e.year ? String(e.year) : "";
 	cov.append(drawnCover({ title: e.title, author: by, type: e.type }));
-	if (e.cover) libCover(e.coverOf || e, cov);
+	if (e.cover) libCover(e, cov);
 	// The card opens the work's Record, where Read and Listen are, as in the family
 	// library. A comic series opens its issues; a record with no copy, the catalog's.
 	if (e.type === "comic" && e.copy_series) a.href = "#/library?series=" + encodeURIComponent(e.copy_series);
-	else if (e.work || e.read_id || e.listen_id) a.href = "#/record/" + (e.work || e.read_id || e.listen_id);
+	else if (e.read_id || e.listen_id) a.href = "#/record/" + (e.read_id || e.listen_id);
 	else { a.href = "/catalog#entry-" + e.id; a.target = "_blank"; a.rel = "noopener"; }
 	a.append(cov, h("span", "ct", e.title));
 	if (by) a.append(h("span", "ca", by));
