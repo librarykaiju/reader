@@ -8483,7 +8483,17 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 			lb.type = "button";
 			lb.title = "From the Bandcamp, YouTube, YouTube Music and Vocaloid folders, and books with no real description, not edited yet";
 			lb.setAttribute("aria-pressed", String(state.look));
-			lb.onclick = function () { state.look = !state.look; if (!state.look) return toLibrary(); load(false); };
+			lb.onclick = function () {
+				if (state.look) {
+					state.look = false;
+					if (location.hash === "#look") history.replaceState(null, "", location.pathname + location.search);
+					document.title = "Back Alley Library Catalog";
+					load(false);
+				} else {
+					state.look = true;
+					if (location.hash !== "#look") location.hash = "#look"; else load(false);
+				}
+			};
 			t.append(lb);
 		}
 		if (genres) state.genres = genres;
@@ -8582,7 +8592,7 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 			document.title = e.title + " · Back Alley Library Catalog";
 			box.textContent = "";
 			var back = h("a", "up", "‹ Back");
-			back.href = "#";
+			back.href = state.look ? "#look" : "#";
 			box.append(back);
 			var top = h("div", "rtop"), info = h("div");
 			top.append(coverEl(e, true), info);
@@ -8938,17 +8948,14 @@ const CATALOG_PAGE = String.raw`<!doctype html>
 				.catch(function (err) { say("Couldn't save: " + err.message, true); save.disabled = false; });
 		};
 	}
-	function toLibrary() { location.replace("__READER__".replace(/\/+$/, "") + "/#/library"); }
 	function route() {
 		var ed = location.hash.match(/^#edit-(\d+)$/);
 		if (ed) return editRecord(ed[1]);
 		var m = location.hash.match(/^#entry-(\d+)$/);
 		if (m) return record(m[1]);
-		// The list is Reader's Library now (phase 2 of the merge): this page keeps records, editing and
-		// Needs a look (#look, linked from the Library), and the rest goes to the Library.
-		if (location.hash === "#look") state.look = true;
-		if (!state.look) return toLibrary();
-		document.title = "Back Alley Library Catalog";
+		// This page is the one library interface now: its list is the default, and #look is Needs a look.
+		state.look = location.hash === "#look";
+		document.title = state.look ? "Needs a look · Back Alley Library Catalog" : "Back Alley Library Catalog";
 		show("list");
 		load(false);
 	}
@@ -14934,7 +14941,7 @@ __PLAYER_CSS__
 		<a href="#/unread" data-view="news" class="icon" aria-label="Feeds" title="Feeds"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/></svg></a>
 		<a href="#/podcasts" data-view="podcasts" class="icon" aria-label="Podcasts" title="Podcasts"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg></a>
 		<a href="#/videos" data-view="videos" class="icon" aria-label="Videos" title="Videos"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M10 9.5v5l4.5-2.5z"/></svg></a>
-		<a href="#/library" data-view="library" class="icon" aria-label="Library" title="Library"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 4h6a4 4 0 0 1 4 4v13a3 3 0 0 0-3-3H2z"/><path d="M22 4h-6a4 4 0 0 0-4 4v13a3 3 0 0 1 3-3h7z"/></svg></a>
+		<a href="/catalog" data-view="library" class="icon" aria-label="Library" title="Library"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 4h6a4 4 0 0 1 4 4v13a3 3 0 0 0-3-3H2z"/><path d="M22 4h-6a4 4 0 0 0-4 4v13a3 3 0 0 1 3-3h7z"/></svg></a>
 	</nav>
 	<div id="offBar" class="offbar" role="status" hidden><span id="offText"></span> <a href="#/downloads">Downloads</a></div>
 </header>
@@ -17241,7 +17248,7 @@ function renderTabs(name) {
 	var sub = listQuery(state.feed, state.tag);
 	document.querySelectorAll("#tabs a").forEach(function (a) {
 		var v = a.dataset.view, on = v === name || (v === "news" && NEWS_VIEWS[name]);
-		a.href = v === "news" ? newsHref(last) : "#/" + v + (LIST_VIEWS[v] ? sub : v === "library" && state.libTags.length ? "?tag=" + state.libTags.join(",") : "");
+		a.href = v === "library" ? "/catalog" : v === "news" ? newsHref(last) : "#/" + v + (LIST_VIEWS[v] ? sub : "");
 		if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
 	});
 	show($("newsTabs"), !!NEWS_VIEWS[name]);
@@ -20063,19 +20070,8 @@ function parsePos(s) {
 	try { var p = JSON.parse(s); return p && typeof p === "object" ? p : null; } catch (e) { return null; }
 }
 async function showLibrary(r) {
-	// Untagged (0) can't be combined with a tag.
-	state.libTags = r.tags.indexOf(0) >= 0 ? [0] : r.tags.filter(function (x, i, a) { return a.indexOf(x) === i; });
-	state.libTag = state.libTags.length ? state.libTags[0] : null;
-	if ((r.series || null) !== (state.libSeries || null)) window.scrollTo(0, 0);
-	state.libSeries = r.series || null;
-	fillUploadTag(state.libTag);
-	showView("library");
-	renderTabs("library");
-	document.title = "Library — Reader";
-	var back = state.prev && state.prev.name === "record" ? state.libScroll : null;
-	if (state.books) { renderBooks(); if (back != null) window.scrollTo(0, back); }
-	await Promise.all([loadBooks(), loadBookTags()]);
-	if (back != null && state.route.name === "library") window.scrollTo(0, back);
+	// The catalog page is the one library interface now; old #/library links go there.
+	location.replace("/catalog");
 }
 
 // ---------- formats and the Record
