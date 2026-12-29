@@ -242,6 +242,8 @@ const MAX_ITEMS_PER_BATCH = 200;
 // D1 rows top out at 2MB; bigger articles are dropped and fetched on open.
 const MAX_CONTENT_CHARS = 500000;
 const PRUNE_AFTER_MS = 90 * 24 * 60 * 60 * 1000;
+// Articles older than this are marked read on their own (see autoReadOld).
+const AUTO_READ_AFTER_MS = 5 * 24 * 60 * 60 * 1000;
 // Email Routing itself takes up to 25MB; newsletters are far smaller.
 const MAX_EMAIL_BYTES = 10 * 1024 * 1024;
 
@@ -362,11 +364,13 @@ export default {
 	},
 
 	// Every 30 minutes (wrangler.toml): new and changed audiobooks and ebooks from Audiobookshelf.
+// Articles older than five days marked read (autoReadOld).
 	// And, with NTFY_TOPIC set, a notification for each new podcast episode.
 	async scheduled(event, env, ctx) {
 		if (absOn(env)) ctx.waitUntil(absCron(env).catch((err) => console.warn("audiobooks", err)));
 		if ((env.NTFY_TOPIC || "").trim()) ctx.waitUntil(episodeAlerts(env).catch((err) => console.warn("episode alerts", err)));
 		ctx.waitUntil(adsCleanup(env).catch((err) => console.warn("ad copies", err)));
+		ctx.waitUntil(autoReadOld(env).catch((err) => console.warn("auto read", err)));
 		// One record per title/author, then the Library's shelves for catalog entries that changed
 		// (see "Holdings and the catalog" and "Shelves").
 		ctx.waitUntil((async () => {
@@ -1410,6 +1414,9 @@ async function addItems(request, env) {
 	// group: both read the feed's rows, and every feed is refreshed on each
 	// open, so they wait for a refresh that added something.
 	if (!inserted) return json({ inserted, pruned: 0 });
+	// A new feed's backlog (or a late refresh) can bring articles already
+	// past the cut-off: they arrive read instead of waiting for the cron.
+	await autoReadOld(env, feedId);
 	// Prune: unsaved items first seen over 90 days ago that the feed no longer
 	// lists. (Ones it still lists would just come back as unread next time.)
 	const pruned = await env.DB.prepare(
@@ -1621,6 +1628,24 @@ async function updateItem(request, env, id) {
 		if (!(await env.DB.prepare("SELECT 1 FROM items WHERE id = ?").bind(id).first())) throw new HttpError(404, "No such item");
 	}
 	return json({ ok: true });
+}
+
+// Unread articles dated more than AUTO_READ_AFTER_MS ago are marked read:
+// if they weren't read by then, they won't be. By the article's date (or when
+// Reader first saw it, if undated). Podcast episodes and videos (media_url)
+// and saved articles are left alone. Runs on the 30-minute cron, and for a
+// feed right after a refresh adds items. Unmarking one keeps it unread only
+// until the next run.
+async function autoReadOld(env, feedId) {
+	let sql = `UPDATE items SET read = 1 WHERE read = 0 AND saved = 0 AND media_url IS NULL
+		AND COALESCE(published_at, created_at) < ?`;
+	const params = [Date.now() - AUTO_READ_AFTER_MS];
+	if (feedId != null) {
+		sql += " AND feed_id = ?";
+		params.push(feedId);
+	}
+	const res = await env.DB.prepare(sql).bind(...params).run();
+	return res.meta?.changes || 0;
 }
 
 async function markRead(request, env) {
